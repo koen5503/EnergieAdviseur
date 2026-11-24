@@ -1,0 +1,317 @@
+"""Three-regime non-linear S-curve EPEX price model and Day-Ahead forecast generator (WP1).
+
+Regimes:
+1. Renewable surplus (L_eff < 0): smooth transition from 0 down to [-15, -150] EUR/MWh with
+   differentiated curtailment thresholds and consecutive surplus duration amplification.
+2. Gas-plateau (0 <= L_eff <= L_scarc): smooth tanh S-curve anchored to
+   P_gas = 2.0 * TTF + 0.4 * CO2 plus a mild merit-order slope across the thermal fleet.
+3. Scarcity & evening ramp (L_eff > L_scarc and positive d(L_eff)/dt): exponential scarcity
+   rent (clipped at EPEX price cap) plus thermal ramp-up penalty amplified between 17:00-20:00.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Union
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.shared.contracts import DT_HOURS, MarketScenarioConfig
+
+
+class PriceModelParams(BaseModel):
+    """Parameterization of the 3-regime EPEX wholesale price curve and forecast model."""
+
+    model_config = ConfigDict(frozen=True)
+
+    # Regime 1: Renewable surplus (L_eff < 0)
+    surplus_base_eur_mwh: float = Field(
+        default=15.0,
+        ge=0.0,
+        le=150.0,
+        description="Initial negative price level under mild renewable surplus [EUR/MWh]",
+    )
+    surplus_deep_eur_mwh: float = Field(
+        default=85.0,
+        ge=0.0,
+        le=250.0,
+        description="Additional negative price depth beyond curtailment threshold [EUR/MWh]",
+    )
+    surplus_curtail_gw: float = Field(
+        default=4.5,
+        gt=0.0,
+        le=30.0,
+        description="Surplus depth midpoint where deeper curtailment bids clear [GW]",
+    )
+    surplus_steepness: float = Field(
+        default=0.7,
+        gt=0.0,
+        le=5.0,
+        description="Sigmoid steepness for curtailment threshold transition [1/GW]",
+    )
+    surplus_transition_gw: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=10.0,
+        description="Smooth transition width from 0 EUR/MWh into negative territory [GW]",
+    )
+    surplus_duration_factor: float = Field(
+        default=0.08,
+        ge=0.0,
+        le=0.5,
+        description="Negative price amplification factor per consecutive surplus hour [1/h]",
+    )
+    price_floor_eur_mwh: float = Field(
+        default=-150.0,
+        ge=-500.0,
+        le=0.0,
+        description="Lower EPEX price floor under extreme sustained surplus [EUR/MWh]",
+    )
+
+    # Regime 2: Gas-plateau (0 <= L_eff <= L_scarc)
+    gas_efficiency_factor: float = Field(
+        default=2.0,
+        gt=0.0,
+        le=4.0,
+        description="Marginal CCGT heat-rate multiplier (1 / eta_CCGT, default 2.0 for 50% eff)",
+    )
+    co2_intensity_t_mwh: float = Field(
+        default=0.4,
+        ge=0.0,
+        le=1.5,
+        description="Marginal gas CO2 emission intensity [tCO2/MWh_el]",
+    )
+    gas_mid_gw: float = Field(
+        default=2.5,
+        gt=0.0,
+        le=20.0,
+        description="Tanh transition scale from 0 to gas-anchored plateau [GW]",
+    )
+    merit_slope_eur_mwh_gw: float = Field(
+        default=1.5,
+        ge=0.0,
+        le=20.0,
+        description="Mild merit-order slope across thermal generation stack [EUR/MWh per GW]",
+    )
+
+    # Regime 3: Scarcity & thermal ramp-up penalty
+    scarcity_threshold_gw: float = Field(
+        default=14.5,
+        gt=0.0,
+        le=35.0,
+        description="Effective residual load threshold where scarcity pricing begins [GW]",
+    )
+    scarcity_scale_eur_mwh: float = Field(
+        default=25.0,
+        ge=0.0,
+        le=500.0,
+        description="Scarcity exponential rent amplitude [EUR/MWh]",
+    )
+    scarcity_exp_rate: float = Field(
+        default=0.45,
+        ge=0.0,
+        le=2.0,
+        description="Scarcity exponential growth rate [1/GW]",
+    )
+    price_cap_eur_mwh: float = Field(
+        default=3000.0,
+        gt=0.0,
+        le=4000.0,
+        description="Upper EPEX day-ahead market cap [EUR/MWh]",
+    )
+    ramp_penalty_eur_mwh_per_gwh: float = Field(
+        default=4.5,
+        ge=0.0,
+        le=50.0,
+        description="Thermal ramp-up penalty per positive GW/h change in effective residual load",
+    )
+    evening_ramp_multiplier: float = Field(
+        default=1.6,
+        ge=1.0,
+        le=5.0,
+        description="Multiplier on ramp-up penalty during 17:00-20:00 local evening window",
+    )
+
+    # Day-Ahead forecast error dynamics
+    forecast_ar1_phi: float = Field(
+        default=0.90,
+        ge=0.0,
+        lt=1.0,
+        description="AR(1) persistence parameter for quarter-hourly Day-Ahead forecast errors",
+    )
+
+
+def _consecutive_surplus_hours(effective_residual_load_gw: np.ndarray) -> np.ndarray:
+    """Computes consecutive hours spent in renewable surplus (L_eff < 0) at each timestep."""
+    n = len(effective_residual_load_gw)
+    dur_steps = np.zeros(n, dtype=float)
+    streak = 0
+    for t in range(n):
+        if effective_residual_load_gw[t] < 0.0:
+            streak += 1
+        else:
+            streak = 0
+        dur_steps[t] = streak
+    return dur_steps * DT_HOURS
+
+
+def compute_epex_actual(
+    effective_residual_load_gw: np.ndarray,
+    timestamps: Union[pd.Series, pd.DatetimeIndex, np.ndarray],
+    config: MarketScenarioConfig,
+    params: PriceModelParams = PriceModelParams(),
+) -> np.ndarray:
+    """Computes realized 15-minute EPEX spot prices [EUR/MWh] from effective residual load.
+
+    Parameters
+    ----------
+    effective_residual_load_gw : np.ndarray
+        Battery-adjusted residual load ``L_eff`` in [GW].
+    timestamps : Union[pd.Series, pd.DatetimeIndex, np.ndarray]
+        Timestamps corresponding to each quarter-hour (local time used for 17:00-20:00 ramp).
+    config : MarketScenarioConfig
+        Market scenario configuration (provides TTF gas and CO2 prices).
+    params : PriceModelParams, default PriceModelParams()
+        Non-linear price curve parameters.
+
+    Returns
+    -------
+    np.ndarray
+        Realized EPEX spot prices in [EUR/MWh], bounded in ``[price_floor, price_cap]``.
+    """
+    l_eff = np.asarray(effective_residual_load_gw, dtype=float)
+    n = len(l_eff)
+    if n == 0:
+        return np.zeros(0, dtype=float)
+
+    # Gas-plateau marginal cost anchor [EUR/MWh]
+    p_gas = (
+        params.gas_efficiency_factor * config.ttf_gas_eur_mwh
+        + params.co2_intensity_t_mwh * config.co2_eur_ton
+    )
+
+    # --- Regime 1: Renewable surplus (L_eff < 0) ---
+    surplus_mag = np.maximum(0.0, -l_eff)
+    sig_arg = np.clip(
+        params.surplus_steepness * (surplus_mag - params.surplus_curtail_gw),
+        -40.0,
+        40.0,
+    )
+    curtail_sigmoid = 1.0 / (1.0 + np.exp(-sig_arg))
+    smooth_turn_on = np.tanh(surplus_mag / params.surplus_transition_gw)
+    d_surp_hours = _consecutive_surplus_hours(l_eff)
+    duration_mult = 1.0 + params.surplus_duration_factor * np.minimum(d_surp_hours, 6.0)
+
+    raw_surplus_depth = (
+        params.surplus_base_eur_mwh + params.surplus_deep_eur_mwh * curtail_sigmoid
+    ) * smooth_turn_on * duration_mult
+    p_surplus = np.clip(-raw_surplus_depth, params.price_floor_eur_mwh, 0.0)
+
+    # --- Regime 2: Gas-plateau (L_eff >= 0) ---
+    pos_load = np.maximum(0.0, l_eff)
+    p_plateau = p_gas * np.tanh(pos_load / params.gas_mid_gw) + (
+        params.merit_slope_eur_mwh_gw * pos_load
+    )
+
+    # --- Regime 3: Scarcity exponential rent (L_eff > L_scarc) ---
+    scarcity_excess = np.maximum(0.0, l_eff - params.scarcity_threshold_gw)
+    exp_arg = np.minimum(params.scarcity_exp_rate * scarcity_excess, 20.0)
+    p_scarcity = params.scarcity_scale_eur_mwh * (np.exp(exp_arg) - 1.0)
+
+    base_price = np.where(l_eff < 0.0, p_surplus, p_plateau + p_scarcity)
+
+    # --- Thermal ramp-up penalty on positive d(L_eff)/dt [GW/h] ---
+    ts_index = pd.DatetimeIndex(timestamps)
+    d_rl_dt = np.zeros(n, dtype=float)
+    if n > 1:
+        dt_hours = (ts_index[1:] - ts_index[:-1]).total_seconds().to_numpy(dtype=float) / 3600.0
+        valid_step = (dt_hours > 0.0) & (dt_hours <= DT_HOURS * 1.5)
+        safe_dt = np.where(valid_step, dt_hours, 1.0)
+        d_rl_dt[1:] = np.where(
+            valid_step,
+            np.maximum(0.0, (l_eff[1:] - l_eff[:-1]) / safe_dt),
+            0.0,
+        )
+
+    local_hours = ts_index.hour.to_numpy()
+    evening_weight = np.where(
+        (local_hours >= 17) & (local_hours < 20),
+        params.evening_ramp_multiplier,
+        1.0,
+    )
+    p_ramp = params.ramp_penalty_eur_mwh_per_gwh * evening_weight * d_rl_dt
+
+    epex_actual = np.clip(
+        base_price + p_ramp,
+        params.price_floor_eur_mwh,
+        params.price_cap_eur_mwh,
+    )
+    return epex_actual
+
+
+def generate_epex_forecast(
+    epex_actual_eur_mwh: np.ndarray,
+    pv_gen_gw: np.ndarray,
+    wind_gen_gw: np.ndarray,
+    config: MarketScenarioConfig,
+    params: PriceModelParams = PriceModelParams(),
+    seed: int = 42,
+) -> np.ndarray:
+    """Generates Day-Ahead forecasted EPEX prices with correlated AR(1) forecast errors.
+
+    When ``config.forecast_noise_scale == 0.0``, returns an exact copy of ``epex_actual_eur_mwh``.
+
+    Parameters
+    ----------
+    epex_actual_eur_mwh : np.ndarray
+        Realized EPEX prices in [EUR/MWh].
+    pv_gen_gw : np.ndarray
+        Realized Dutch solar PV generation in [GW].
+    wind_gen_gw : np.ndarray
+        Realized Dutch wind generation in [GW].
+    config : MarketScenarioConfig
+        Market scenario configuration (provides ``forecast_noise_scale`` and installed capacities).
+    params : PriceModelParams, default PriceModelParams()
+        Price model parameters (provides ``forecast_ar1_phi`` and price bounds).
+    seed : int, default 42
+        Random seed for reproducible forecast error realizations.
+
+    Returns
+    -------
+    np.ndarray
+        Day-Ahead forecasted EPEX prices in [EUR/MWh].
+    """
+    actual = np.asarray(epex_actual_eur_mwh, dtype=float)
+    n = len(actual)
+    if n == 0 or config.forecast_noise_scale == 0.0:
+        return actual.copy()
+
+    pv = np.asarray(pv_gen_gw, dtype=float)
+    wind = np.asarray(wind_gen_gw, dtype=float)
+
+    rng = np.random.default_rng(seed)
+    phi = float(params.forecast_ar1_phi)
+    innov_scale = math.sqrt(max(0.0, 1.0 - phi * phi))
+    white = rng.standard_normal(n)
+
+    ar1 = np.zeros(n, dtype=float)
+    ar1[0] = white[0]
+    for t in range(1, n):
+        ar1[t] = phi * ar1[t - 1] + innov_scale * white[t]
+
+    # Forecast uncertainty grows with wind & solar penetration and local price magnitude
+    ren_uncertainty = np.sqrt(wind * wind + 0.5 * pv * pv)
+    ren_scale = max(1.0, config.nl_wind_gw + 0.5 * config.nl_pv_gw)
+    ren_factor = 0.6 + 0.8 * (ren_uncertainty / ren_scale)
+
+    price_scale = np.maximum(25.0, np.abs(actual))
+    forecast_error = config.forecast_noise_scale * price_scale * ren_factor * ar1
+
+    epex_forecast = np.clip(
+        actual + forecast_error,
+        params.price_floor_eur_mwh,
+        params.price_cap_eur_mwh,
+    )
+    return epex_forecast

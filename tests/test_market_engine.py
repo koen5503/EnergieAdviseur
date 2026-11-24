@@ -1,0 +1,315 @@
+"""Unit and scenario benchmark tests for WP1: Market Engine (src/market_engine/)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.market_engine import (
+    CalibrationResult,
+    MarketEngine,
+    PriceModelParams,
+    calibrate_price_model,
+    compute_epex_actual,
+)
+from src.shared.contracts import (
+    DEFAULT_TIMEZONE,
+    QUARTERS_PER_YEAR,
+    MarketOutputColumns,
+    MarketOutputFrame,
+    MarketScenarioConfig,
+)
+from src.shared.weather_loader import generate_synthetic_weather_profile
+
+
+@pytest.fixture(scope="module")
+def weather_2030() -> pd.DataFrame:
+    """Full synthetic 2030 Dutch weather profile (35,040 quarter-hours)."""
+    return generate_synthetic_weather_profile(year=2030, seed=42)
+
+
+def _base_config(**overrides: float) -> MarketScenarioConfig:
+    defaults = dict(
+        year=2030,
+        nl_pv_gw=35.0,
+        nl_wind_gw=20.0,
+        de_wind_gw=90.0,
+        grid_battery_gwh=10.0,
+        grid_battery_gw=3.0,
+        ttf_gas_eur_mwh=35.0,
+        co2_eur_ton=90.0,
+        forecast_noise_scale=0.05,
+    )
+    defaults.update(overrides)
+    return MarketScenarioConfig(**defaults)
+
+
+def test_full_year_contract_validation(weather_2030: pd.DataFrame) -> None:
+    """MarketEngine.simulate returns a valid 35,040-row MarketOutputFrame with no NaN/Inf."""
+    engine = MarketEngine(_base_config(), seed=42)
+    out = engine.simulate(weather_2030)
+
+    validated = MarketOutputFrame.validate(out, expected_rows=QUARTERS_PER_YEAR)
+    assert list(validated.columns) == MarketOutputColumns.REQUIRED_COLUMNS
+    assert len(validated) == QUARTERS_PER_YEAR
+    assert not validated.isna().any().any()
+
+
+def test_zero_battery_edge_cases(weather_2030: pd.DataFrame) -> None:
+    """Zero battery energy or zero power is handled safely without division by zero."""
+    for overrides in (
+        {"grid_battery_gwh": 0.0, "grid_battery_gw": 5.0},
+        {"grid_battery_gwh": 10.0, "grid_battery_gw": 0.0},
+        {"grid_battery_gwh": 0.0, "grid_battery_gw": 0.0},
+    ):
+        engine = MarketEngine(_base_config(**overrides), seed=42)
+        out, rl = engine.simulate_detailed(weather_2030)
+        MarketOutputFrame.validate(out, expected_rows=QUARTERS_PER_YEAR)
+        assert np.all(rl.battery_dispatch_gw == 0.0)
+        assert np.all(rl.battery_soc == 0.0)
+        assert np.allclose(rl.effective_residual_load_gw, rl.raw_residual_load_gw)
+
+
+def test_ttf_gas_shift_moves_plateau_proportionally(weather_2030: pd.DataFrame) -> None:
+    """Increasing TTF gas price by +20 EUR/MWh shifts the gas-plateau by ~+40 EUR/MWh."""
+    cfg_low = _base_config(ttf_gas_eur_mwh=30.0, forecast_noise_scale=0.0)
+    cfg_high = _base_config(ttf_gas_eur_mwh=50.0, forecast_noise_scale=0.0)
+
+    out_low, rl_low = MarketEngine(cfg_low).simulate_detailed(weather_2030)
+    out_high, _ = MarketEngine(cfg_high).simulate_detailed(weather_2030)
+
+    # Select gas-plateau quarters (well inside Regime 2, away from 0 and scarcity)
+    plateau_mask = (rl_low.effective_residual_load_gw >= 6.0) & (
+        rl_low.effective_residual_load_gw <= 12.0
+    )
+    assert plateau_mask.sum() > 1000
+
+    price_diff = (
+        out_high.loc[plateau_mask, MarketOutputColumns.EPEX_ACTUAL_EUR_MWH]
+        - out_low.loc[plateau_mask, MarketOutputColumns.EPEX_ACTUAL_EUR_MWH]
+    )
+    mean_shift = float(price_diff.mean())
+    # Expected shift = 2.0 * (50 - 30) = 40.0 EUR/MWh (tanh(L/2.5) ~ 0.99+)
+    assert 38.0 <= mean_shift <= 41.0
+
+
+def test_higher_pv_increases_negative_may_afternoon_hours(weather_2030: pd.DataFrame) -> None:
+    """Higher installed nl_pv_gw increases negative afternoon quarters in the sunny May week."""
+    cfg_low_pv = _base_config(nl_pv_gw=15.0, grid_battery_gwh=0.0, forecast_noise_scale=0.0)
+    cfg_high_pv = _base_config(nl_pv_gw=45.0, grid_battery_gwh=0.0, forecast_noise_scale=0.0)
+
+    out_low = MarketEngine(cfg_low_pv).simulate(weather_2030)
+    out_high = MarketEngine(cfg_high_pv).simulate(weather_2030)
+
+    ts = out_low[MarketOutputColumns.TIMESTAMP]
+    may_afternoon = (
+        (ts.dt.month == 5)
+        & (ts.dt.day >= 8)
+        & (ts.dt.day <= 14)
+        & (ts.dt.hour >= 11)
+        & (ts.dt.hour <= 16)
+    )
+    assert may_afternoon.sum() > 0
+
+    neg_low = int((out_low.loc[may_afternoon, MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] < 0.0).sum())
+    neg_high = int((out_high.loc[may_afternoon, MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] < 0.0).sum())
+    assert neg_high > neg_low
+    assert neg_high >= 20
+
+
+def test_grid_battery_damps_daily_spread_and_respects_bounds(weather_2030: pd.DataFrame) -> None:
+    """Increasing grid_battery_gwh damps mean daily price spread and respects SoC & power bounds."""
+    cfg_no_bat = _base_config(grid_battery_gwh=0.0, grid_battery_gw=0.0, forecast_noise_scale=0.0)
+    cfg_small_bat = _base_config(grid_battery_gwh=10.0, grid_battery_gw=4.0, forecast_noise_scale=0.0)
+    cfg_large_bat = _base_config(grid_battery_gwh=30.0, grid_battery_gw=6.0, forecast_noise_scale=0.0)
+
+    out_0, _ = MarketEngine(cfg_no_bat).simulate_detailed(weather_2030)
+    out_10, rl_10 = MarketEngine(cfg_small_bat).simulate_detailed(weather_2030)
+    out_30, rl_30 = MarketEngine(cfg_large_bat).simulate_detailed(weather_2030)
+
+    # Physical bounds on SoC and dispatch power
+    for rl, p_max in ((rl_10, 4.0), (rl_30, 6.0)):
+        assert np.all(rl.battery_soc >= -1e-9)
+        assert np.all(rl.battery_soc <= 1.0 + 1e-9)
+        assert np.all(np.abs(rl.battery_dispatch_gw) <= p_max + 1e-9)
+
+    def _mean_daily_spread(df: pd.DataFrame) -> float:
+        days = df[MarketOutputColumns.TIMESTAMP].dt.date
+        daily = df.groupby(days)[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH]
+        return float((daily.max() - daily.min()).mean())
+
+    spread_0 = _mean_daily_spread(out_0)
+    spread_10 = _mean_daily_spread(out_10)
+    spread_30 = _mean_daily_spread(out_30)
+
+    assert spread_10 < spread_0
+    assert spread_30 < spread_10
+
+
+def test_january_dunkelflaute_price_spikes(weather_2030: pd.DataFrame) -> None:
+    """January 15-21 Dunkelflaute exhibits clear scarcity price spikes vs annual mean and May."""
+    out = MarketEngine(_base_config(forecast_noise_scale=0.0)).simulate(weather_2030)
+    ts = out[MarketOutputColumns.TIMESTAMP]
+    prices = out[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH]
+
+    dunkelflaute_mask = (ts.dt.month == 1) & (ts.dt.day >= 15) & (ts.dt.day <= 21)
+    may_mask = (ts.dt.month == 5) & (ts.dt.day >= 8) & (ts.dt.day <= 14)
+
+    annual_mean = float(prices.mean())
+    dunkel_mean = float(prices[dunkelflaute_mask].mean())
+    dunkel_peak = float(prices[dunkelflaute_mask].max())
+    may_mean = float(prices[may_mask].mean())
+
+    assert dunkel_mean > annual_mean * 1.5
+    assert dunkel_mean > may_mean * 2.0
+    assert dunkel_peak > 200.0
+
+
+def test_evening_ramp_penalty() -> None:
+    """Positive d(RL)/dt raises prices, with extra amplification during 17:00-20:00."""
+    cfg = _base_config(forecast_noise_scale=0.0)
+    params = PriceModelParams()
+
+    # Construct two identical 2-step positive ramps (+2 GW in 15 min = +8 GW/h):
+    # one at 13:00 (midday) and one at 18:00 (evening window 17:00-20:00).
+    ts_midday = pd.date_range("2030-06-01 12:45:00", periods=2, freq="15min", tz=DEFAULT_TIMEZONE)
+    ts_evening = pd.date_range("2030-06-01 17:45:00", periods=2, freq="15min", tz=DEFAULT_TIMEZONE)
+
+    rl_flat = np.array([10.0, 10.0])
+    rl_ramp = np.array([8.0, 10.0])
+
+    p_flat_midday = compute_epex_actual(rl_flat, ts_midday, cfg, params)[1]
+    p_ramp_midday = compute_epex_actual(rl_ramp, ts_midday, cfg, params)[1]
+    p_ramp_evening = compute_epex_actual(rl_ramp, ts_evening, cfg, params)[1]
+
+    # Positive ramp strictly increases price at identical L_eff = 10 GW
+    assert p_ramp_midday > p_flat_midday
+    # Evening ramp penalty is amplified by evening_ramp_multiplier (1.6x)
+    midday_premium = p_ramp_midday - p_flat_midday
+    evening_premium = p_ramp_evening - p_flat_midday
+    assert evening_premium > midday_premium
+    assert np.isclose(evening_premium / midday_premium, params.evening_ramp_multiplier, rtol=1e-4)
+
+
+def test_forecast_noise_zero_and_ar1_correlation(weather_2030: pd.DataFrame) -> None:
+    """Zero noise yields exact forecast; positive noise yields autocorrelated AR(1) errors."""
+    out_exact = MarketEngine(_base_config(forecast_noise_scale=0.0), seed=42).simulate(weather_2030)
+    assert np.array_equal(
+        out_exact[MarketOutputColumns.EPEX_FORECAST_EUR_MWH].to_numpy(),
+        out_exact[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(),
+    )
+
+    cfg_noisy = _base_config(forecast_noise_scale=0.08)
+    out_noisy_1 = MarketEngine(cfg_noisy, seed=123).simulate(weather_2030)
+    out_noisy_2 = MarketEngine(cfg_noisy, seed=123).simulate(weather_2030)
+
+    # Reproducibility for identical seed
+    assert np.array_equal(
+        out_noisy_1[MarketOutputColumns.EPEX_FORECAST_EUR_MWH].to_numpy(),
+        out_noisy_2[MarketOutputColumns.EPEX_FORECAST_EUR_MWH].to_numpy(),
+    )
+
+    err = (
+        out_noisy_1[MarketOutputColumns.EPEX_FORECAST_EUR_MWH].to_numpy()
+        - out_noisy_1[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy()
+    )
+    assert float(np.std(err)) > 1.0
+    lag1_autocorr = float(np.corrcoef(err[:-1], err[1:])[0, 1])
+    assert lag1_autocorr > 0.5
+
+
+def test_calibrator_reduces_rmse_on_synthetic_entsoe_csv(
+    tmp_path: Path,
+    weather_2030: pd.DataFrame,
+) -> None:
+    """calibrate_price_model fits a synthetic ENTSO-E CSV and demonstrably reduces RMSE."""
+    cfg = _base_config(grid_battery_gwh=0.0, forecast_noise_scale=0.0)
+    true_params = PriceModelParams(
+        surplus_base_eur_mwh=20.0,
+        surplus_deep_eur_mwh=70.0,
+        surplus_curtail_gw=5.0,
+        gas_mid_gw=3.0,
+        merit_slope_eur_mwh_gw=2.2,
+        scarcity_threshold_gw=15.0,
+        scarcity_scale_eur_mwh=30.0,
+        scarcity_exp_rate=0.40,
+        ramp_penalty_eur_mwh_per_gwh=6.0,
+    )
+
+    # Simulate on full year with true_params, then take slices covering
+    # both Dunkelflaute (Jan) and sunny May (offset +4 to avoid synthetic midnight boundary jump)
+    out_full = MarketEngine(cfg, params=true_params).simulate(weather_2030)
+    jan_slice = out_full.iloc[14 * 96 + 4 : 21 * 96]
+    may_slice = out_full.iloc[127 * 96 + 4 : 134 * 96]
+    out_true = pd.concat([jan_slice, may_slice], ignore_index=True)
+
+    # Generate synthetic "historical" ENTSO-E prices from true_params + tiny measurement noise
+    rng = np.random.default_rng(7)
+    noisy_prices = out_true[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy() + rng.normal(
+        0.0, 0.5, size=len(out_true)
+    )
+
+    csv_path = tmp_path / "entsoe_historical.csv"
+    pd.DataFrame(
+        {
+            "timestamp": out_true[MarketOutputColumns.TIMESTAMP],
+            "residual_load_gw": out_true[MarketOutputColumns.RESIDUAL_LOAD_GW],
+            "epex_actual_eur_mwh": noisy_prices,
+        }
+    ).to_csv(csv_path, index=False)
+
+    # Perturbed initial guess far from true_params
+    perturbed_init = PriceModelParams(
+        surplus_base_eur_mwh=5.0,
+        surplus_deep_eur_mwh=20.0,
+        surplus_curtail_gw=10.0,
+        gas_mid_gw=6.0,
+        merit_slope_eur_mwh_gw=0.2,
+        scarcity_threshold_gw=18.0,
+        scarcity_scale_eur_mwh=10.0,
+        scarcity_exp_rate=0.20,
+        ramp_penalty_eur_mwh_per_gwh=1.0,
+    )
+
+    result = calibrate_price_model(csv_path, cfg, initial_params=perturbed_init)
+    assert isinstance(result, CalibrationResult)
+    assert result.n_samples == len(out_true)
+    assert result.rmse_eur_mwh < result.initial_rmse_eur_mwh * 0.1
+    assert result.rmse_eur_mwh < 2.0
+    assert result.mae_eur_mwh < 1.0
+
+
+def test_calibrator_supports_load_and_cf_columns(
+    tmp_path: Path,
+    weather_2030: pd.DataFrame,
+) -> None:
+    """calibrate_price_model derives residual load when CSV provides load + CF columns."""
+    cfg = _base_config(grid_battery_gwh=0.0, forecast_noise_scale=0.0)
+    out_full = MarketEngine(cfg).simulate(weather_2030)
+
+    week_w = weather_2030.iloc[14 * 96 + 4 : 21 * 96]
+    week_m = out_full.iloc[14 * 96 + 4 : 21 * 96]
+
+    csv_path = tmp_path / "entsoe_load_cf.csv"
+    pd.DataFrame(
+        {
+            "datetime": week_w["timestamp"],
+            "nl_load_gw": week_w["nl_load_gw"],
+            "nl_pv_cf": week_w["nl_pv_cf"],
+            "nl_wind_cf": week_w["nl_wind_cf"],
+            "de_wind_cf": week_w["de_wind_cf"],
+            "price_eur_mwh": week_m[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH],
+        }
+    ).to_csv(csv_path, index=False)
+
+    perturbed_init = PriceModelParams(
+        merit_slope_eur_mwh_gw=0.2,
+        scarcity_threshold_gw=17.5,
+        scarcity_scale_eur_mwh=10.0,
+    )
+    result = calibrate_price_model(csv_path, cfg, initial_params=perturbed_init)
+    assert result.n_samples == len(week_w)
+    assert result.rmse_eur_mwh < result.initial_rmse_eur_mwh * 0.25

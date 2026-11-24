@@ -1,15 +1,27 @@
-"""Market Engine stub for WP1: Electricity Market & Price Formation Simulator.
+"""Market Engine orchestrator for WP1: Electricity Market & Price Formation Simulator.
 
-Responsible for:
-- Computing Dutch residual load: L_res = L_NL - (PV_NL + Wind_NL + cross-border effects)
-- Merit-order dispatch including gas (TTF), CO2 pricing, and peaker plants
-- Grid battery energy storage system (BESS) peak-shaving / arbitrage dispatch
-- Generating actual and day-ahead forecasted EPEX wholesale electricity spot prices.
+Pipeline:
+1. Validate WeatherDataFrame against shared schema.
+2. Compute Dutch residual load (NL PV + NL wind + bounded DE wind spillover) and dispatch
+   the causal rolling-horizon virtual grid battery (`residual_load.py`).
+3. Compute realized 15-minute EPEX spot prices via the 3-regime S-curve + ramp penalty
+   and generate correlated Day-Ahead forecast prices (`price_model.py`).
+4. Validate and return MarketOutputFrame.
 """
 
 from __future__ import annotations
 
+from typing import Optional
+
+import numpy as np
 import pandas as pd
+
+from src.market_engine.price_model import (
+    PriceModelParams,
+    compute_epex_actual,
+    generate_epex_forecast,
+)
+from src.market_engine.residual_load import ResidualLoadResult, compute_residual_load
 from src.shared.contracts import (
     MarketOutputColumns,
     MarketScenarioConfig,
@@ -22,49 +34,83 @@ from src.shared.contracts import (
 class MarketEngine:
     """Simulates the 15-minute Dutch wholesale electricity market under future renewable scenarios."""
 
-    def __init__(self, config: MarketScenarioConfig) -> None:
+    def __init__(
+        self,
+        config: MarketScenarioConfig,
+        params: Optional[PriceModelParams] = None,
+        seed: int = 42,
+    ) -> None:
         self.config = config
+        self.params = params if params is not None else PriceModelParams()
+        self.seed = seed
+        self.last_residual_load: Optional[ResidualLoadResult] = None
 
     def simulate(self, weather_df: pd.DataFrame) -> pd.DataFrame:
-        """Simulates EPEX day-ahead market pricing for the entire weather year.
+        """Simulates EPEX day-ahead market pricing for the weather time series.
 
         Parameters
         ----------
         weather_df : pd.DataFrame
-            Validated 35,040-quarter WeatherDataFrame.
+            Validated WeatherDataFrame (e.g. 35,040 quarter-hours for a full year).
 
         Returns
         -------
         pd.DataFrame
             Validated MarketOutputFrame containing:
-            ['timestamp', 'residual_load_gw', 'epex_actual_eur_mwh', 'epex_forecast_eur_mwh']
+            ``['timestamp', 'residual_load_gw', 'epex_actual_eur_mwh', 'epex_forecast_eur_mwh']``
+        """
+        output_df, _ = self.simulate_detailed(weather_df)
+        return output_df
+
+    def simulate_detailed(
+        self,
+        weather_df: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, ResidualLoadResult]:
+        """Runs the full market simulation and returns both MarketOutputFrame and diagnostics.
+
+        Parameters
+        ----------
+        weather_df : pd.DataFrame
+            Validated WeatherDataFrame.
+
+        Returns
+        -------
+        tuple[pd.DataFrame, ResidualLoadResult]
+            ``(market_output_df, residual_load_result)``
         """
         weather_df = validate_weather_dataframe(weather_df)
 
-        # STUB IMPLEMENTATION FOR SUB-AGENT TO COMPLETE:
-        # 1. Total renewable generation [GW]
-        pv_gen_gw = weather_df[WeatherColumns.NL_PV_CF] * self.config.nl_pv_gw
-        wind_gen_gw = weather_df[WeatherColumns.NL_WIND_CF] * self.config.nl_wind_gw
-        renewable_gen_gw = pv_gen_gw + wind_gen_gw
+        # 1. Residual load & causal virtual grid battery dispatch
+        rl_result = compute_residual_load(weather_df, self.config)
+        self.last_residual_load = rl_result
 
-        # 2. Residual load [GW]
-        residual_load_gw = weather_df[WeatherColumns.NL_LOAD_GW] - renewable_gen_gw
+        # 2. Realized 3-regime EPEX spot prices [EUR/MWh]
+        timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
+        epex_actual = compute_epex_actual(
+            effective_residual_load_gw=rl_result.effective_residual_load_gw,
+            timestamps=timestamps,
+            config=self.config,
+            params=self.params,
+        )
 
-        # 3. Baseline price estimation stub (Merit-order curve placeholder)
-        # Marginal gas generator cost: (gas_price / efficiency 0.50) + (emission_factor 0.37 * co2_price)
-        marginal_gas_cost = (self.config.ttf_gas_eur_mwh / 0.50) + (0.37 * self.config.co2_eur_ton)
-        base_price = 40.0 + (residual_load_gw / 15.0) * marginal_gas_cost
-
-        # Forecast stub with noise
-        forecast_price = base_price * 0.98
+        # 3. Correlated Day-Ahead forecasted EPEX prices [EUR/MWh]
+        epex_forecast = generate_epex_forecast(
+            epex_actual_eur_mwh=epex_actual,
+            pv_gen_gw=rl_result.pv_gen_gw,
+            wind_gen_gw=rl_result.wind_gen_gw,
+            config=self.config,
+            params=self.params,
+            seed=self.seed,
+        )
 
         output_df = pd.DataFrame(
             {
-                MarketOutputColumns.TIMESTAMP: weather_df[WeatherColumns.TIMESTAMP],
-                MarketOutputColumns.RESIDUAL_LOAD_GW: residual_load_gw.round(3),
-                MarketOutputColumns.EPEX_ACTUAL_EUR_MWH: base_price.round(2),
-                MarketOutputColumns.EPEX_FORECAST_EUR_MWH: forecast_price.round(2),
+                MarketOutputColumns.TIMESTAMP: timestamps,
+                MarketOutputColumns.RESIDUAL_LOAD_GW: np.round(rl_result.raw_residual_load_gw, 3),
+                MarketOutputColumns.EPEX_ACTUAL_EUR_MWH: np.round(epex_actual, 2),
+                MarketOutputColumns.EPEX_FORECAST_EUR_MWH: np.round(epex_forecast, 2),
             }
         )
 
-        return validate_market_output_frame(output_df, expected_rows=len(weather_df))
+        validated = validate_market_output_frame(output_df, expected_rows=len(weather_df))
+        return validated, rl_result
