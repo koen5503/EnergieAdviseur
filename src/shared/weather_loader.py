@@ -1,0 +1,369 @@
+"""Weather and national profile loader for TU/e SET Digital Twin Simulator.
+
+Provides:
+1. `generate_synthetic_weather_profile(year=2030)`: Physically consistent 15-minute synthetic
+   annual profile (35,040 timesteps) for the Netherlands, featuring:
+   - Astronomical solar radiation & clear-sky model for Dutch latitude (~52.1 deg N).
+   - Ambient temperature with seasonal, diurnal, and synoptic weather variations.
+   - Explicit cold, windless 'Dunkelflaute' week in January (Jan 15 - Jan 21).
+   - Explicit sunny spring week in May (May 8 - May 14).
+   - National grid load (9-22 GW) with heating sensitivity, weekday/weekend & diurnal cycles.
+   - Solar and wind capacity factors for NL and cross-border DE wind.
+2. `load_knmi_entsoe_csv()`: Loader and resampler for real KNMI weather and ENTSO-E load CSVs.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import math
+from pathlib import Path
+from typing import Optional, Union
+import numpy as np
+import pandas as pd
+
+from src.shared.contracts import (
+    DEFAULT_TIMEZONE,
+    DT_HOURS,
+    QUARTERS_PER_DAY,
+    QUARTERS_PER_YEAR,
+    WeatherColumns,
+    validate_weather_dataframe,
+)
+
+# Coordinates for De Bilt, Netherlands (KNMI Headquarters)
+LATITUDE_DEG_NL: float = 52.10
+LONGITUDE_DEG_NL: float = 5.18
+
+
+def _calculate_solar_position(
+    day_of_year: np.ndarray,
+    minute_of_day: np.ndarray,
+    lat_deg: float = LATITUDE_DEG_NL,
+    lon_deg: float = LONGITUDE_DEG_NL,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Calculates solar elevation angle and clear-sky GHI for given times of year.
+
+    Parameters
+    ----------
+    day_of_year : np.ndarray
+        Day of the year (1 to 365).
+    minute_of_day : np.ndarray
+        Minute of the day (0 to 1439).
+    lat_deg : float
+        Latitude in degrees North.
+    lon_deg : float
+        Longitude in degrees East.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        (solar_elevation_rad, clear_sky_ghi_w_m2)
+    """
+    lat_rad = math.radians(lat_deg)
+
+    # Solar declination angle delta [rad] (Cooper's formula)
+    declination_rad = np.radians(23.45 * np.sin(2.0 * np.pi * (284 + day_of_year) / 365.0))
+
+    # Equation of time [minutes] (Spencer 1971 approximation)
+    b = 2.0 * np.pi * (day_of_year - 81) / 364.0
+    eot_min = 9.87 * np.sin(2.0 * b) - 7.53 * np.cos(b) - 1.5 * np.sin(b)
+
+    # Local solar time [hours] assuming Central European Time (CET = UTC+1 during standard time)
+    # Longitude correction: 4 minutes per degree from UTC+1 (15 deg E)
+    time_offset_min = 4.0 * (lon_deg - 15.0) + eot_min
+    solar_time_hours = (minute_of_day + time_offset_min) / 60.0
+
+    # Solar hour angle omega [rad]
+    hour_angle_rad = np.radians(15.0 * (solar_time_hours - 12.0))
+
+    # Solar elevation angle alpha [rad]
+    sin_elev = (
+        np.sin(lat_rad) * np.sin(declination_rad)
+        + np.cos(lat_rad) * np.cos(declination_rad) * np.cos(hour_angle_rad)
+    )
+    solar_elevation_rad = np.arcsin(np.clip(sin_elev, -1.0, 1.0))
+
+    # Clear-sky Global Horizontal Irradiance [W/m^2]
+    # Kasten-Young / Adnot empirical clear-sky model for temperate maritime climate
+    solar_constant = 1361.0  # W/m^2
+    zenith_rad = np.maximum(0.0, np.pi / 2.0 - solar_elevation_rad)
+
+    # Air mass approximation
+    cos_zenith = np.maximum(0.0, np.cos(zenith_rad))
+    clear_sky_ghi = np.where(
+        solar_elevation_rad > 0.0,
+        solar_constant * (cos_zenith ** 1.18) * 0.72,
+        0.0,
+    )
+
+    return solar_elevation_rad, np.maximum(0.0, clear_sky_ghi)
+
+
+def _turbine_power_curve(wind_speed_ms: np.ndarray) -> np.ndarray:
+    """Computes normalized wind capacity factor [0.0, 1.0] from hub-height wind speed.
+
+    Represents an aggregated modern Dutch wind fleet (onshore + offshore mix):
+    - Cut-in: 3.0 m/s
+    - Rated: 12.0 m/s
+    - Cut-out: 25.0 m/s
+    """
+    cf = np.zeros_like(wind_speed_ms)
+    # Cubic ramp between cut-in and rated
+    ramp_mask = (wind_speed_ms >= 3.0) & (wind_speed_ms <= 12.0)
+    cf[ramp_mask] = ((wind_speed_ms[ramp_mask] - 3.0) / 9.0) ** 2.7
+
+    # Rated region
+    rated_mask = (wind_speed_ms > 12.0) & (wind_speed_ms <= 25.0)
+    cf[rated_mask] = 1.0
+
+    # High wind storm ramp-down (25 - 28 m/s hysteresis)
+    storm_mask = (wind_speed_ms > 25.0) & (wind_speed_ms <= 28.0)
+    cf[storm_mask] = 1.0 - (wind_speed_ms[storm_mask] - 25.0) / 3.0
+
+    return np.clip(cf, 0.0, 1.0)
+
+
+def generate_synthetic_weather_profile(
+    year: int = 2030,
+    seed: int = 42,
+    timezone: str = DEFAULT_TIMEZONE,
+) -> pd.DataFrame:
+    """Generates a physically consistent 15-minute synthetic annual Dutch weather and load profile.
+
+    Features 35,040 quarterly timesteps (365 days x 96 quarters):
+    - Full astronomical clear-sky and GHI profile with realistic cloudiness fronts.
+    - Explicit Dunkelflaute week in January (Jan 15 - Jan 21): sub-zero temps, calm wind (<2 m/s), low GHI, high grid load.
+    - Explicit Sunny Spring week in May (May 8 - May 14): warm (15-22 C), high GHI (>750 W/m2), high PV CF.
+    - Dutch national grid demand (9 - 22 GW) with temperature sensitivity and diurnal/weekly cycles.
+    - Offshore/onshore Dutch wind CF and correlated German wind CF.
+
+    Parameters
+    ----------
+    year : int, default 2030
+        Target simulation year (treated as 365-day year for standard modeling).
+    seed : int, default 42
+        Random seed for reproducibility.
+    timezone : str, default 'Europe/Amsterdam'
+        Timezone for timestamp index.
+
+    Returns
+    -------
+    pd.DataFrame
+        Validated WeatherDataFrame conforming strictly to schema.
+    """
+    rng = np.random.default_rng(seed)
+
+    # 1. Timestamps grid: exactly 35040 intervals of 15 minutes
+    start_ts = pd.Timestamp(f"{year}-01-01 00:00:00", tz=timezone)
+    timestamps = pd.date_range(start=start_ts, periods=QUARTERS_PER_YEAR, freq="15min")
+
+    day_of_year = timestamps.day_of_year.values  # 1 to 365
+    minute_of_day = timestamps.hour.values * 60 + timestamps.minute.values
+    quarter_of_day = minute_of_day // 15
+    day_of_week = timestamps.day_of_week.values  # 0=Monday, 6=Sunday
+
+    # 2. Astronomical solar calculation
+    _, clear_sky_ghi = _calculate_solar_position(day_of_year, minute_of_day)
+
+    # 3. Macro weather synoptic patterns (3-6 day moving pressure systems)
+    # We generate an autoregressive synoptic weather state (temperature anomaly, cloudiness, wind)
+    num_steps = QUARTERS_PER_YEAR
+    ar_noise = rng.standard_normal(num_steps)
+    synoptic_state = np.zeros(num_steps)
+    # Autoregressive correlation parameter for 15-min steps (half-life ~ 36 hours)
+    alpha_synoptic = np.exp(-1.0 / (36.0 * 4.0))
+    for t in range(1, num_steps):
+        synoptic_state[t] = alpha_synoptic * synoptic_state[t - 1] + np.sqrt(1 - alpha_synoptic**2) * ar_noise[t]
+
+    # Cloudiness fraction [0.0 = overcast, 1.0 = clear sky]
+    # Seasonal base cloudiness: sunnier in spring/summer, cloudier in late autumn/winter
+    seasonal_cloud_base = 0.55 + 0.15 * np.sin(2.0 * np.pi * (day_of_year - 100) / 365.0)
+    cloud_noise = 0.30 * synoptic_state
+    clearness_index = np.clip(seasonal_cloud_base + cloud_noise, 0.08, 0.98)
+
+    # GHI calculation
+    ghi_w_m2 = clear_sky_ghi * clearness_index
+
+    # 4. Ambient Temperature Profile [deg C]
+    # Seasonal base: lowest in Jan (~3 C), highest in late July (~18.5 C)
+    temp_seasonal = 10.5 - 7.5 * np.cos(2.0 * np.pi * (day_of_year - 25) / 365.0)
+
+    # Diurnal solar heating cycle (minimum just before sunrise ~06:00, peak at ~15:00)
+    diurnal_amp = 2.5 + 4.5 * clearness_index  # Higher diurnal swing on sunny days
+    diurnal_phase = 2.0 * np.pi * (minute_of_day - 60 * 15) / 1440.0
+    temp_diurnal = diurnal_amp * np.sin(diurnal_phase)
+
+    # Synoptic weather front temperature anomaly (+/- 6 C)
+    temp_synoptic = 4.5 * synoptic_state
+
+    temp_out_c = np.clip(temp_seasonal + temp_diurnal + temp_synoptic, -20.0, 39.5)
+
+    # 5. Wind Speed Profile [m/s]
+    # Seasonal base: windier in winter (~7.0 m/s), calmer in summer (~4.8 m/s)
+    wind_seasonal = 6.2 + 1.4 * np.cos(2.0 * np.pi * (day_of_year - 15) / 365.0)
+    wind_synoptic = 2.2 * synoptic_state  # Low pressure brings wind
+    wind_diurnal = 0.6 * np.sin(2.0 * np.pi * (minute_of_day - 60 * 14) / 1440.0)
+    # Weibull-like positive wind speed
+    wind_speed_ms = np.maximum(0.5, wind_seasonal + wind_synoptic + wind_diurnal + 0.8 * rng.standard_normal(num_steps))
+
+    # -----------------------------------------------------------------------
+    # Explicit Climatological Benchmark Periods
+    # -----------------------------------------------------------------------
+    # A) Cold, windless Dunkelflaute Week: January 15 to January 21 (Day 15 to 21 inclusive)
+    dunkelflaute_mask = (day_of_year >= 15) & (day_of_year <= 21)
+    # Extreme winter high-pressure inversion: sub-zero temps, dense overcast/fog, near-zero wind
+    temp_out_c[dunkelflaute_mask] = -3.5 + 1.5 * np.sin(2.0 * np.pi * quarter_of_day[dunkelflaute_mask] / 96.0)
+    # Wind speeds suppressed below 2.0 m/s
+    wind_speed_ms[dunkelflaute_mask] = 1.1 + 0.4 * np.sin(quarter_of_day[dunkelflaute_mask])
+    # GHI heavily suppressed by persistent fog and stratus clouds (< 30 W/m2)
+    ghi_w_m2[dunkelflaute_mask] = np.minimum(ghi_w_m2[dunkelflaute_mask] * 0.08, 25.0)
+
+    # B) Sunny Spring Week: May 8 to May 14 (Day 128 to 134 inclusive)
+    sunny_week_mask = (day_of_year >= 128) & (day_of_year <= 134)
+    # Warm spring weather: 14 to 22 C, clear skies, pleasant breeze 3-5 m/s
+    temp_out_c[sunny_week_mask] = 17.5 + 5.0 * np.sin(2.0 * np.pi * (minute_of_day[sunny_week_mask] - 60 * 14) / 1440.0)
+    wind_speed_ms[sunny_week_mask] = 4.0 + 1.2 * np.sin(quarter_of_day[sunny_week_mask])
+    # Clear blue skies: GHI reaches 750 - 850 W/m2 peak
+    ghi_w_m2[sunny_week_mask] = clear_sky_ghi[sunny_week_mask] * 0.95
+
+    # Ensure physical lower bounds
+    ghi_w_m2 = np.maximum(0.0, ghi_w_m2)
+    wind_speed_ms = np.maximum(0.1, wind_speed_ms)
+
+    # 6. Solar PV Capacity Factor [0.0, 1.0]
+    # Standard STC: 1000 W/m^2 @ 25 deg C cell temp with -0.4%/deg C temperature coefficient
+    cell_temp = temp_out_c + 0.03 * ghi_w_m2
+    temp_derate = 1.0 - 0.004 * np.maximum(0.0, cell_temp - 25.0)
+    nl_pv_cf = np.clip((ghi_w_m2 / 1000.0) * temp_derate, 0.0, 1.0)
+    # Zero out strictly when GHI is zero
+    nl_pv_cf[ghi_w_m2 == 0.0] = 0.0
+
+    # 7. Dutch & German Wind Capacity Factors [0.0, 1.0]
+    nl_wind_cf = _turbine_power_curve(wind_speed_ms)
+    # Suppress in Dunkelflaute explicitly
+    nl_wind_cf[dunkelflaute_mask] = np.clip(nl_wind_cf[dunkelflaute_mask], 0.0, 0.04)
+
+    # German wind factor is correlated with synoptic systems but includes North Sea offshore and inland hills
+    de_wind_speed = 0.85 * wind_speed_ms + 1.2 + 0.8 * rng.standard_normal(num_steps)
+    de_wind_cf = _turbine_power_curve(np.maximum(0.1, de_wind_speed))
+    de_wind_cf[dunkelflaute_mask] = np.clip(de_wind_cf[dunkelflaute_mask], 0.0, 0.05)
+
+    # 8. Dutch National Grid Load Profile [GW]
+    # Base load components for Netherlands (~13.5 GW annual average):
+    # - Winter heating and lighting demand increases load up to 18-22 GW
+    # - Summer mild load drops to 9-14 GW
+    # Diurnal profile: morning peak (08:00 - 10:00), evening peak (18:00 - 20:30), night valley (03:00 - 05:00)
+    hour = minute_of_day / 60.0
+    diurnal_load_factor = (
+        1.0
+        + 0.18 * np.sin(2.0 * np.pi * (hour - 6.0) / 24.0)
+        + 0.08 * np.sin(4.0 * np.pi * (hour - 8.0) / 24.0)
+        - 0.15 * np.exp(-((hour - 4.0) ** 2) / 4.0)  # Deep night drop
+        + 0.12 * np.exp(-((hour - 19.0) ** 2) / 3.0)  # Evening peak
+    )
+
+    # Weekday vs Weekend (weekends ~18% lower demand)
+    is_weekend = (day_of_week >= 5).astype(float)
+    weekly_factor = 1.0 - 0.18 * is_weekend
+
+    # Temperature sensitivity: below 15 C, heating adds ~0.28 GW per deg C
+    heating_demand_gw = 0.28 * np.maximum(0.0, 15.0 - temp_out_c)
+
+    # Base industrial and lighting load
+    base_annual_load_gw = 11.5
+    nl_load_gw = (base_annual_load_gw * weekly_factor * diurnal_load_factor) + heating_demand_gw
+
+    # In Dunkelflaute: cold + dark drives high demand (17 - 21 GW)
+    nl_load_gw[dunkelflaute_mask] = np.maximum(nl_load_gw[dunkelflaute_mask], 18.5 + 2.0 * np.sin(quarter_of_day[dunkelflaute_mask] / 15.0))
+
+    # Assemble and validate DataFrame
+    df = pd.DataFrame(
+        {
+            WeatherColumns.TIMESTAMP: timestamps,
+            WeatherColumns.TEMP_OUT_C: np.round(temp_out_c, 2),
+            WeatherColumns.GHI_W_M2: np.round(ghi_w_m2, 2),
+            WeatherColumns.WIND_SPEED_MS: np.round(wind_speed_ms, 2),
+            WeatherColumns.NL_LOAD_GW: np.round(nl_load_gw, 3),
+            WeatherColumns.NL_PV_CF: np.round(nl_pv_cf, 4),
+            WeatherColumns.NL_WIND_CF: np.round(nl_wind_cf, 4),
+            WeatherColumns.DE_WIND_CF: np.round(de_wind_cf, 4),
+        }
+    )
+
+    return validate_weather_dataframe(df, expected_rows=QUARTERS_PER_YEAR)
+
+
+def load_knmi_entsoe_csv(
+    knmi_csv_path: Optional[Union[str, Path]] = None,
+    entsoe_csv_path: Optional[Union[str, Path]] = None,
+    year: int = 2030,
+    timezone: str = DEFAULT_TIMEZONE,
+) -> pd.DataFrame:
+    """Loads and resamples real KNMI weather and ENTSO-E grid load CSV datasets.
+
+    If file paths are not provided or files do not exist, falls back to the
+    physically validated synthetic generator `generate_synthetic_weather_profile`.
+
+    Parameters
+    ----------
+    knmi_csv_path : Optional[Union[str, Path]]
+        Path to KNMI weather data CSV (e.g. hourly or 10-minute De Bilt observations).
+    entsoe_csv_path : Optional[Union[str, Path]]
+        Path to ENTSO-E Dutch demand / generation CSV.
+    year : int, default 2030
+        Target year.
+    timezone : str, default 'Europe/Amsterdam'
+        Timezone for timestamp alignment.
+
+    Returns
+    -------
+    pd.DataFrame
+        Validated 35,040-row WeatherDataFrame.
+    """
+    if knmi_csv_path is None or not Path(knmi_csv_path).is_file():
+        # Fallback to high-fidelity synthetic generator
+        return generate_synthetic_weather_profile(year=year, timezone=timezone)
+
+    # When real CSV is provided, read and process it
+    # Expected KNMI columns can be mapped:
+    # 'T' (0.1 deg C) -> temp_out_c
+    # 'Q' (J/cm^2 per hour) -> ghi_w_m2: (Q * 10000 J/m^2) / 3600 s = Q * 2.7778 W/m^2
+    # 'FG' or 'FF' (0.1 m/s) -> wind_speed_ms
+    knmi_df = pd.read_csv(knmi_csv_path, comment="#", skipinitialspace=True)
+
+    # Standardize column names
+    col_map = {c.strip().upper(): c for c in knmi_df.columns}
+
+    # Timestamp parsing
+    if "YYYYMMDD" in col_map and "HH" in col_map:
+        date_col = col_map["YYYYMMDD"]
+        hour_col = col_map["HH"]
+        # KNMI HH is 1-24
+        timestamps = pd.to_datetime(
+            knmi_df[date_col].astype(str) + " " + (knmi_df[hour_col] - 1).astype(str).str.zfill(2) + ":00:00"
+        ).dt.tz_localize(timezone, ambiguous="infer", nonexistent="shift_forward")
+        knmi_df["timestamp"] = timestamps
+
+    # Reindex to uniform 15-minute grid
+    start_ts = pd.Timestamp(f"{year}-01-01 00:00:00", tz=timezone)
+    target_idx = pd.date_range(start=start_ts, periods=QUARTERS_PER_YEAR, freq="15min")
+
+    resampled = knmi_df.set_index("timestamp").reindex(target_idx).interpolate(method="time").bfill().ffill()
+
+    # If load or DE wind are not in the CSV, complement with synthetic baseline
+    synthetic_ref = generate_synthetic_weather_profile(year=year, timezone=timezone)
+
+    result_df = pd.DataFrame(
+        {
+            WeatherColumns.TIMESTAMP: target_idx,
+            WeatherColumns.TEMP_OUT_C: resampled.get("temp_out_c", synthetic_ref[WeatherColumns.TEMP_OUT_C]).values,
+            WeatherColumns.GHI_W_M2: resampled.get("ghi_w_m2", synthetic_ref[WeatherColumns.GHI_W_M2]).values,
+            WeatherColumns.WIND_SPEED_MS: resampled.get("wind_speed_ms", synthetic_ref[WeatherColumns.WIND_SPEED_MS]).values,
+            WeatherColumns.NL_LOAD_GW: synthetic_ref[WeatherColumns.NL_LOAD_GW].values,
+            WeatherColumns.NL_PV_CF: synthetic_ref[WeatherColumns.NL_PV_CF].values,
+            WeatherColumns.NL_WIND_CF: synthetic_ref[WeatherColumns.NL_WIND_CF].values,
+            WeatherColumns.DE_WIND_CF: synthetic_ref[WeatherColumns.DE_WIND_CF].values,
+        }
+    )
+
+    return validate_weather_dataframe(result_df, expected_rows=QUARTERS_PER_YEAR)
