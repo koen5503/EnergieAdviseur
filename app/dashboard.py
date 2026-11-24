@@ -75,7 +75,7 @@ with tab_dunkel:
         yaxis2=dict(title="National Load (GW)", overlaying="y", side="right"),
         legend=dict(orientation="h", y=-0.2),
     )
-    st.plotly_chart(fig_dunkel, use_container_width=True)
+    st.plotly_chart(fig_dunkel, width='stretch')
 
 with tab_spring:
     st.markdown("### Sunny Spring Week (May 8 - May 14): High solar irradiance (>750 W/m²), mild temps (15-22 °C), high PV capacity factor.")
@@ -89,7 +89,7 @@ with tab_spring:
         yaxis2=dict(title="Outdoor Temp (°C)", overlaying="y", side="right"),
         legend=dict(orientation="h", y=-0.2),
     )
-    st.plotly_chart(fig_spring, use_container_width=True)
+    st.plotly_chart(fig_spring, width='stretch')
 
 with tab_full:
     st.markdown("### Annual Temperature and Irradiance Overview")
