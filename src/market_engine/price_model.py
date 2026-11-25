@@ -12,7 +12,7 @@ Regimes:
 from __future__ import annotations
 
 import math
-from typing import Union
+from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -162,6 +162,7 @@ def compute_epex_actual(
     timestamps: Union[pd.Series, pd.DatetimeIndex, np.ndarray],
     config: MarketScenarioConfig,
     params: PriceModelParams = PriceModelParams(),
+    ttf_gas_series_eur_mwh: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Computes realized 15-minute EPEX spot prices [EUR/MWh] from effective residual load.
 
@@ -175,6 +176,9 @@ def compute_epex_actual(
         Market scenario configuration (provides TTF gas and CO2 prices).
     params : PriceModelParams, default PriceModelParams()
         Non-linear price curve parameters.
+    ttf_gas_series_eur_mwh : Optional[np.ndarray], default None
+        Optional time-varying TTF natural gas price series in [EUR/MWh_th] of length ``n``.
+        When omitted, scalar ``config.ttf_gas_eur_mwh`` is used across all timesteps.
 
     Returns
     -------
@@ -186,9 +190,18 @@ def compute_epex_actual(
     if n == 0:
         return np.zeros(0, dtype=float)
 
-    # Gas-plateau marginal cost anchor [EUR/MWh]
+    # Gas-plateau marginal cost anchor [EUR/MWh] (scalar or time-varying array)
+    if ttf_gas_series_eur_mwh is not None:
+        ttf_vals = np.asarray(ttf_gas_series_eur_mwh, dtype=float)
+        if len(ttf_vals) != n:
+            raise ValueError(
+                f"ttf_gas_series_eur_mwh length ({len(ttf_vals)}) must match residual load ({n})."
+            )
+    else:
+        ttf_vals = config.ttf_gas_eur_mwh
+
     p_gas = (
-        params.gas_efficiency_factor * config.ttf_gas_eur_mwh
+        params.gas_efficiency_factor * ttf_vals
         + params.co2_intensity_t_mwh * config.co2_eur_ton
     )
 

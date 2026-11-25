@@ -42,6 +42,7 @@ class CalibrationResult:
     success: bool
     n_samples: int
     message: str
+    used_time_varying_ttf: bool = False
 
 
 def _find_column(col_map: dict[str, str], candidates: Sequence[str]) -> Optional[str]:
@@ -55,8 +56,8 @@ def _find_column(col_map: dict[str, str], candidates: Sequence[str]) -> Optional
 def _extract_calibration_series(
     df: pd.DataFrame,
     config: MarketScenarioConfig,
-) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray]:
-    """Extracts (timestamps, residual_load_gw, epex_actual_eur_mwh) from an ENTSO-E CSV."""
+) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Extracts (timestamps, residual_load_gw, epex_actual_eur_mwh, optional ttf_gas_eur_mwh)."""
     col_map = {c.strip().lower(): c for c in df.columns}
 
     # 1. Target EPEX price column
@@ -130,14 +131,25 @@ def _extract_calibration_series(
 
     price = pd.to_numeric(df[price_col], errors="coerce")
 
+    # Optional time-varying TTF gas price column [EUR/MWh_th]
+    ttf_col = _find_column(
+        col_map,
+        ("ttf_gas_eur_mwh", "ttf_eur_mwh", "ttf_price_eur_mwh", "ttf", "gas_price_eur_mwh"),
+    )
+    ttf_series = pd.to_numeric(df[ttf_col], errors="coerce") if ttf_col is not None else None
+
     # 3. Timestamp column (optional fallback to synthetic 15-min grid)
     ts_col = _find_column(col_map, ("timestamp", "datetime", "time", "mtu", "date"))
     if ts_col is not None:
         parsed_ts = pd.to_datetime(df[ts_col], utc=True, errors="coerce")
         valid_mask = residual_load.notna() & price.notna() & parsed_ts.notna()
+        if ttf_series is not None:
+            valid_mask = valid_mask & ttf_series.notna() & (ttf_series > 0.0)
         timestamps = pd.DatetimeIndex(parsed_ts[valid_mask]).tz_convert(DEFAULT_TIMEZONE)
     else:
         valid_mask = residual_load.notna() & price.notna()
+        if ttf_series is not None:
+            valid_mask = valid_mask & ttf_series.notna() & (ttf_series > 0.0)
         timestamps = pd.date_range(
             start=pd.Timestamp(f"{config.year}-01-01 00:00:00", tz=DEFAULT_TIMEZONE),
             periods=int(valid_mask.sum()),
@@ -146,13 +158,14 @@ def _extract_calibration_series(
 
     rl_arr = residual_load[valid_mask].to_numpy(dtype=float)
     price_arr = price[valid_mask].to_numpy(dtype=float)
+    ttf_arr = ttf_series[valid_mask].to_numpy(dtype=float) if ttf_series is not None else None
 
     if len(rl_arr) < len(_FIT_SPEC):
         raise ValueError(
             f"Need at least {len(_FIT_SPEC)} valid rows for calibration, found {len(rl_arr)}."
         )
 
-    return timestamps, rl_arr, price_arr
+    return timestamps, rl_arr, price_arr, ttf_arr
 
 
 def calibrate_price_model(
@@ -182,7 +195,7 @@ def calibrate_price_model(
         raise FileNotFoundError(f"Calibration CSV not found: {path}")
 
     df = pd.read_csv(path)
-    timestamps, rl_arr, target_prices = _extract_calibration_series(df, config)
+    timestamps, rl_arr, target_prices, ttf_arr = _extract_calibration_series(df, config)
 
     base_params = initial_params if initial_params is not None else PriceModelParams()
     param_names = [spec[0] for spec in _FIT_SPEC]
@@ -197,7 +210,13 @@ def calibrate_price_model(
 
     def _residuals(x: np.ndarray) -> np.ndarray:
         candidate = _build_params(x)
-        pred = compute_epex_actual(rl_arr, timestamps, config, candidate)
+        pred = compute_epex_actual(
+            rl_arr,
+            timestamps,
+            config,
+            candidate,
+            ttf_gas_series_eur_mwh=ttf_arr,
+        )
         return pred - target_prices
 
     init_res = _residuals(x0)
@@ -224,4 +243,5 @@ def calibrate_price_model(
         success=bool(opt.success),
         n_samples=len(target_prices),
         message=str(opt.message),
+        used_time_varying_ttf=ttf_arr is not None,
     )

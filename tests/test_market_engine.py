@@ -313,3 +313,177 @@ def test_calibrator_supports_load_and_cf_columns(
     result = calibrate_price_model(csv_path, cfg, initial_params=perturbed_init)
     assert result.n_samples == len(week_w)
     assert result.rmse_eur_mwh < result.initial_rmse_eur_mwh * 0.25
+
+
+def test_entsoe_xml_parser_handles_pt15m_pt1h_and_ack() -> None:
+    """EntsoeClient.parse_xml parses PT15M/PT60M documents and ignores benign no-data acks."""
+    from src.market_engine.data_gatherer import EntsoeClient
+
+    xml_price = """<?xml version="1.0" encoding="UTF-8"?>
+    <Publication_MarketDocument xmlns="urn:iec62325.351:tc57wg16:451-3:publicationdocument:7:0">
+      <TimeSeries>
+        <Period>
+          <timeInterval><start>2024-05-10T10:00Z</start><end>2024-05-10T12:00Z</end></timeInterval>
+          <resolution>PT60M</resolution>
+          <Point><position>1</position><price.amount>-12.5</price.amount></Point>
+          <Point><position>2</position><price.amount>-25.0</price.amount></Point>
+        </Period>
+      </TimeSeries>
+    </Publication_MarketDocument>"""
+    df_price = EntsoeClient.parse_xml(xml_price, value_tag="price.amount", column_name="epex")
+    assert len(df_price) == 2
+    assert df_price.iloc[0, 0] == pytest.approx(-12.5)
+    assert df_price.iloc[1, 0] == pytest.approx(-25.0)
+    assert str(df_price.index.tz) == "UTC"
+
+    xml_ack = """<?xml version="1.0" encoding="UTF-8"?>
+    <Acknowledgement_MarketDocument xmlns="urn:iec62325.351:tc57wg16:451-1:acknowledgementdocument:7:0">
+      <Reason><text>No matching data found for Data item</text></Reason>
+    </Acknowledgement_MarketDocument>"""
+    df_empty = EntsoeClient.parse_xml(xml_ack, value_tag="quantity", column_name="load")
+    assert df_empty.empty
+
+
+def test_ned_client_type_mapping_and_pagination_to_gw() -> None:
+    """NedClient resolves /v1/types, follows hydra:next pagination, and converts kWh -> GW."""
+    from unittest.mock import MagicMock
+    from src.market_engine.data_gatherer import NedClient
+
+    mock_session = MagicMock()
+
+    types_resp = MagicMock(status_code=200)
+    types_resp.json.return_value = {
+        "hydra:member": [
+            {"id": 2, "name": "Solar"},
+            {"id": 1, "name": "Wind"},
+            {"id": 51, "name": "WindOffshoreC"},
+        ]
+    }
+    page1_resp = MagicMock(status_code=200)
+    page1_resp.json.return_value = {
+        "hydra:member": [
+            {"validfrom": "2024-05-10T10:00:00+00:00", "volume": 5_000_000.0},  # 5.0 GW
+        ],
+        "hydra:view": {"hydra:next": "/v1/utilizations?page=2"},
+    }
+    page2_resp = MagicMock(status_code=200)
+    page2_resp.json.return_value = {
+        "hydra:member": [
+            {"validfrom": "2024-05-10T11:00:00+00:00", "volume": 7_500_000.0},  # 7.5 GW
+        ],
+        "hydra:view": {},
+    }
+
+    mock_session.get.side_effect = [types_resp, page1_resp, page2_resp]
+
+    client = NedClient(api_key="dummy-key", session=mock_session, rate_limit_s=0.0)
+    mapping = client.get_type_mapping()
+    assert mapping == {"solar": 2, "wind_onshore": 1, "wind_offshore": 51}
+
+    pv_gw = client.fetch_utilization_gw(2, "2024-05-10T00:00:00Z", "2024-05-11T00:00:00Z")
+    assert len(pv_gw) == 2
+    assert pv_gw.iloc[0] == pytest.approx(5.0)
+    assert pv_gw.iloc[1] == pytest.approx(7.5)
+
+
+def test_groom_calibration_dataset_aligns_and_feeds_calibrator(tmp_path: Path) -> None:
+    """groom_calibration_dataset aligns hourly NED + ENTSO-E to 15-min and feeds calibrate_price_model."""
+    from src.market_engine.data_gatherer import groom_calibration_dataset
+
+    start = "2024-05-10T00:00:00Z"
+    end = "2024-05-11T00:00:00Z"
+    idx_1h = pd.date_range(start, end, freq="1h", inclusive="left", tz="UTC")
+    idx_15m = pd.date_range(start, end, freq="15min", inclusive="left", tz="UTC")
+
+    hours = np.arange(len(idx_1h), dtype=float)
+    ned_pv = pd.Series(np.maximum(0.0, 12.0 * np.sin(np.pi * (hours - 6.0) / 12.0)), index=idx_1h)
+    ned_wind = pd.Series(4.0 + 1.5 * np.cos(hours / 4.0), index=idx_1h)
+    nl_load = pd.Series(13.0 + 3.0 * np.sin(np.pi * np.arange(len(idx_15m)) / 48.0), index=idx_15m)
+    # Huge DE wind to test 4.5 GW interconnector cap
+    de_wind = pd.Series(80.0, index=idx_15m)
+    epex = pd.Series(np.where(ned_pv > 8.0, -20.0, 85.0), index=idx_1h)
+
+    groomed_df, report = groom_calibration_dataset(
+        epex_prices_eur_mwh=epex,
+        nl_load_gw=nl_load,
+        ned_pv_gw=ned_pv,
+        ned_wind_gw=ned_wind,
+        start=start,
+        end=end,
+        de_wind_gw=de_wind,
+    )
+
+    assert len(groomed_df) == 96
+    assert report.coverage_pct == pytest.approx(100.0)
+    assert report.de_wind_included is True
+    assert (groomed_df["de_wind_effect_gw"] <= 4.5 + 1e-6).all()
+    assert report.negative_price_hours > 0.0
+
+    # Verify groomed CSV feeds straight into calibrate_price_model
+    csv_path = tmp_path / "groomed_ned_entsoe.csv"
+    groomed_df.to_csv(csv_path, index=False)
+    cfg = _base_config(grid_battery_gwh=0.0, forecast_noise_scale=0.0)
+    cal = calibrate_price_model(csv_path, cfg)
+    assert cal.n_samples == 96
+    assert cal.rmse_eur_mwh <= cal.initial_rmse_eur_mwh + 1e-6
+
+
+def test_ttf_client_and_time_varying_ttf_calibration(tmp_path: Path) -> None:
+    """TtfClient parses Yahoo chart JSON and calibrator uses time-varying TTF when present."""
+    from src.market_engine.data_gatherer import TtfClient, groom_calibration_dataset
+
+    payload = {
+        "chart": {
+            "result": [
+                {
+                    "timestamp": [1641168000, 1641254400],  # 2022-01-03, 2022-01-04
+                    "indicators": {"quote": [{"close": [80.0, 150.0]}]},
+                }
+            ],
+            "error": None,
+        }
+    }
+    ttf_series = TtfClient.parse_yahoo_chart_json(payload)
+    assert len(ttf_series) == 2
+    assert ttf_series.iloc[0] == pytest.approx(80.0)
+    assert ttf_series.iloc[1] == pytest.approx(150.0)
+
+    # Groom 2 days with step-change in TTF and check calibrator picks up time-varying TTF
+    start = "2022-01-03T00:00:00Z"
+    end = "2022-01-05T00:00:00Z"
+    idx_1h = pd.date_range(start, end, freq="1h", inclusive="left", tz="UTC")
+    idx_15m = pd.date_range(start, end, freq="15min", inclusive="left", tz="UTC")
+
+    nl_load = pd.Series(12.0, index=idx_15m)
+    ned_pv = pd.Series(1.0, index=idx_1h)
+    ned_wind = pd.Series(2.0, index=idx_1h)
+    # Synthetic actuals anchored to true time-varying TTF (80 on day 1, 150 on day 2)
+    cfg = _base_config(ttf_gas_eur_mwh=35.0, co2_eur_ton=80.0, grid_battery_gwh=0.0)
+    true_ttf = np.where(idx_15m.day == 3, 80.0, 150.0)
+    true_epex = compute_epex_actual(
+        np.full(len(idx_15m), 9.0),
+        idx_15m,
+        cfg,
+        PriceModelParams(),
+        ttf_gas_series_eur_mwh=true_ttf,
+    )
+    epex_series = pd.Series(true_epex, index=idx_15m)
+
+    groomed_df, report = groom_calibration_dataset(
+        epex_prices_eur_mwh=epex_series,
+        nl_load_gw=nl_load,
+        ned_pv_gw=ned_pv,
+        ned_wind_gw=ned_wind,
+        start=start,
+        end=end,
+        ttf_gas_eur_mwh=ttf_series,
+    )
+    assert report.ttf_included is True
+    assert report.mean_ttf_eur_mwh == pytest.approx(115.0)
+    assert "ttf_gas_eur_mwh" in groomed_df.columns
+
+    csv_path = tmp_path / "groomed_with_ttf.csv"
+    groomed_df.to_csv(csv_path, index=False)
+    cal = calibrate_price_model(csv_path, cfg)
+    assert cal.used_time_varying_ttf is True
+    assert cal.rmse_eur_mwh < 1.0
