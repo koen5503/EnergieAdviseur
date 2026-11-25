@@ -134,13 +134,48 @@ class MarketEngine:
 
         self.last_residual_load = rl_result
 
-        # Stage 2: Realized 3-regime EPEX spot prices [EUR/MWh] after BESS market impact
+        # Stage 2: Realized 3-regime EPEX spot prices [EUR/MWh] after BESS & electrolyzer impact
         epex_actual = compute_epex_actual(
             effective_residual_load_gw=rl_result.effective_residual_load_gw,
             timestamps=timestamps,
             config=self.config,
             params=self.params,
         )
+
+        # Ramp-aware WTP enforcement: an electrolyzer never pays more than its WTP (even when
+        # thermal ramp-up penalties lift EPEX above the steady-state base S-curve).
+        if self.electrolyzer_gw > 0.0 and float(rl_result.electrolyzer_load_gw.sum()) > 0.0:
+            post_bess_rl = rl_result.raw_residual_load_gw + rl_result.battery_dispatch_gw
+            elec = rl_result.electrolyzer_load_gw.copy()
+            wtp = self.electrolyzer_wtp_eur_mwh
+
+            for step_idx in range(5):
+                over_mask = (elec > 1e-6) & (epex_actual > wtp + 0.05)
+                if not np.any(over_mask):
+                    break
+                if step_idx < 4:
+                    elec[over_mask] *= 0.5
+                else:
+                    elec[over_mask] = 0.0
+                eff_rl = post_bess_rl + elec
+                epex_actual = compute_epex_actual(
+                    effective_residual_load_gw=eff_rl,
+                    timestamps=timestamps,
+                    config=self.config,
+                    params=self.params,
+                )
+
+            rl_result = ResidualLoadResult(
+                raw_residual_load_gw=rl_result.raw_residual_load_gw,
+                effective_residual_load_gw=post_bess_rl + elec,
+                battery_dispatch_gw=rl_result.battery_dispatch_gw,
+                battery_soc=rl_result.battery_soc,
+                pv_gen_gw=rl_result.pv_gen_gw,
+                wind_gen_gw=rl_result.wind_gen_gw,
+                de_wind_effect_gw=rl_result.de_wind_effect_gw,
+                electrolyzer_load_gw=elec,
+            )
+            self.last_residual_load = rl_result
 
         # Stage 3: Correlated Day-Ahead forecasted EPEX prices [EUR/MWh]
         epex_forecast = generate_epex_forecast(

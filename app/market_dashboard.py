@@ -260,6 +260,133 @@ k3.metric("Negatieve uren / jaar", f"{neg_hours:.0f} u")
 k4.metric("Max EPEX-piek", f"€ {epex_actual.max():.0f} /MWh")
 k5.metric("Gem. dag-spread", f"€ {mean_daily_spread:.1f} /MWh")
 
+# Energy Balance & Full-Load-Hours KPIs (TWh & FLH)
+total_load_twh = float(df["nl_load_gw"].sum() * DT_HOURS / 1000.0)
+wind_twh = float(df["wind_gen_gw"].sum() * DT_HOURS / 1000.0)
+pv_twh = float(df["pv_gen_gw"].sum() * DT_HOURS / 1000.0)
+fossil_twh = float(np.maximum(0.0, df["effective_residual_load_gw"]).sum() * DT_HOURS / 1000.0)
+bess_chg_gwh = float(np.maximum(0.0, df["battery_dispatch_gw"]).sum() * DT_HOURS)
+elec_gwh = float(df["electrolyzer_load_gw"].sum() * DT_HOURS)
+
+flh_wind = (wind_twh * 1000.0 / nl_wind_gw) if nl_wind_gw > 0.0 else 0.0
+flh_pv = (pv_twh * 1000.0 / nl_pv_gw) if nl_pv_gw > 0.0 else 0.0
+flh_bess_chg = (bess_chg_gwh / grid_battery_gw) if grid_battery_gw > 0.0 else 0.0
+flh_elec = (elec_gwh / electrolyzer_gw) if electrolyzer_gw > 0.0 else 0.0
+
+e1, e2, e3, e4 = st.columns(4)
+e1.metric("Totale Load", f"{total_load_twh:.1f} TWh")
+e2.metric("Productie Wind", f"{wind_twh:.1f} TWh")
+e3.metric("Productie Zon", f"{pv_twh:.1f} TWh")
+e4.metric("Productie Fossiel", f"{fossil_twh:.1f} TWh")
+
+f1, f2, f3, f4 = st.columns(4)
+f1.metric("Vollasturen Wind", f"{flh_wind:,.0f} u")
+f2.metric("Vollasturen Zon", f"{flh_pv:,.0f} u")
+f3.metric("Vollasturen Batterij laden", f"{flh_bess_chg:,.0f} u", help=f"Totaal geladen: {bess_chg_gwh / 1000.0:.2f} TWh")
+f4.metric("Vollasturen Elektrolyser", f"{flh_elec:,.0f} u", help=f"Totale afname: {elec_gwh / 1000.0:.2f} TWh")
+
+# Capture Prices per Source, Net BESS Spread (incl. losses) & Electrolyzer Paid Price [EUR/kWh]
+epex_arr = epex_actual.to_numpy(dtype=float)
+pv_arr = df["pv_gen_gw"].to_numpy(dtype=float)
+wind_arr = df["wind_gen_gw"].to_numpy(dtype=float)
+fossil_arr = np.maximum(0.0, df["effective_residual_load_gw"].to_numpy(dtype=float))
+bess_chg_arr = np.maximum(0.0, df["battery_dispatch_gw"].to_numpy(dtype=float))
+bess_dis_arr = np.maximum(0.0, -df["battery_dispatch_gw"].to_numpy(dtype=float))
+elec_arr = df["electrolyzer_load_gw"].to_numpy(dtype=float)
+
+
+def _weighted_price_eur_kwh(weights_gw: np.ndarray, prices_eur_mwh: np.ndarray) -> Optional[float]:
+    total = float(np.sum(weights_gw))
+    if total <= 1e-9:
+        return None
+    return float(np.sum(weights_gw * prices_eur_mwh) / total) / 1000.0
+
+
+p_pv_kwh = _weighted_price_eur_kwh(pv_arr, epex_arr)
+p_wind_kwh = _weighted_price_eur_kwh(wind_arr, epex_arr)
+p_fossil_kwh = _weighted_price_eur_kwh(fossil_arr, epex_arr)
+p_elec_kwh = _weighted_price_eur_kwh(elec_arr, epex_arr)
+
+bess_dis_gwh = float(np.sum(bess_dis_arr) * DT_HOURS)
+if bess_dis_gwh > 1e-6:
+    # Net spread per discharged kWh including full round-trip losses:
+    # (dis_revenue - chg_cost) / E_discharged
+    p_bess_chg_kwh = _weighted_price_eur_kwh(bess_chg_arr, epex_arr) or 0.0
+    p_bess_dis_kwh = _weighted_price_eur_kwh(bess_dis_arr, epex_arr) or 0.0
+    bess_net_spread_kwh: Optional[float] = (
+        float(np.sum(bess_dis_arr * epex_arr) - np.sum(bess_chg_arr * epex_arr))
+        / float(np.sum(bess_dis_arr))
+    ) / 1000.0
+    bess_spread_help = (
+        f"Gem. ontlaadprijs: € {p_bess_dis_kwh:.3f}/kWh | Gem. laadprijs: € {p_bess_chg_kwh:.3f}/kWh "
+        f"| Verhouding geladen/ontladen: {bess_chg_gwh / bess_dis_gwh:.2f}× (incl. 12% verlies)"
+    )
+else:
+    bess_net_spread_kwh = None
+    bess_spread_help = "Geen batterij-ontlading in dit scenario."
+
+p1, p2, p3, p4, p5 = st.columns(5)
+p1.metric("Behaalde prijs Wind", f"€ {p_wind_kwh:.3f} /kWh" if p_wind_kwh is not None else "—")
+p2.metric("Behaalde prijs Zon", f"€ {p_pv_kwh:.3f} /kWh" if p_pv_kwh is not None else "—")
+p3.metric("Behaalde prijs Fossiel", f"€ {p_fossil_kwh:.3f} /kWh" if p_fossil_kwh is not None else "—")
+p4.metric(
+    "Batterij netto spread",
+    f"€ {bess_net_spread_kwh:.3f} /kWh" if bess_net_spread_kwh is not None else "—",
+    help=bess_spread_help,
+)
+p5.metric(
+    "Betaalde prijs Elektrolyser",
+    f"€ {p_elec_kwh:.3f} /kWh" if p_elec_kwh is not None else "—",
+    help=f"Vollasturen elektrolyser: {flh_elec:,.0f} u ({elec_gwh / 1000.0:.2f} TWh)" if electrolyzer_gw > 0 else "Zet elektrolyser-vermogen > 0 GW.",
+)
+
+# Detailed breakdown: Positive vs. Negative EPEX hours (Energy [TWh], Avg Price [EUR/kWh], Cashflow [M€])
+with st.expander("💶 Uitsplitsing Positieve vs. Negatieve Opbrengst per Bron (Jaaroverzicht)", expanded=True):
+    pos_mask = epex_arr >= 0.0
+    neg_mask = epex_arr < 0.0
+
+    def _split_row(label: str, power_gw: np.ndarray, is_consumer: bool = False) -> dict:
+        # Energy per quarter in MWh: GW * 1000 MW/GW * 0.25 h = GW * 250 MWh
+        mwh = power_gw * (1000.0 * DT_HOURS)
+        sign = -1.0 if is_consumer else 1.0  # + = revenue, - = cost
+
+        mwh_pos = mwh[pos_mask]
+        p_pos = epex_arr[pos_mask]
+        twh_pos = float(mwh_pos.sum()) / 1e6
+        cf_pos_meur = float(np.sum(sign * mwh_pos * p_pos)) / 1e6
+        avg_p_pos = (float(np.sum(mwh_pos * p_pos) / mwh_pos.sum()) / 1000.0) if mwh_pos.sum() > 1e-6 else None
+
+        mwh_neg = mwh[neg_mask]
+        p_neg = epex_arr[neg_mask]
+        twh_neg = float(mwh_neg.sum()) / 1e6
+        cf_neg_meur = float(np.sum(sign * mwh_neg * p_neg)) / 1e6
+        avg_p_neg = (float(np.sum(mwh_neg * p_neg) / mwh_neg.sum()) / 1000.0) if mwh_neg.sum() > 1e-6 else None
+
+        return {
+            "Bron": label,
+            "EPEX ≥ 0: Energie [TWh]": round(twh_pos, 2),
+            "EPEX ≥ 0: Gem. prijs [€/kWh]": f"€ {avg_p_pos:.3f}" if avg_p_pos is not None else "—",
+            "EPEX ≥ 0: Opbrengst [M€]": round(cf_pos_meur, 1),
+            "EPEX < 0: Energie [TWh]": round(twh_neg, 2),
+            "EPEX < 0: Gem. prijs [€/kWh]": f"€ {avg_p_neg:.3f}" if avg_p_neg is not None else "—",
+            "EPEX < 0: Opbrengst [M€]": round(cf_neg_meur, 1),
+            "Netto Opbrengst [M€]": round(cf_pos_meur + cf_neg_meur, 1),
+        }
+
+    split_rows = [
+        _split_row("Wind", wind_arr, is_consumer=False),
+        _split_row("Zon-PV", pv_arr, is_consumer=False),
+        _split_row("Fossiel / Restvraag", fossil_arr, is_consumer=False),
+        _split_row("Grid BESS (ontladen)", bess_dis_arr, is_consumer=False),
+        _split_row("Grid BESS (laden)", bess_chg_arr, is_consumer=True),
+        _split_row("Elektrolyser (afname)", elec_arr, is_consumer=True),
+    ]
+    st.dataframe(pd.DataFrame(split_rows), hide_index=True, width="stretch")
+    st.caption(
+        "Conventie: `+` = opbrengst, `-` = kosten. Bij opwekkers (Wind/Zon) leveren `EPEX < 0`-uren een negatieve opbrengst op "
+        "(tenzij afgeregeld via curtailment); bij afnemers (BESS laden / Elektrolyser) leveren `EPEX < 0`-uren juist een positieve opbrengst op."
+    )
+
 # ---------------------------------------------------------------------------
 # Interactive Visualization Tabs
 # ---------------------------------------------------------------------------

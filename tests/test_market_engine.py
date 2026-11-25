@@ -610,10 +610,12 @@ def test_electrolyzer_reduces_negative_hours_without_exceeding_wtp(
     neg_e = int((out_e[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] < 0.0).sum())
     assert neg_e < neg_0
 
-    # On every quarter where the electrolyzer runs, steady-state base S-curve price never exceeds WTP
-    active_leff = rl_e.effective_residual_load_gw[elec > 1e-6]
-    max_active_base_price = max(base_scurve_price_scalar(float(x), cfg) for x in active_leff)
-    assert max_active_base_price <= wtp + 0.2
+    # On every quarter where the electrolyzer runs, realized EPEX (incl. ramp) never exceeds WTP
+    active_mask = elec > 1e-6
+    active_prices = out_e[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy()[active_mask]
+    assert float(active_prices.max()) <= wtp + 0.1
+    avg_paid_eur_mwh = float(np.sum(elec[active_mask] * active_prices) / np.sum(elec[active_mask]))
+    assert avg_paid_eur_mwh <= wtp + 0.05
 
     # During January Dunkelflaute (high prices >> WTP), electrolyzer shuts off completely
     dunkel = slice(14 * 96, 21 * 96)
