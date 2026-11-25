@@ -345,6 +345,16 @@ class HouseConfig(BaseModel):
         gt=0.0,
         description="Main electrical grid connection fuse power limit (standard Dutch 3x25A @ 230V = 17.25 kW)",
     )
+    hp_type: Literal["all_electric", "hybrid"] = Field(
+        default="all_electric",
+        description="Heat pump configuration: 'all_electric' or 'hybrid' (with gas boiler backup)",
+    )
+    supply_temp_c: float = Field(
+        default=35.0,
+        ge=25.0,
+        le=75.0,
+        description="Design space-heating water supply temperature [deg C] (e.g. 35 C floor heating, 55 C radiators)",
+    )
 
 
 class ControlAction(BaseModel):
@@ -410,6 +420,15 @@ class HouseState(BaseModel):
     base_load_kw: float = Field(
         ge=0.0,
         description="Inflexible domestic appliance and lighting load [kW]",
+    )
+    backup_heat_kw: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Auxiliary thermal backup power (e.g. hybrid gas boiler) [kW_th]",
+    )
+    fuse_clamped: bool = Field(
+        default=False,
+        description="True if the physical twin clamped power flows to respect main_fuse_kw",
     )
 
     @property

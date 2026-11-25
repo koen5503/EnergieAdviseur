@@ -258,6 +258,13 @@ def test_house_config_validation_and_defaults() -> None:
     )
     assert cfg.main_fuse_kw == 17.25  # Standard Dutch 3x25A @ 230V
     assert cfg.pv_orientation == "south"
+    assert cfg.hp_type == "all_electric"
+    assert cfg.supply_temp_c == 35.0
+
+    # Hybrid heat pump with higher radiator supply temperature
+    hybrid_cfg = cfg.model_copy(update={"hp_type": "hybrid", "supply_temp_c": 55.0})
+    assert hybrid_cfg.hp_type == "hybrid"
+    assert hybrid_cfg.supply_temp_c == 55.0
 
     # Orientation must be 'south' or 'east_west'
     with pytest.raises(ValidationError):
@@ -315,6 +322,8 @@ def test_house_digital_twin_step() -> None:
     assert state.grid_import_kw >= 0.0
     assert state.grid_export_kw >= 0.0
     assert state.net_grid_kw == state.grid_import_kw - state.grid_export_kw
+    assert state.backup_heat_kw == 0.0
+    assert state.fuse_clamped is False
 
 
 # ===========================================================================
