@@ -99,6 +99,17 @@ def _calculate_solar_position(
     return solar_elevation_rad, np.maximum(0.0, clear_sky_ghi)
 
 
+def _ar1_process(rng: np.random.Generator, n: int, phi: float) -> np.ndarray:
+    """Generates a unit-variance stationary AR(1) Gaussian process of length n."""
+    innov = rng.standard_normal(n)
+    scale = math.sqrt(max(0.0, 1.0 - phi * phi))
+    out = np.zeros(n, dtype=float)
+    out[0] = innov[0]
+    for t in range(1, n):
+        out[t] = phi * out[t - 1] + scale * innov[t]
+    return out
+
+
 def _turbine_power_curve(wind_speed_ms: np.ndarray) -> np.ndarray:
     """Computes normalized wind capacity factor [0.0, 1.0] from hub-height wind speed.
 
@@ -198,13 +209,14 @@ def generate_synthetic_weather_profile(
 
     temp_out_c = np.clip(temp_seasonal + temp_diurnal + temp_synoptic, -20.0, 39.5)
 
-    # 5. Wind Speed Profile [m/s]
+    # 5. Wind Speed Profile [m/s] (10m De Bilt reference, smooth AR(1) mesoscale fluctuations)
     # Seasonal base: windier in winter (~7.0 m/s), calmer in summer (~4.8 m/s)
     wind_seasonal = 6.2 + 1.4 * np.cos(2.0 * np.pi * (day_of_year - 15) / 365.0)
     wind_synoptic = 2.2 * synoptic_state  # Low pressure brings wind
     wind_diurnal = 0.6 * np.sin(2.0 * np.pi * (minute_of_day - 60 * 14) / 1440.0)
-    # Weibull-like positive wind speed
-    wind_speed_ms = np.maximum(0.5, wind_seasonal + wind_synoptic + wind_diurnal + 0.8 * rng.standard_normal(num_steps))
+    # Smooth AR(1) mesoscale wind noise (phi=0.92 -> half-life ~2.1 h, avoids unphysical 15-min jumps)
+    wind_meso = 0.8 * _ar1_process(rng, num_steps, phi=0.92)
+    wind_speed_ms = np.maximum(0.5, wind_seasonal + wind_synoptic + wind_diurnal + wind_meso)
 
     # -----------------------------------------------------------------------
     # Explicit Climatological Benchmark Periods
@@ -214,7 +226,7 @@ def generate_synthetic_weather_profile(
     # Extreme winter high-pressure inversion: sub-zero temps, dense overcast/fog, near-zero wind
     temp_out_c[dunkelflaute_mask] = -3.5 + 1.5 * np.sin(2.0 * np.pi * quarter_of_day[dunkelflaute_mask] / 96.0)
     # Wind speeds suppressed below 2.0 m/s
-    wind_speed_ms[dunkelflaute_mask] = 1.1 + 0.4 * np.sin(quarter_of_day[dunkelflaute_mask])
+    wind_speed_ms[dunkelflaute_mask] = 1.1 + 0.35 * np.sin(2.0 * np.pi * quarter_of_day[dunkelflaute_mask] / 96.0)
     # GHI heavily suppressed by persistent fog and stratus clouds (< 30 W/m2)
     ghi_w_m2[dunkelflaute_mask] = np.minimum(ghi_w_m2[dunkelflaute_mask] * 0.08, 25.0)
 
@@ -222,7 +234,7 @@ def generate_synthetic_weather_profile(
     sunny_week_mask = (day_of_year >= 128) & (day_of_year <= 134)
     # Warm spring weather: 14 to 22 C, clear skies, pleasant breeze 3-5 m/s
     temp_out_c[sunny_week_mask] = 17.5 + 5.0 * np.sin(2.0 * np.pi * (minute_of_day[sunny_week_mask] - 60 * 14) / 1440.0)
-    wind_speed_ms[sunny_week_mask] = 4.0 + 1.2 * np.sin(quarter_of_day[sunny_week_mask])
+    wind_speed_ms[sunny_week_mask] = 4.0 + 1.0 * np.sin(2.0 * np.pi * quarter_of_day[sunny_week_mask] / 96.0)
     # Clear blue skies: GHI reaches 750 - 850 W/m2 peak
     ghi_w_m2[sunny_week_mask] = clear_sky_ghi[sunny_week_mask] * 0.95
 
@@ -238,13 +250,29 @@ def generate_synthetic_weather_profile(
     # Zero out strictly when GHI is zero
     nl_pv_cf[ghi_w_m2 == 0.0] = 0.0
 
-    # 7. Dutch & German Wind Capacity Factors [0.0, 1.0]
-    nl_wind_cf = _turbine_power_curve(wind_speed_ms)
-    # Suppress in Dunkelflaute explicitly
+    # 7. Dutch Onshore, Dutch Offshore & German Wind Capacity Factors [0.0, 1.0]
+    # Spatial aggregation across national wind parks smooths 15-min wind fluctuations (~1-2h rolling mean)
+    wind_spatial = pd.Series(wind_speed_ms).rolling(window=6, min_periods=1, center=True).mean().to_numpy()
+
+    # Onshore hub-height (~100m) inland wind: power-law shear from 10m (~2,500-2,700 FLH)
+    onshore_meso = 0.40 * _ar1_process(rng, num_steps, phi=0.97)
+    v_onshore_hub = np.maximum(0.1, 1.18 * wind_spatial + 0.25 + onshore_meso)
+    nl_wind_onshore_cf = _turbine_power_curve(v_onshore_hub)
+    nl_wind_onshore_cf[dunkelflaute_mask] = np.clip(nl_wind_onshore_cf[dunkelflaute_mask], 0.0, 0.03)
+
+    # North Sea offshore (~120-140m) wind: stronger & steadier maritime regime (~4,100-4,300 FLH)
+    offshore_meso = 0.65 * _ar1_process(rng, num_steps, phi=0.97)
+    v_offshore_hub = np.maximum(0.1, 1.26 * wind_spatial + 1.45 + offshore_meso)
+    nl_wind_offshore_cf = _turbine_power_curve(v_offshore_hub)
+    nl_wind_offshore_cf[dunkelflaute_mask] = np.clip(nl_wind_offshore_cf[dunkelflaute_mask], 0.0, 0.04)
+
+    # Combined 2030 Dutch fleet mix (35% onshore + 65% offshore -> ~3,500-3,750 FLH)
+    nl_wind_cf = np.clip(0.35 * nl_wind_onshore_cf + 0.65 * nl_wind_offshore_cf, 0.0, 1.0)
     nl_wind_cf[dunkelflaute_mask] = np.clip(nl_wind_cf[dunkelflaute_mask], 0.0, 0.04)
 
-    # German wind factor is correlated with synoptic systems but includes North Sea offshore and inland hills
-    de_wind_speed = 0.85 * wind_speed_ms + 1.2 + 0.8 * rng.standard_normal(num_steps)
+    # German wind factor is correlated with NW-European synoptic systems (smooth AR(1) offset)
+    de_meso = 0.75 * _ar1_process(rng, num_steps, phi=0.97)
+    de_wind_speed = 1.15 * wind_spatial + 0.9 + de_meso
     de_wind_cf = _turbine_power_curve(np.maximum(0.1, de_wind_speed))
     de_wind_cf[dunkelflaute_mask] = np.clip(de_wind_cf[dunkelflaute_mask], 0.0, 0.05)
 
@@ -286,6 +314,8 @@ def generate_synthetic_weather_profile(
             WeatherColumns.NL_LOAD_GW: np.round(nl_load_gw, 3),
             WeatherColumns.NL_PV_CF: np.round(nl_pv_cf, 4),
             WeatherColumns.NL_WIND_CF: np.round(nl_wind_cf, 4),
+            WeatherColumns.NL_WIND_ONSHORE_CF: np.round(nl_wind_onshore_cf, 4),
+            WeatherColumns.NL_WIND_OFFSHORE_CF: np.round(nl_wind_offshore_cf, 4),
             WeatherColumns.DE_WIND_CF: np.round(de_wind_cf, 4),
         }
     )
@@ -362,6 +392,8 @@ def load_knmi_entsoe_csv(
             WeatherColumns.NL_LOAD_GW: synthetic_ref[WeatherColumns.NL_LOAD_GW].values,
             WeatherColumns.NL_PV_CF: synthetic_ref[WeatherColumns.NL_PV_CF].values,
             WeatherColumns.NL_WIND_CF: synthetic_ref[WeatherColumns.NL_WIND_CF].values,
+            WeatherColumns.NL_WIND_ONSHORE_CF: synthetic_ref[WeatherColumns.NL_WIND_ONSHORE_CF].values,
+            WeatherColumns.NL_WIND_OFFSHORE_CF: synthetic_ref[WeatherColumns.NL_WIND_OFFSHORE_CF].values,
             WeatherColumns.DE_WIND_CF: synthetic_ref[WeatherColumns.DE_WIND_CF].values,
         }
     )

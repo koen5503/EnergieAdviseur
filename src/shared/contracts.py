@@ -37,6 +37,8 @@ class WeatherColumns:
     NL_LOAD_GW: Final[str] = "nl_load_gw"
     NL_PV_CF: Final[str] = "nl_pv_cf"
     NL_WIND_CF: Final[str] = "nl_wind_cf"
+    NL_WIND_ONSHORE_CF: Final[str] = "nl_wind_onshore_cf"
+    NL_WIND_OFFSHORE_CF: Final[str] = "nl_wind_offshore_cf"
     DE_WIND_CF: Final[str] = "de_wind_cf"
 
     REQUIRED_COLUMNS: Final[list[str]] = [
@@ -48,6 +50,11 @@ class WeatherColumns:
         NL_PV_CF,
         NL_WIND_CF,
         DE_WIND_CF,
+    ]
+
+    OPTIONAL_COLUMNS: Final[list[str]] = [
+        NL_WIND_ONSHORE_CF,
+        NL_WIND_OFFSHORE_CF,
     ]
 
 
@@ -63,6 +70,12 @@ class WeatherRecord(BaseModel):
     nl_load_gw: float = Field(gt=0.0, le=50.0, description="Total Dutch national electricity demand in [GW]")
     nl_pv_cf: float = Field(ge=0.0, le=1.0, description="Dutch solar PV capacity factor in [0, 1]")
     nl_wind_cf: float = Field(ge=0.0, le=1.0, description="Dutch wind (onshore+offshore) capacity factor in [0, 1]")
+    nl_wind_onshore_cf: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0, description="Dutch onshore wind (hub-height) capacity factor in [0, 1]"
+    )
+    nl_wind_offshore_cf: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0, description="Dutch North Sea offshore wind capacity factor in [0, 1]"
+    )
     de_wind_cf: float = Field(ge=0.0, le=1.0, description="German wind capacity factor in [0, 1]")
 
 
@@ -104,8 +117,9 @@ def validate_weather_dataframe(
     if expected_rows is not None and len(df) != expected_rows:
         raise ValueError(f"Expected exactly {expected_rows} rows, found {len(df)}")
 
-    # Check for NaN / Inf
-    for col in WeatherColumns.REQUIRED_COLUMNS:
+    # Check for NaN / Inf (required + any present optional columns)
+    present_optional = [c for c in WeatherColumns.OPTIONAL_COLUMNS if c in df.columns]
+    for col in WeatherColumns.REQUIRED_COLUMNS + present_optional:
         if df[col].isna().any():
             nan_count = df[col].isna().sum()
             raise ValueError(f"Column '{col}' contains {nan_count} NaN values")
@@ -137,7 +151,8 @@ def validate_weather_dataframe(
         raise ValueError("Wind speed cannot be negative")
     if (df[WeatherColumns.NL_LOAD_GW] <= 0.0).any():
         raise ValueError("National load must be strictly positive")
-    for cf_col in [WeatherColumns.NL_PV_CF, WeatherColumns.NL_WIND_CF, WeatherColumns.DE_WIND_CF]:
+    cf_cols = [WeatherColumns.NL_PV_CF, WeatherColumns.NL_WIND_CF, WeatherColumns.DE_WIND_CF] + present_optional
+    for cf_col in cf_cols:
         if (df[cf_col] < -1e-6).any() or (df[cf_col] > 1.0 + 1e-6).any():
             raise ValueError(f"Capacity factor column '{cf_col}' must be bounded in [0.0, 1.0]")
 
@@ -166,7 +181,17 @@ class MarketScenarioConfig(BaseModel):
 
     year: int = Field(default=2030, ge=2020, le=2050, description="Simulation target year")
     nl_pv_gw: float = Field(ge=0.0, description="Installed solar PV capacity in the Netherlands [GW]")
-    nl_wind_gw: float = Field(ge=0.0, description="Installed wind (onshore+offshore) capacity in NL [GW]")
+    nl_wind_gw: float = Field(ge=0.0, description="Total installed wind (onshore+offshore) capacity in NL [GW]")
+    nl_wind_onshore_gw: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Optional NL onshore wind capacity [GW]. If None and nl_wind_offshore_gw is set, derived as nl_wind_gw - nl_wind_offshore_gw.",
+    )
+    nl_wind_offshore_gw: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Optional NL offshore wind capacity [GW]. If None and nl_wind_onshore_gw is None, nl_wind_gw uses combined nl_wind_cf.",
+    )
     de_wind_gw: float = Field(ge=0.0, description="Installed German wind capacity influencing cross-border merit-order [GW]")
     grid_battery_gwh: float = Field(ge=0.0, description="Utility-scale battery storage capacity [GWh]")
     grid_battery_gw: float = Field(ge=0.0, description="Utility-scale battery power rating [GW]")
@@ -178,6 +203,40 @@ class MarketScenarioConfig(BaseModel):
         le=1.0,
         description="Standard deviation scale for Day-Ahead forecast errors (e.g. 0.05 = 5%)",
     )
+
+    @model_validator(mode="after")
+    def validate_wind_split(self) -> MarketScenarioConfig:
+        if self.nl_wind_offshore_gw is not None and self.nl_wind_onshore_gw is None:
+            if self.nl_wind_offshore_gw > self.nl_wind_gw + 1e-9:
+                raise ValueError(
+                    f"nl_wind_offshore_gw ({self.nl_wind_offshore_gw}) cannot exceed nl_wind_gw ({self.nl_wind_gw}) "
+                    "when nl_wind_onshore_gw is omitted"
+                )
+        if self.nl_wind_onshore_gw is not None and self.nl_wind_offshore_gw is None:
+            if self.nl_wind_onshore_gw > self.nl_wind_gw + 1e-9:
+                raise ValueError(
+                    f"nl_wind_onshore_gw ({self.nl_wind_onshore_gw}) cannot exceed nl_wind_gw ({self.nl_wind_gw}) "
+                    "when nl_wind_offshore_gw is omitted"
+                )
+        return self
+
+    @property
+    def effective_nl_wind_onshore_gw(self) -> Optional[float]:
+        """Resolved NL onshore wind capacity [GW], or None when using combined nl_wind_cf."""
+        if self.nl_wind_onshore_gw is not None:
+            return self.nl_wind_onshore_gw
+        if self.nl_wind_offshore_gw is not None:
+            return max(0.0, self.nl_wind_gw - self.nl_wind_offshore_gw)
+        return None
+
+    @property
+    def effective_nl_wind_offshore_gw(self) -> Optional[float]:
+        """Resolved NL offshore wind capacity [GW], or None when using combined nl_wind_cf."""
+        if self.nl_wind_offshore_gw is not None:
+            return self.nl_wind_offshore_gw
+        if self.nl_wind_onshore_gw is not None:
+            return max(0.0, self.nl_wind_gw - self.nl_wind_onshore_gw)
+        return None
 
 
 class MarketOutputColumns:

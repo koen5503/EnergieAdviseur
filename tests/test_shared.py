@@ -195,6 +195,53 @@ def test_market_scenario_config_validation() -> None:
             co2_eur_ton=80.0,
         )
 
+    # Optional onshore/offshore wind split
+    assert cfg.effective_nl_wind_onshore_gw is None
+    assert cfg.effective_nl_wind_offshore_gw is None
+
+    split_cfg = cfg.model_copy(update={"nl_wind_offshore_gw": 14.0})
+    assert split_cfg.effective_nl_wind_offshore_gw == 14.0
+    assert split_cfg.effective_nl_wind_onshore_gw == 7.0
+
+    # Offshore exceeding total nl_wind_gw when onshore is omitted must fail
+    with pytest.raises(ValidationError):
+        MarketScenarioConfig(
+            year=2030,
+            nl_pv_gw=25.0,
+            nl_wind_gw=10.0,
+            nl_wind_offshore_gw=15.0,
+            de_wind_gw=70.0,
+            grid_battery_gwh=10.0,
+            grid_battery_gw=2.5,
+            ttf_gas_eur_mwh=35.0,
+            co2_eur_ton=80.0,
+        )
+
+
+def test_weather_generator_wind_onshore_offshore_split() -> None:
+    """Verifies calibrated onshore/offshore wind FLH, Dunkelflaute suppression, and smooth 15-min ramps."""
+    df = generate_synthetic_weather_profile(year=2030, seed=42)
+
+    assert WeatherColumns.NL_WIND_ONSHORE_CF in df.columns
+    assert WeatherColumns.NL_WIND_OFFSHORE_CF in df.columns
+
+    onshore_flh = float(df[WeatherColumns.NL_WIND_ONSHORE_CF].sum() * DT_HOURS)
+    offshore_flh = float(df[WeatherColumns.NL_WIND_OFFSHORE_CF].sum() * DT_HOURS)
+    combined_flh = float(df[WeatherColumns.NL_WIND_CF].sum() * DT_HOURS)
+
+    assert 2200.0 <= onshore_flh <= 3000.0
+    assert 3800.0 <= offshore_flh <= 4600.0
+    assert offshore_flh > onshore_flh
+    assert 3300.0 <= combined_flh <= 4000.0
+
+    # Smooth quarter-hourly ramps (no unphysical white-noise jumps)
+    assert float(df[WeatherColumns.NL_WIND_CF].diff().abs().quantile(0.99)) < 0.15
+
+    # Dunkelflaute suppression applies to both onshore and offshore
+    dunkel_slice = df.iloc[14 * 96 : 21 * 96]
+    assert (dunkel_slice[WeatherColumns.NL_WIND_ONSHORE_CF] <= 0.04).all()
+    assert (dunkel_slice[WeatherColumns.NL_WIND_OFFSHORE_CF] <= 0.04).all()
+
 
 def test_market_output_frame_validator() -> None:
     """Verifies validation of MarketOutputFrame."""
