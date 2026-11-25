@@ -68,7 +68,9 @@ target_year = int(st.sidebar.number_input("Simulatiejaar", min_value=2024, max_v
 
 st.sidebar.subheader("Hernieuwbare Opwek")
 nl_pv_gw = st.sidebar.slider("NL Zon-PV [GW]", 5.0, 60.0, 28.0, step=1.0)
-nl_wind_gw = st.sidebar.slider("NL Wind (onshore + offshore) [GW]", 5.0, 50.0, 21.0, step=1.0)
+nl_wind_onshore_gw = st.sidebar.slider("NL Wind op land [GW]", 0.0, 25.0, 7.5, step=0.5)
+nl_wind_offshore_gw = st.sidebar.slider("NL Wind op zee [GW]", 0.0, 50.0, 14.0, step=0.5)
+nl_wind_gw = nl_wind_onshore_gw + nl_wind_offshore_gw
 de_wind_gw = st.sidebar.slider("DE Wind (interconnectie) [GW]", 20.0, 160.0, 95.0, step=5.0)
 
 st.sidebar.subheader("Virtuele Markt-Batterij (Grid BESS)")
@@ -170,7 +172,8 @@ def load_cached_weather(year: int) -> pd.DataFrame:
 def run_cached_market(
     year: int,
     nl_pv_gw: float,
-    nl_wind_gw: float,
+    nl_wind_onshore_gw: float,
+    nl_wind_offshore_gw: float,
     de_wind_gw: float,
     grid_battery_gwh: float,
     grid_battery_gw: float,
@@ -186,7 +189,9 @@ def run_cached_market(
     config = MarketScenarioConfig(
         year=year,
         nl_pv_gw=nl_pv_gw,
-        nl_wind_gw=nl_wind_gw,
+        nl_wind_gw=nl_wind_onshore_gw + nl_wind_offshore_gw,
+        nl_wind_onshore_gw=nl_wind_onshore_gw,
+        nl_wind_offshore_gw=nl_wind_offshore_gw,
         de_wind_gw=de_wind_gw,
         grid_battery_gwh=grid_battery_gwh,
         grid_battery_gw=grid_battery_gw,
@@ -216,6 +221,12 @@ def run_cached_market(
     combined["electrolyzer_load_gw"] = np.round(rl.electrolyzer_load_gw, 3)
     combined["pv_gen_gw"] = np.round(rl.pv_gen_gw, 3)
     combined["wind_gen_gw"] = np.round(rl.wind_gen_gw, 3)
+    combined["wind_onshore_gen_gw"] = np.round(
+        rl.wind_onshore_gen_gw if rl.wind_onshore_gen_gw is not None else np.zeros(len(combined)), 3
+    )
+    combined["wind_offshore_gen_gw"] = np.round(
+        rl.wind_offshore_gen_gw if rl.wind_offshore_gen_gw is not None else np.zeros(len(combined)), 3
+    )
     combined["de_wind_effect_gw"] = np.round(rl.de_wind_effect_gw, 3)
     combined["nl_load_gw"] = weather_df["nl_load_gw"].values
     combined["temp_out_c"] = weather_df["temp_out_c"].values
@@ -228,7 +239,8 @@ with st.spinner("Simuleren van 35.040 kwartieren (weer, restvraag, netbatterij, 
     df = run_cached_market(
         year=target_year,
         nl_pv_gw=nl_pv_gw,
-        nl_wind_gw=nl_wind_gw,
+        nl_wind_onshore_gw=nl_wind_onshore_gw,
+        nl_wind_offshore_gw=nl_wind_offshore_gw,
         de_wind_gw=de_wind_gw,
         grid_battery_gwh=grid_battery_gwh,
         grid_battery_gw=grid_battery_gw,
@@ -262,33 +274,40 @@ k5.metric("Gem. dag-spread", f"€ {mean_daily_spread:.1f} /MWh")
 
 # Energy Balance & Full-Load-Hours KPIs (TWh & FLH)
 total_load_twh = float(df["nl_load_gw"].sum() * DT_HOURS / 1000.0)
+wind_on_twh = float(df["wind_onshore_gen_gw"].sum() * DT_HOURS / 1000.0)
+wind_off_twh = float(df["wind_offshore_gen_gw"].sum() * DT_HOURS / 1000.0)
 wind_twh = float(df["wind_gen_gw"].sum() * DT_HOURS / 1000.0)
 pv_twh = float(df["pv_gen_gw"].sum() * DT_HOURS / 1000.0)
 fossil_twh = float(np.maximum(0.0, df["effective_residual_load_gw"]).sum() * DT_HOURS / 1000.0)
 bess_chg_gwh = float(np.maximum(0.0, df["battery_dispatch_gw"]).sum() * DT_HOURS)
 elec_gwh = float(df["electrolyzer_load_gw"].sum() * DT_HOURS)
 
-flh_wind = (wind_twh * 1000.0 / nl_wind_gw) if nl_wind_gw > 0.0 else 0.0
+flh_wind_on = (wind_on_twh * 1000.0 / nl_wind_onshore_gw) if nl_wind_onshore_gw > 0.0 else 0.0
+flh_wind_off = (wind_off_twh * 1000.0 / nl_wind_offshore_gw) if nl_wind_offshore_gw > 0.0 else 0.0
 flh_pv = (pv_twh * 1000.0 / nl_pv_gw) if nl_pv_gw > 0.0 else 0.0
 flh_bess_chg = (bess_chg_gwh / grid_battery_gw) if grid_battery_gw > 0.0 else 0.0
 flh_elec = (elec_gwh / electrolyzer_gw) if electrolyzer_gw > 0.0 else 0.0
 
-e1, e2, e3, e4 = st.columns(4)
+e1, e2, e3, e4, e5 = st.columns(5)
 e1.metric("Totale Load", f"{total_load_twh:.1f} TWh")
-e2.metric("Productie Wind", f"{wind_twh:.1f} TWh")
-e3.metric("Productie Zon", f"{pv_twh:.1f} TWh")
-e4.metric("Productie Fossiel", f"{fossil_twh:.1f} TWh")
+e2.metric("Wind op zee", f"{wind_off_twh:.1f} TWh")
+e3.metric("Wind op land", f"{wind_on_twh:.1f} TWh")
+e4.metric("Productie Zon", f"{pv_twh:.1f} TWh")
+e5.metric("Productie Fossiel", f"{fossil_twh:.1f} TWh")
 
-f1, f2, f3, f4 = st.columns(4)
-f1.metric("Vollasturen Wind", f"{flh_wind:,.0f} u")
-f2.metric("Vollasturen Zon", f"{flh_pv:,.0f} u")
-f3.metric("Vollasturen Batterij laden", f"{flh_bess_chg:,.0f} u", help=f"Totaal geladen: {bess_chg_gwh / 1000.0:.2f} TWh")
-f4.metric("Vollasturen Elektrolyser", f"{flh_elec:,.0f} u", help=f"Totale afname: {elec_gwh / 1000.0:.2f} TWh")
+f1, f2, f3, f4, f5 = st.columns(5)
+f1.metric("Vollasturen Wind zee", f"{flh_wind_off:,.0f} u")
+f2.metric("Vollasturen Wind land", f"{flh_wind_on:,.0f} u")
+f3.metric("Vollasturen Zon", f"{flh_pv:,.0f} u")
+f4.metric("Vollasturen Batterij laden", f"{flh_bess_chg:,.0f} u", help=f"Totaal geladen: {bess_chg_gwh / 1000.0:.2f} TWh")
+f5.metric("Vollasturen Elektrolyser", f"{flh_elec:,.0f} u", help=f"Totale afname: {elec_gwh / 1000.0:.2f} TWh")
 
 # Capture Prices per Source, Net BESS Spread (incl. losses) & Electrolyzer Paid Price [EUR/kWh]
 epex_arr = epex_actual.to_numpy(dtype=float)
 pv_arr = df["pv_gen_gw"].to_numpy(dtype=float)
 wind_arr = df["wind_gen_gw"].to_numpy(dtype=float)
+wind_on_arr = df["wind_onshore_gen_gw"].to_numpy(dtype=float)
+wind_off_arr = df["wind_offshore_gen_gw"].to_numpy(dtype=float)
 fossil_arr = np.maximum(0.0, df["effective_residual_load_gw"].to_numpy(dtype=float))
 bess_chg_arr = np.maximum(0.0, df["battery_dispatch_gw"].to_numpy(dtype=float))
 bess_dis_arr = np.maximum(0.0, -df["battery_dispatch_gw"].to_numpy(dtype=float))
@@ -303,14 +322,13 @@ def _weighted_price_eur_kwh(weights_gw: np.ndarray, prices_eur_mwh: np.ndarray) 
 
 
 p_pv_kwh = _weighted_price_eur_kwh(pv_arr, epex_arr)
-p_wind_kwh = _weighted_price_eur_kwh(wind_arr, epex_arr)
+p_wind_on_kwh = _weighted_price_eur_kwh(wind_on_arr, epex_arr)
+p_wind_off_kwh = _weighted_price_eur_kwh(wind_off_arr, epex_arr)
 p_fossil_kwh = _weighted_price_eur_kwh(fossil_arr, epex_arr)
 p_elec_kwh = _weighted_price_eur_kwh(elec_arr, epex_arr)
 
 bess_dis_gwh = float(np.sum(bess_dis_arr) * DT_HOURS)
 if bess_dis_gwh > 1e-6:
-    # Net spread per discharged kWh including full round-trip losses:
-    # (dis_revenue - chg_cost) / E_discharged
     p_bess_chg_kwh = _weighted_price_eur_kwh(bess_chg_arr, epex_arr) or 0.0
     p_bess_dis_kwh = _weighted_price_eur_kwh(bess_dis_arr, epex_arr) or 0.0
     bess_net_spread_kwh: Optional[float] = (
@@ -325,17 +343,18 @@ else:
     bess_net_spread_kwh = None
     bess_spread_help = "Geen batterij-ontlading in dit scenario."
 
-p1, p2, p3, p4, p5 = st.columns(5)
-p1.metric("Behaalde prijs Wind", f"€ {p_wind_kwh:.3f} /kWh" if p_wind_kwh is not None else "—")
-p2.metric("Behaalde prijs Zon", f"€ {p_pv_kwh:.3f} /kWh" if p_pv_kwh is not None else "—")
-p3.metric("Behaalde prijs Fossiel", f"€ {p_fossil_kwh:.3f} /kWh" if p_fossil_kwh is not None else "—")
-p4.metric(
+p1, p2, p3, p4, p5, p6 = st.columns(6)
+p1.metric("Prijs Wind zee", f"€ {p_wind_off_kwh:.3f} /kWh" if p_wind_off_kwh is not None else "—")
+p2.metric("Prijs Wind land", f"€ {p_wind_on_kwh:.3f} /kWh" if p_wind_on_kwh is not None else "—")
+p3.metric("Prijs Zon", f"€ {p_pv_kwh:.3f} /kWh" if p_pv_kwh is not None else "—")
+p4.metric("Prijs Fossiel", f"€ {p_fossil_kwh:.3f} /kWh" if p_fossil_kwh is not None else "—")
+p5.metric(
     "Batterij netto spread",
     f"€ {bess_net_spread_kwh:.3f} /kWh" if bess_net_spread_kwh is not None else "—",
     help=bess_spread_help,
 )
-p5.metric(
-    "Betaalde prijs Elektrolyser",
+p6.metric(
+    "Prijs Elektrolyser",
     f"€ {p_elec_kwh:.3f} /kWh" if p_elec_kwh is not None else "—",
     help=f"Vollasturen elektrolyser: {flh_elec:,.0f} u ({elec_gwh / 1000.0:.2f} TWh)" if electrolyzer_gw > 0 else "Zet elektrolyser-vermogen > 0 GW.",
 )
@@ -374,7 +393,8 @@ with st.expander("💶 Uitsplitsing Positieve vs. Negatieve Opbrengst per Bron (
         }
 
     split_rows = [
-        _split_row("Wind", wind_arr, is_consumer=False),
+        _split_row("Wind op zee", wind_off_arr, is_consumer=False),
+        _split_row("Wind op land", wind_on_arr, is_consumer=False),
         _split_row("Zon-PV", pv_arr, is_consumer=False),
         _split_row("Fossiel / Restvraag", fossil_arr, is_consumer=False),
         _split_row("Grid BESS (ontladen)", bess_dis_arr, is_consumer=False),
@@ -539,6 +559,17 @@ def _plot_week_market(
             y=df_plot["wind_gen_gw"],
             name="NL Wind [GW]",
             line=dict(color="#00acc1", width=1.5),
+        ),
+        row=2,
+        col=1,
+        secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df_plot["timestamp"],
+            y=np.maximum(0.0, df_plot["effective_residual_load_gw"]),
+            name="Fossiel / Conventioneel [GW]",
+            line=dict(color="#8c564b", width=1.8),
         ),
         row=2,
         col=1,
@@ -750,6 +781,71 @@ with tab_curve:
             yaxis_title="EPEX Prijs (EUR/MWh)",
         )
         st.plotly_chart(fig_ldc, width="stretch")
+
+    # Price duration curves per source: PV, Wind, Fossil, BESS charge & BESS discharge
+    st.markdown("#### 📉 Prijsduurkrommes per Bron (PV, Wind, Fossiel, Batterij laden & ontladen)")
+    pdc_xaxis_mode = st.radio(
+        "X-as prijsduurkrommes",
+        ["Aandeel jaarvolume (%)", "Cumulatieve energie (TWh)", "Actieve uren (h)"],
+        horizontal=True,
+        key="pdc_xaxis_mode",
+    )
+
+    pdc_sources = [
+        ("Zon-PV", pv_arr, "#f4b400", "solid"),
+        ("Wind op zee", wind_off_arr, "#0077b6", "solid"),
+        ("Wind op land", wind_on_arr, "#00acc1", "dash"),
+        ("Fossiel / Conventioneel", fossil_arr, "#8c564b", "solid"),
+        ("Batterij ontladen", bess_dis_arr, "#9467bd", "solid"),
+        ("Batterij laden", bess_chg_arr, "#2ca02c", "dash"),
+    ]
+    if float(np.sum(elec_arr)) > 1e-6:
+        pdc_sources.append(("Elektrolyser afname", elec_arr, "#e91e63", "dot"))
+
+    fig_pdc_src = go.Figure()
+    for label, p_gw, color, dash_style in pdc_sources:
+        active = p_gw > 0.05
+        if not np.any(active):
+            continue
+        p_act = epex_arr[active]
+        e_twh = p_gw[active] * DT_HOURS / 1000.0
+        order = np.argsort(p_act)[::-1]
+        p_sorted = p_act[order]
+        e_sorted = e_twh[order]
+
+        # Downsample cleanly to <= 600 points for snappy interactive rendering
+        step = max(1, len(p_sorted) // 600)
+        if pdc_xaxis_mode == "Aandeel jaarvolume (%)":
+            cum_pct = 100.0 * np.cumsum(e_sorted) / float(np.sum(e_sorted))
+            x_vals = cum_pct[::step]
+            x_title = "Cumulatief aandeel jaarvolume (%)"
+        elif pdc_xaxis_mode == "Cumulatieve energie (TWh)":
+            cum_twh = np.cumsum(e_sorted)
+            x_vals = cum_twh[::step]
+            x_title = "Cumulatieve energie (TWh)"
+        else:
+            x_vals = (np.arange(len(p_sorted)) * DT_HOURS)[::step]
+            x_title = "Actieve draaiuren per jaar (h)"
+
+        fig_pdc_src.add_trace(
+            go.Scatter(
+                x=x_vals,
+                y=p_sorted[::step],
+                mode="lines",
+                name=label,
+                line=dict(color=color, width=2, dash=dash_style),
+            )
+        )
+
+    fig_pdc_src.add_hline(y=0.0, line_dash="dash", line_color="red", opacity=0.5)
+    fig_pdc_src.update_layout(
+        title=f"Prijsduurkrommes per Bron ({pdc_xaxis_mode})",
+        xaxis_title=x_title,
+        yaxis_title="EPEX Prijs (EUR/MWh)",
+        legend=dict(orientation="h", y=-0.22),
+        hovermode="x unified",
+    )
+    st.plotly_chart(fig_pdc_src, width="stretch")
 
     # Monthly summary bar chart
     df_monthly = (

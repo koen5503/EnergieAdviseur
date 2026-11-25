@@ -51,6 +51,8 @@ class ResidualLoadResult:
     wind_gen_gw: np.ndarray
     de_wind_effect_gw: np.ndarray
     electrolyzer_load_gw: np.ndarray
+    wind_onshore_gen_gw: Optional[np.ndarray] = None
+    wind_offshore_gen_gw: Optional[np.ndarray] = None
 
 
 def dispatch_electrolyzers(
@@ -403,7 +405,23 @@ def compute_residual_load(
     """
     nl_load_gw = weather_df[WeatherColumns.NL_LOAD_GW].to_numpy(dtype=float)
     pv_gen_gw = weather_df[WeatherColumns.NL_PV_CF].to_numpy(dtype=float) * config.nl_pv_gw
-    wind_gen_gw = weather_df[WeatherColumns.NL_WIND_CF].to_numpy(dtype=float) * config.nl_wind_gw
+
+    # Use explicit onshore/offshore wind split when configured and available in weather_df
+    eff_onshore_gw = config.effective_nl_wind_onshore_gw
+    eff_offshore_gw = config.effective_nl_wind_offshore_gw
+    has_split_cols = (
+        WeatherColumns.NL_WIND_ONSHORE_CF in weather_df.columns
+        and WeatherColumns.NL_WIND_OFFSHORE_CF in weather_df.columns
+    )
+    if eff_onshore_gw is not None and eff_offshore_gw is not None and has_split_cols:
+        wind_onshore_gen_gw = weather_df[WeatherColumns.NL_WIND_ONSHORE_CF].to_numpy(dtype=float) * eff_onshore_gw
+        wind_offshore_gen_gw = weather_df[WeatherColumns.NL_WIND_OFFSHORE_CF].to_numpy(dtype=float) * eff_offshore_gw
+        wind_gen_gw = wind_onshore_gen_gw + wind_offshore_gen_gw
+    else:
+        wind_gen_gw = weather_df[WeatherColumns.NL_WIND_CF].to_numpy(dtype=float) * config.nl_wind_gw
+        wind_onshore_gen_gw = None
+        wind_offshore_gen_gw = None
+
     de_wind_effect_gw = np.minimum(
         DE_INTERCONNECTOR_CAP_GW,
         DE_WIND_SPILLOVER_WEIGHT
@@ -440,4 +458,6 @@ def compute_residual_load(
         wind_gen_gw=wind_gen_gw,
         de_wind_effect_gw=de_wind_effect_gw,
         electrolyzer_load_gw=electrolyzer_load_gw,
+        wind_onshore_gen_gw=wind_onshore_gen_gw,
+        wind_offshore_gen_gw=wind_offshore_gen_gw,
     )

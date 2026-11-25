@@ -620,3 +620,32 @@ def test_electrolyzer_reduces_negative_hours_without_exceeding_wtp(
     # During January Dunkelflaute (high prices >> WTP), electrolyzer shuts off completely
     dunkel = slice(14 * 96, 21 * 96)
     assert float(elec[dunkel].max()) == 0.0
+
+
+def test_wind_onshore_offshore_split_and_fallback(weather_2030: pd.DataFrame) -> None:
+    """compute_residual_load uses onshore/offshore split when set and falls back to nl_wind_cf otherwise."""
+    from src.market_engine import compute_residual_load
+
+    cfg_combined = _base_config(nl_wind_gw=20.0, grid_battery_gwh=0.0, grid_battery_gw=0.0)
+    rl_comb = compute_residual_load(weather_2030, cfg_combined)
+    assert rl_comb.wind_onshore_gen_gw is None
+    assert rl_comb.wind_offshore_gen_gw is None
+
+    cfg_split = _base_config(
+        nl_wind_gw=20.0,
+        nl_wind_onshore_gw=6.0,
+        nl_wind_offshore_gw=14.0,
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+    )
+    rl_split = compute_residual_load(weather_2030, cfg_split)
+    assert rl_split.wind_onshore_gen_gw is not None
+    assert rl_split.wind_offshore_gen_gw is not None
+    assert np.allclose(
+        rl_split.wind_gen_gw,
+        rl_split.wind_onshore_gen_gw + rl_split.wind_offshore_gen_gw,
+    )
+    # Offshore FLH (~4300h) strictly exceeds onshore FLH (~2670h)
+    flh_on = float(rl_split.wind_onshore_gen_gw.sum() * 0.25 / 6.0)
+    flh_off = float(rl_split.wind_offshore_gen_gw.sum() * 0.25 / 14.0)
+    assert flh_off > flh_on + 1000.0

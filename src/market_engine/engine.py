@@ -149,11 +149,11 @@ class MarketEngine:
             elec = rl_result.electrolyzer_load_gw.copy()
             wtp = self.electrolyzer_wtp_eur_mwh
 
-            for step_idx in range(5):
+            for step_idx in range(14):
                 over_mask = (elec > 1e-6) & (epex_actual > wtp + 0.05)
                 if not np.any(over_mask):
                     break
-                if step_idx < 4:
+                if step_idx < 5:
                     elec[over_mask] *= 0.5
                 else:
                     elec[over_mask] = 0.0
@@ -174,6 +174,8 @@ class MarketEngine:
                 wind_gen_gw=rl_result.wind_gen_gw,
                 de_wind_effect_gw=rl_result.de_wind_effect_gw,
                 electrolyzer_load_gw=elec,
+                wind_onshore_gen_gw=rl_result.wind_onshore_gen_gw,
+                wind_offshore_gen_gw=rl_result.wind_offshore_gen_gw,
             )
             self.last_residual_load = rl_result
 
