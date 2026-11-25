@@ -90,7 +90,7 @@ bess_mode_label = st.sidebar.radio(
 bess_mode = "commercial" if bess_mode_label.startswith("Optie 1") else "welfare"
 
 st.sidebar.subheader("💧 Elektrolysers (Power-to-H₂)")
-electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 15.0, 0.0, step=0.5)
+electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 100.0, 0.0, step=1.0)
 electrolyzer_wtp = st.sidebar.slider("Willingness-to-Pay (WTP) [EUR/MWh]", 0.0, 80.0, 30.0, step=5.0)
 
 st.sidebar.subheader("Brandstof, CO₂ & Forecast-onzekerheid")
@@ -846,6 +846,111 @@ with tab_curve:
         hovermode="x unified",
     )
     st.plotly_chart(fig_pdc_src, width="stretch")
+
+    # Dedicated view: Offshore Wind & Solar PV strictly during negative EPEX hours (EPEX < 0)
+    st.markdown("#### 🔴 Wind op zee & Zon-PV tijdens Negatieve EPEX-uren (`EPEX < 0`)")
+    neg_q_mask = epex_arr < 0.0
+    df_neg_only = pd.DataFrame(
+        {
+            "timestamp": df["timestamp"],
+            "wind_off_neg_gwh": np.where(neg_q_mask, wind_off_arr * DT_HOURS, 0.0),
+            "pv_neg_gwh": np.where(neg_q_mask, pv_arr * DT_HOURS, 0.0),
+            "epex_neg": np.where(neg_q_mask, epex_arr, np.nan),
+        }
+    )
+
+    wind_off_neg_twh = float(df_neg_only["wind_off_neg_gwh"].sum() / 1000.0)
+    pv_neg_twh = float(df_neg_only["pv_neg_gwh"].sum() / 1000.0)
+    wind_off_neg_pct = (100.0 * wind_off_neg_twh / wind_off_twh) if wind_off_twh > 1e-6 else 0.0
+    pv_neg_pct = (100.0 * pv_neg_twh / pv_twh) if pv_twh > 1e-6 else 0.0
+
+    n1, n2, n3 = st.columns(3)
+    n1.metric("Wind op zee bij EPEX < 0", f"{wind_off_neg_twh:.1f} TWh", f"{wind_off_neg_pct:.1f}% van jaarproductie", delta_color="off")
+    n2.metric("Zon-PV bij EPEX < 0", f"{pv_neg_twh:.1f} TWh", f"{pv_neg_pct:.1f}% van jaarproductie", delta_color="off")
+    n3.metric("Negatieve uren totaal", f"{neg_hours:.0f} u", f"{100.0 * neg_hours / 8760.0:.1f}% van het jaar", delta_color="off")
+
+    # Daily stacked bar chart over the full year: immediately reveals which weeks/days drive negative TWh
+    df_neg_daily = (
+        df_neg_only.set_index("timestamp")
+        .resample("1D")
+        .agg(
+            wind_off_neg_gwh=("wind_off_neg_gwh", "sum"),
+            pv_neg_gwh=("pv_neg_gwh", "sum"),
+            min_epex=("epex_neg", "min"),
+        )
+        .reset_index()
+    )
+    fig_neg_days = go.Figure()
+    fig_neg_days.add_trace(
+        go.Bar(
+            x=df_neg_daily["timestamp"],
+            y=df_neg_daily["wind_off_neg_gwh"],
+            name="Wind op zee bij EPEX < 0 [GWh/dag]",
+            marker_color="#0077b6",
+        )
+    )
+    fig_neg_days.add_trace(
+        go.Bar(
+            x=df_neg_daily["timestamp"],
+            y=df_neg_daily["pv_neg_gwh"],
+            name="Zon-PV bij EPEX < 0 [GWh/dag]",
+            marker_color="#f4b400",
+        )
+    )
+    fig_neg_days.add_trace(
+        go.Scatter(
+            x=df_neg_daily["timestamp"],
+            y=df_neg_daily["min_epex"],
+            name="Laagste dag-EPEX [EUR/MWh]",
+            mode="markers",
+            marker=dict(size=4, color="#d62728", opacity=0.7),
+            yaxis="y2",
+        )
+    )
+    fig_neg_days.update_layout(
+        barmode="stack",
+        title="Dagelijkse opwek van Wind op zee & Zon-PV tijdens negatieve EPEX-prijzen (heel jaar)",
+        yaxis=dict(title="Energie tijdens EPEX < 0 (GWh/dag)"),
+        yaxis2=dict(title="Laagste dag-EPEX (EUR/MWh)", overlaying="y", side="right"),
+        legend=dict(orientation="h", y=-0.22),
+        hovermode="x unified",
+    )
+    st.plotly_chart(fig_neg_days, width="stretch")
+
+    # Monthly bar chart of negative-price TWh for Wind Offshore vs PV
+    df_neg_monthly = (
+        df_neg_only.assign(month=df_neg_only["timestamp"].dt.month)
+        .groupby("month", as_index=False)
+        .agg(
+            wind_off_neg_twh=("wind_off_neg_gwh", lambda s: float(s.sum() / 1000.0)),
+            pv_neg_twh=("pv_neg_gwh", lambda s: float(s.sum() / 1000.0)),
+        )
+    )
+    fig_neg_month = go.Figure()
+    fig_neg_month.add_trace(
+        go.Bar(
+            x=df_neg_monthly["month"],
+            y=df_neg_monthly["wind_off_neg_twh"],
+            name="Wind op zee bij EPEX < 0 [TWh]",
+            marker_color="#0077b6",
+        )
+    )
+    fig_neg_month.add_trace(
+        go.Bar(
+            x=df_neg_monthly["month"],
+            y=df_neg_monthly["pv_neg_twh"],
+            name="Zon-PV bij EPEX < 0 [TWh]",
+            marker_color="#f4b400",
+        )
+    )
+    fig_neg_month.update_layout(
+        barmode="group",
+        title="Maandoverzicht: Wind op zee & Zon-PV opwek tijdens negatieve EPEX-uren [TWh]",
+        xaxis=dict(title="Maand", tickmode="linear", dtick=1),
+        yaxis=dict(title="Opwek bij EPEX < 0 (TWh)"),
+        legend=dict(orientation="h", y=-0.22),
+    )
+    st.plotly_chart(fig_neg_month, width="stretch")
 
     # Monthly summary bar chart
     df_monthly = (

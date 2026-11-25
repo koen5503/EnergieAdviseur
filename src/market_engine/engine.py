@@ -142,24 +142,41 @@ class MarketEngine:
             params=self.params,
         )
 
-        # Ramp-aware WTP enforcement: an electrolyzer never pays more than its WTP (even when
-        # thermal ramp-up penalties lift EPEX above the steady-state base S-curve).
+        # Ramp-aware WTP enforcement without domino-cascade shutoffs:
+        # 1. Shut off only where the pre-electrolyzer market price (incl. natural ramp) already >= WTP.
+        # 2. On any remaining transition quarter where the electrolyzer's own turn-on ramp lifts
+        #    EPEX slightly above WTP, trim elec proportionally instead of zeroing it out (zeroing
+        #    a 15 GW block would create an artificial cliff and knock down subsequent hours).
         if self.electrolyzer_gw > 0.0 and float(rl_result.electrolyzer_load_gw.sum()) > 0.0:
             post_bess_rl = rl_result.raw_residual_load_gw + rl_result.battery_dispatch_gw
             elec = rl_result.electrolyzer_load_gw.copy()
             wtp = self.electrolyzer_wtp_eur_mwh
 
-            for step_idx in range(14):
+            epex_pre_elec = compute_epex_actual(
+                effective_residual_load_gw=post_bess_rl,
+                timestamps=timestamps,
+                config=self.config,
+                params=self.params,
+            )
+            elec[epex_pre_elec >= wtp] = 0.0
+
+            epex_actual = compute_epex_actual(
+                effective_residual_load_gw=post_bess_rl + elec,
+                timestamps=timestamps,
+                config=self.config,
+                params=self.params,
+            )
+
+            for _ in range(12):
                 over_mask = (elec > 1e-6) & (epex_actual > wtp + 0.05)
                 if not np.any(over_mask):
                     break
-                if step_idx < 5:
-                    elec[over_mask] *= 0.5
-                else:
-                    elec[over_mask] = 0.0
-                eff_rl = post_bess_rl + elec
+                # Gentle proportional trim (avoid sudden cliff-edge shutoffs)
+                excess_eur = epex_actual[over_mask] - wtp
+                trim_gw = np.maximum(0.05, excess_eur / 40.0)
+                elec[over_mask] = np.maximum(0.0, elec[over_mask] - trim_gw)
                 epex_actual = compute_epex_actual(
-                    effective_residual_load_gw=eff_rl,
+                    effective_residual_load_gw=post_bess_rl + elec,
                     timestamps=timestamps,
                     config=self.config,
                     params=self.params,
