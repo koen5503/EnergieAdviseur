@@ -487,3 +487,134 @@ def test_ttf_client_and_time_varying_ttf_calibration(tmp_path: Path) -> None:
     cal = calibrate_price_model(csv_path, cfg)
     assert cal.used_time_varying_ttf is True
     assert cal.rmse_eur_mwh < 1.0
+
+
+def test_bess_charges_midday_and_discharges_deeply_in_may_week(
+    weather_2030: pd.DataFrame,
+) -> None:
+    """Price-guided 24h Day-Ahead BESS charges at midday PV troughs and discharges deeply at evening peaks."""
+    cfg = _base_config(nl_pv_gw=32.0, grid_battery_gwh=12.0, grid_battery_gw=4.0, forecast_noise_scale=0.03)
+    engine = MarketEngine(cfg, seed=42)
+    out, rl = engine.simulate_detailed(weather_2030)
+
+    # Sunny May week (May 8 - May 14)
+    may_slice = slice(127 * 96, 134 * 96)
+    ts_may = out[MarketOutputColumns.TIMESTAMP].iloc[may_slice]
+    disp_may = rl.battery_dispatch_gw[may_slice]
+    soc_may = rl.battery_soc[may_slice]
+    hours_may = ts_may.dt.hour.to_numpy()
+
+    # Midday charging (10:00-16:00) strongly dominates early-morning charging (06:00-09:00)
+    midday_chg = np.maximum(0.0, disp_may[(hours_may >= 10) & (hours_may < 16)]).sum()
+    early_chg = np.maximum(0.0, disp_may[(hours_may >= 6) & (hours_may < 9)]).sum()
+    assert midday_chg > early_chg * 3.0
+
+    # Economic rationality: weighted average charge price is far below discharge price
+    epex_may = out[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[may_slice].to_numpy()
+    chg_w = np.maximum(0.0, disp_may)
+    dis_w = np.maximum(0.0, -disp_may)
+    avg_chg_price = float(np.sum(chg_w * epex_may) / np.sum(chg_w))
+    avg_dis_price = float(np.sum(dis_w * epex_may) / np.sum(dis_w))
+    assert avg_chg_price < avg_dis_price * 0.5
+
+    # Deep evening discharging: SoC drops below 15% during the week and peaks above 85%
+    assert soc_may.min() < 0.15
+    assert soc_may.max() > 0.85
+
+
+def test_large_bess_does_not_create_dunkelflaute_price_spikes(
+    weather_2030: pd.DataFrame,
+) -> None:
+    """Large grid BESS must damp (never amplify) Dunkelflaute scarcity peaks."""
+    cfg_no_bess = _base_config(nl_pv_gw=28.0, grid_battery_gwh=0.0, grid_battery_gw=0.0, forecast_noise_scale=0.05)
+    cfg_big_bess = _base_config(nl_pv_gw=28.0, grid_battery_gwh=28.0, grid_battery_gw=12.5, forecast_noise_scale=0.05)
+
+    out_0 = MarketEngine(cfg_no_bess, seed=42).simulate(weather_2030)
+    out_big, rl_big = MarketEngine(cfg_big_bess, seed=42).simulate_detailed(weather_2030)
+
+    dunkel = slice(14 * 96, 21 * 96)
+    max_0 = float(out_0[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[dunkel].max())
+    max_big = float(out_big[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[dunkel].max())
+    leff_max_big = float(rl_big.effective_residual_load_gw[dunkel].max())
+    lraw_max_big = float(rl_big.raw_residual_load_gw[dunkel].max())
+
+    # Effective residual load and max EPEX during Dunkelflaute must never exceed unmitigated peaks
+    assert leff_max_big <= lraw_max_big + 0.5
+    assert max_big <= max_0 + 25.0
+
+
+@pytest.mark.parametrize("mode", ["commercial", "welfare"])
+def test_endogenous_bess_modes_satisfy_all_invariants(
+    weather_2030: pd.DataFrame,
+    mode: str,
+) -> None:
+    """Both Option 1 (commercial) and Option 2 (welfare) satisfy all physical & spread checks."""
+    cfg_0 = _base_config(nl_pv_gw=25.0, grid_battery_gwh=0.0, grid_battery_gw=0.0, forecast_noise_scale=0.0)
+    cfg_b = _base_config(nl_pv_gw=25.0, grid_battery_gwh=20.0, grid_battery_gw=8.0, forecast_noise_scale=0.0)
+
+    out_0 = MarketEngine(cfg_0).simulate(weather_2030)
+    out_b, rl_b = MarketEngine(cfg_b, bess_mode=mode).simulate_detailed(weather_2030)
+
+    p_laad = np.maximum(0.0, rl_b.battery_dispatch_gw)
+    p_ontlaad = np.maximum(0.0, -rl_b.battery_dispatch_gw)
+    # 1. No simultaneous charging and discharging
+    assert float(np.max(p_laad * p_ontlaad)) == 0.0
+    # 2. Energy bounds 0 <= E[t] <= E_max
+    energy_gwh = rl_b.battery_soc * cfg_b.grid_battery_gwh
+    assert float(energy_gwh.min()) >= -1e-9
+    assert float(energy_gwh.max()) <= cfg_b.grid_battery_gwh + 1e-9
+    # 3. Daily price spread is strictly reduced compared to no-BESS baseline
+    days = out_0[MarketOutputColumns.TIMESTAMP].dt.date
+    spread_0 = float((out_0.groupby(days)[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].max()
+                      - out_0.groupby(days)[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].min()).mean())
+    spread_b = float((out_b.groupby(days)[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].max()
+                      - out_b.groupby(days)[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].min()).mean())
+    assert spread_b < spread_0
+
+
+def test_electrolyzer_zero_default_is_exact_no_op(weather_2030: pd.DataFrame) -> None:
+    """Default electrolyzer_gw=0.0 leaves MarketOutputFrame bit-for-bit identical."""
+    cfg = _base_config(grid_battery_gwh=0.0, grid_battery_gw=0.0, forecast_noise_scale=0.0)
+    out_default, rl_default = MarketEngine(cfg, seed=42).simulate_detailed(weather_2030)
+    out_zero, rl_zero = MarketEngine(
+        cfg, seed=42, electrolyzer_gw=0.0, electrolyzer_wtp_eur_mwh=30.0
+    ).simulate_detailed(weather_2030)
+
+    pd.testing.assert_frame_equal(out_default, out_zero)
+    assert np.all(rl_default.electrolyzer_load_gw == 0.0)
+    assert np.all(rl_zero.electrolyzer_load_gw == 0.0)
+
+
+def test_electrolyzer_reduces_negative_hours_without_exceeding_wtp(
+    weather_2030: pd.DataFrame,
+) -> None:
+    """Electrolyzers reduce negative-price hours, stay >= 0, respect WTP ceiling, and shut off in Dunkelflaute."""
+    from src.market_engine import base_scurve_price_scalar
+
+    cfg = _base_config(nl_pv_gw=32.0, grid_battery_gwh=0.0, grid_battery_gw=0.0, forecast_noise_scale=0.0)
+    wtp = 30.0
+
+    out_0, _ = MarketEngine(cfg, seed=42, electrolyzer_gw=0.0).simulate_detailed(weather_2030)
+    out_e, rl_e = MarketEngine(
+        cfg, seed=42, electrolyzer_gw=6.0, electrolyzer_wtp_eur_mwh=wtp
+    ).simulate_detailed(weather_2030)
+
+    # Sign convention & physical bounds: 0 <= electrolyzer_load_gw <= 6.0 GW
+    elec = rl_e.electrolyzer_load_gw
+    assert float(elec.min()) >= 0.0
+    assert float(elec.max()) <= 6.0 + 1e-9
+    assert float(elec.sum()) > 0.0
+
+    # Strictly reduces negative-price hours
+    neg_0 = int((out_0[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] < 0.0).sum())
+    neg_e = int((out_e[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] < 0.0).sum())
+    assert neg_e < neg_0
+
+    # On every quarter where the electrolyzer runs, steady-state base S-curve price never exceeds WTP
+    active_leff = rl_e.effective_residual_load_gw[elec > 1e-6]
+    max_active_base_price = max(base_scurve_price_scalar(float(x), cfg) for x in active_leff)
+    assert max_active_base_price <= wtp + 0.2
+
+    # During January Dunkelflaute (high prices >> WTP), electrolyzer shuts off completely
+    dunkel = slice(14 * 96, 21 * 96)
+    assert float(elec[dunkel].max()) == 0.0

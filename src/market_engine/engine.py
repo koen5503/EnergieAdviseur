@@ -20,8 +20,13 @@ from src.market_engine.price_model import (
     PriceModelParams,
     compute_epex_actual,
     generate_epex_forecast,
+    solve_residual_load_for_price,
 )
-from src.market_engine.residual_load import ResidualLoadResult, compute_residual_load
+from src.market_engine.residual_load import (
+    BessObjectiveMode,
+    ResidualLoadResult,
+    compute_residual_load,
+)
 from src.shared.contracts import (
     MarketOutputColumns,
     MarketScenarioConfig,
@@ -39,10 +44,18 @@ class MarketEngine:
         config: MarketScenarioConfig,
         params: Optional[PriceModelParams] = None,
         seed: int = 42,
+        bess_mode: BessObjectiveMode = "commercial",
+        electrolyzer_gw: float = 0.0,
+        electrolyzer_wtp_eur_mwh: float = 30.0,
     ) -> None:
+        if electrolyzer_gw < 0.0:
+            raise ValueError("electrolyzer_gw must be non-negative")
         self.config = config
         self.params = params if params is not None else PriceModelParams()
         self.seed = seed
+        self.bess_mode: BessObjectiveMode = bess_mode
+        self.electrolyzer_gw: float = float(electrolyzer_gw)
+        self.electrolyzer_wtp_eur_mwh: float = float(electrolyzer_wtp_eur_mwh)
         self.last_residual_load: Optional[ResidualLoadResult] = None
 
     def simulate(self, weather_df: pd.DataFrame) -> pd.DataFrame:
@@ -79,13 +92,49 @@ class MarketEngine:
             ``(market_output_df, residual_load_result)``
         """
         weather_df = validate_weather_dataframe(weather_df)
+        timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
+        ts_index = pd.DatetimeIndex(timestamps)
 
-        # 1. Residual load & causal virtual grid battery dispatch
-        rl_result = compute_residual_load(weather_df, self.config)
+        # Pre-compute monotonic S-curve threshold L_wtp once per simulation via 1D bisection
+        l_wtp_gw: Optional[float] = (
+            solve_residual_load_for_price(
+                self.electrolyzer_wtp_eur_mwh,
+                self.config,
+                self.params,
+            )
+            if self.electrolyzer_gw > 0.0
+            else None
+        )
+
+        # Stage 1: Endogenous Price-Maker BESS (36h rolling, commits 24h) -> Electrolyzer layer
+        if self.config.grid_battery_gwh > 0.0 and self.config.grid_battery_gw > 0.0:
+            def _endogenous_price_fn(l_eff_win: np.ndarray, win_slice: slice) -> np.ndarray:
+                return compute_epex_actual(
+                    effective_residual_load_gw=l_eff_win,
+                    timestamps=ts_index[win_slice],
+                    config=self.config,
+                    params=self.params,
+                )
+
+            rl_result = compute_residual_load(
+                weather_df,
+                self.config,
+                price_fn=_endogenous_price_fn,
+                bess_mode=self.bess_mode,
+                electrolyzer_gw=self.electrolyzer_gw,
+                electrolyzer_l_wtp_gw=l_wtp_gw,
+            )
+        else:
+            rl_result = compute_residual_load(
+                weather_df,
+                self.config,
+                electrolyzer_gw=self.electrolyzer_gw,
+                electrolyzer_l_wtp_gw=l_wtp_gw,
+            )
+
         self.last_residual_load = rl_result
 
-        # 2. Realized 3-regime EPEX spot prices [EUR/MWh]
-        timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
+        # Stage 2: Realized 3-regime EPEX spot prices [EUR/MWh] after BESS market impact
         epex_actual = compute_epex_actual(
             effective_residual_load_gw=rl_result.effective_residual_load_gw,
             timestamps=timestamps,
@@ -93,7 +142,7 @@ class MarketEngine:
             params=self.params,
         )
 
-        # 3. Correlated Day-Ahead forecasted EPEX prices [EUR/MWh]
+        # Stage 3: Correlated Day-Ahead forecasted EPEX prices [EUR/MWh]
         epex_forecast = generate_epex_forecast(
             epex_actual_eur_mwh=epex_actual,
             pv_gen_gw=rl_result.pv_gen_gw,

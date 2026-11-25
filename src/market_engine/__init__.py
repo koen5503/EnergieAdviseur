@@ -14,16 +14,22 @@ from src.market_engine.data_gatherer import (
 from src.market_engine.engine import MarketEngine
 from src.market_engine.price_model import (
     PriceModelParams,
+    base_scurve_price_scalar,
     compute_epex_actual,
     generate_epex_forecast,
+    solve_residual_load_for_price,
 )
 from src.market_engine.residual_load import (
+    BessObjectiveMode,
     ResidualLoadResult,
     compute_residual_load,
+    dispatch_electrolyzers,
     dispatch_virtual_grid_battery,
+    optimize_bess_rolling_horizon,
 )
 
 __all__ = [
+    "BessObjectiveMode",
     "CalibrationResult",
     "DataGatherError",
     "DataQualityReport",
@@ -33,12 +39,16 @@ __all__ = [
     "PriceModelParams",
     "ResidualLoadResult",
     "TtfClient",
+    "base_scurve_price_scalar",
     "calibrate_price_model",
     "compute_epex_actual",
     "compute_residual_load",
+    "dispatch_electrolyzers",
     "dispatch_virtual_grid_battery",
     "enrich_csv_with_ttf",
     "gather_and_groom_calibration_data",
     "generate_epex_forecast",
     "groom_calibration_dataset",
+    "optimize_bess_rolling_horizon",
+    "solve_residual_load_for_price",
 ]

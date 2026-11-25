@@ -10,6 +10,7 @@ Interactive user interface to:
 from __future__ import annotations
 
 from datetime import date
+import json
 import os
 from pathlib import Path
 import sys
@@ -24,6 +25,7 @@ if _REPO_ROOT not in sys.path:
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 from src.market_engine import (
@@ -70,17 +72,61 @@ nl_wind_gw = st.sidebar.slider("NL Wind (onshore + offshore) [GW]", 5.0, 50.0, 2
 de_wind_gw = st.sidebar.slider("DE Wind (interconnectie) [GW]", 20.0, 160.0, 95.0, step=5.0)
 
 st.sidebar.subheader("Virtuele Markt-Batterij (Grid BESS)")
-grid_battery_gwh = st.sidebar.slider("Batterijcapaciteit [GWh]", 0.0, 40.0, 10.0, step=1.0)
-grid_battery_gw = st.sidebar.slider("Batterijvermogen [GW]", 0.0, 15.0, 3.5, step=0.5)
+grid_battery_gwh = st.sidebar.slider("Batterijcapaciteit [GWh]", 0.0, 300.0, 10.0, step=5.0)
+grid_battery_gw = st.sidebar.slider("Batterijvermogen [GW]", 0.0, 150.0, 3.5, step=0.5)
+bess_mode_label = st.sidebar.radio(
+    "BESS Optimalisatiedoel (36u rolling, L-BFGS-B)",
+    [
+        "Optie 1: Commerciële arbitrage (Price-Maker)",
+        "Optie 2: Systeemoptimum (Concurrerende markt)",
+    ],
+    help=(
+        "Optie 1 maximaliseert commerciële arbitragewinst incl. eigen prijsimpact. "
+        "Optie 2 minimaliseert de maatschappelijke/systeemkosten (competitief evenwicht)."
+    ),
+)
+bess_mode = "commercial" if bess_mode_label.startswith("Optie 1") else "welfare"
+
+st.sidebar.subheader("💧 Elektrolysers (Power-to-H₂)")
+electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 15.0, 0.0, step=0.5)
+electrolyzer_wtp = st.sidebar.slider("Willingness-to-Pay (WTP) [EUR/MWh]", 0.0, 80.0, 30.0, step=5.0)
 
 st.sidebar.subheader("Brandstof, CO₂ & Forecast-onzekerheid")
 ttf_gas = st.sidebar.slider("TTF Aardgasprijs [EUR/MWh]", 15.0, 120.0, 35.0, step=1.0)
 co2_price = st.sidebar.slider("EU ETS CO₂-prijs [EUR/tCO₂]", 20.0, 200.0, 85.0, step=5.0)
 forecast_noise = st.sidebar.slider("Day-Ahead Forecast-ruis schaal", 0.0, 0.25, 0.05, step=0.01)
 
-# Session state for optional calibrated PriceModelParams
+_CALIBRATION_FILE = Path(_REPO_ROOT) / "data" / "calibrated_params.json"
+
+
+def _load_saved_calibration() -> tuple[Optional[str], Optional[dict]]:
+    """Loads persisted calibrated PriceModelParams and metadata from disk if present."""
+    if not _CALIBRATION_FILE.is_file():
+        return None, None
+    try:
+        payload = json.loads(_CALIBRATION_FILE.read_text(encoding="utf-8"))
+        params = PriceModelParams.model_validate(payload["params"])
+        return params.model_dump_json(), payload.get("meta")
+    except Exception:
+        return None, None
+
+
+def _save_calibration(params_json: str, meta: dict) -> None:
+    """Persists calibrated PriceModelParams and fit diagnostics to data/calibrated_params.json."""
+    _CALIBRATION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "params": json.loads(params_json),
+        "meta": meta,
+    }
+    _CALIBRATION_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+# Session state for optional calibrated PriceModelParams (auto-loaded from disk on startup)
 if "calibrated_params_json" not in st.session_state:
-    st.session_state["calibrated_params_json"] = None
+    saved_params_json, saved_meta = _load_saved_calibration()
+    st.session_state["calibrated_params_json"] = saved_params_json
+    st.session_state["calibration_meta"] = saved_meta
+    st.session_state["use_calibrated"] = saved_params_json is not None
 if "calibration_meta" not in st.session_state:
     st.session_state["calibration_meta"] = None
 if "use_calibrated" not in st.session_state:
@@ -93,10 +139,14 @@ if st.session_state["calibrated_params_json"] is not None:
         value=st.session_state["use_calibrated"],
     )
     st.session_state["use_calibrated"] = use_calibrated
+    st.sidebar.caption(f"Opgeslagen in `{_CALIBRATION_FILE.relative_to(_REPO_ROOT)}`.")
     if st.sidebar.button("Reset naar defaults"):
         st.session_state["calibrated_params_json"] = None
         st.session_state["calibration_meta"] = None
+        st.session_state["calibration_plot_df"] = None
         st.session_state["use_calibrated"] = False
+        if _CALIBRATION_FILE.is_file():
+            _CALIBRATION_FILE.unlink()
         st.rerun()
 else:
     st.sidebar.caption("Actief: standaard S-curve parameters (kalibreer via tabblad 🎯).")
@@ -128,6 +178,9 @@ def run_cached_market(
     co2_eur_ton: float,
     forecast_noise_scale: float,
     params_json: Optional[str] = None,
+    bess_mode: str = "commercial",
+    electrolyzer_gw: float = 0.0,
+    electrolyzer_wtp_eur_mwh: float = 30.0,
 ) -> pd.DataFrame:
     weather_df = load_cached_weather(year)
     config = MarketScenarioConfig(
@@ -146,13 +199,21 @@ def run_cached_market(
         if params_json is not None
         else None
     )
-    engine = MarketEngine(config=config, params=params, seed=42)
+    engine = MarketEngine(
+        config=config,
+        params=params,
+        seed=42,
+        bess_mode=bess_mode,
+        electrolyzer_gw=electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh=electrolyzer_wtp_eur_mwh,
+    )
     market_df, rl = engine.simulate_detailed(weather_df)
 
     combined = market_df.copy()
     combined["effective_residual_load_gw"] = np.round(rl.effective_residual_load_gw, 3)
     combined["battery_dispatch_gw"] = np.round(rl.battery_dispatch_gw, 3)
     combined["battery_soc_pct"] = np.round(rl.battery_soc * 100.0, 1)
+    combined["electrolyzer_load_gw"] = np.round(rl.electrolyzer_load_gw, 3)
     combined["pv_gen_gw"] = np.round(rl.pv_gen_gw, 3)
     combined["wind_gen_gw"] = np.round(rl.wind_gen_gw, 3)
     combined["de_wind_effect_gw"] = np.round(rl.de_wind_effect_gw, 3)
@@ -163,7 +224,7 @@ def run_cached_market(
     return combined
 
 
-with st.spinner("Simuleren van 35.040 kwartieren (weer, restvraag, netbatterij & EPEX-prijzen)..."):
+with st.spinner("Simuleren van 35.040 kwartieren (weer, restvraag, netbatterij, elektrolyse & EPEX)..."):
     df = run_cached_market(
         year=target_year,
         nl_pv_gw=nl_pv_gw,
@@ -175,6 +236,9 @@ with st.spinner("Simuleren van 35.040 kwartieren (weer, restvraag, netbatterij &
         co2_eur_ton=co2_price,
         forecast_noise_scale=forecast_noise,
         params_json=active_params_json,
+        bess_mode=bess_mode,
+        electrolyzer_gw=electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh=electrolyzer_wtp,
     )
 
 # ---------------------------------------------------------------------------
@@ -199,10 +263,11 @@ k5.metric("Gem. dag-spread", f"€ {mean_daily_spread:.1f} /MWh")
 # ---------------------------------------------------------------------------
 # Interactive Visualization Tabs
 # ---------------------------------------------------------------------------
-tab_dunkel, tab_spring, tab_curve, tab_calibrate, tab_weather = st.tabs(
+tab_dunkel, tab_spring, tab_custom, tab_curve, tab_calibrate, tab_weather = st.tabs(
     [
         "❄️ Dunkelflaute (15–21 jan)",
         "☀️ Zonnige Mei-week (8–14 mei)",
+        "📅 Vrije Periode",
         "📊 Merit-Order S-Curve & Jaaranalyse",
         "🎯 Kalibratie (ENTSO-E CSV)",
         "🇳🇱 Weer & Belasting",
@@ -210,89 +275,232 @@ tab_dunkel, tab_spring, tab_curve, tab_calibrate, tab_weather = st.tabs(
 )
 
 
-def _plot_week_market(df_week: pd.DataFrame, title_prefix: str) -> None:
-    """Renders EPEX price + residual load chart and generation + battery chart for a selected week."""
-    fig_price = go.Figure()
-    fig_price.add_trace(
+def _plot_week_market(
+    df_week: pd.DataFrame,
+    title_prefix: str,
+    chart_key: str,
+    ui_rev: Optional[str] = None,
+) -> None:
+    """Renders vertically aligned, zoom-synchronized EPEX + BESS subplots for a selected period."""
+    # Two-stage persistent zoom sliders (coarse -> fine zoom inside coarse selection)
+    ts_min = df_week["timestamp"].min().to_pydatetime()
+    ts_max = df_week["timestamp"].max().to_pydatetime()
+    rev = ui_rev or chart_key
+    if ts_max > ts_min:
+        total_hours = (ts_max - ts_min).total_seconds() / 3600.0
+        coarse_step = (
+            pd.Timedelta(days=1).to_pytimedelta()
+            if total_hours > 24 * 21
+            else pd.Timedelta(hours=1).to_pytimedelta()
+        )
+        coarse_fmt = "DD MMM" if total_hours > 24 * 21 else "DD MMM HH:mm"
+
+        coarse_start, coarse_end = st.slider(
+            "🔍 1. Grof zoom-venster (blijft behouden bij parameterwissel)",
+            min_value=ts_min,
+            max_value=ts_max,
+            value=(ts_min, ts_max),
+            step=coarse_step,
+            format=coarse_fmt,
+            key=f"zoom_coarse_{rev}",
+        )
+
+        # Stage 2: Fine zoom slider operating strictly inside the coarse zoomed range
+        if coarse_end > coarse_start:
+            coarse_hours = (coarse_end - coarse_start).total_seconds() / 3600.0
+            fine_step = (
+                pd.Timedelta(minutes=15).to_pytimedelta()
+                if coarse_hours <= 24 * 7
+                else pd.Timedelta(hours=1).to_pytimedelta()
+            )
+            fine_key = f"zoom_fine_{rev}"
+            # Clamp any existing fine-zoom state cleanly into the current coarse bounds
+            if fine_key in st.session_state:
+                f0, f1 = st.session_state[fine_key]
+                f0 = min(max(f0, coarse_start), coarse_end)
+                f1 = min(max(f1, coarse_start), coarse_end)
+                if f1 <= f0:
+                    f0, f1 = coarse_start, coarse_end
+                st.session_state[fine_key] = (f0, f1)
+
+            fine_start, fine_end = st.slider(
+                "🔬 2. Fijn-zoom (zoomt verder in op het reeds ingezoomde venster)",
+                min_value=coarse_start,
+                max_value=coarse_end,
+                value=(coarse_start, coarse_end),
+                step=fine_step,
+                format="DD MMM HH:mm",
+                key=fine_key,
+            )
+        else:
+            fine_start, fine_end = coarse_start, coarse_end
+
+        df_plot = df_week[
+            (df_week["timestamp"] >= pd.Timestamp(fine_start))
+            & (df_week["timestamp"] <= pd.Timestamp(fine_end))
+        ]
+        if df_plot.empty:
+            df_plot = df_week
+    else:
+        df_plot = df_week
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.09,
+        subplot_titles=(
+            f"{title_prefix} — EPEX Spotprijs vs. Effectieve Restvraag",
+            f"{title_prefix} — Hernieuwbare Opwek & Virtuele Markt-Batterij",
+        ),
+        specs=[[{"secondary_y": True}], [{"secondary_y": True}]],
+    )
+
+    # Row 1: EPEX Actual, Forecast & Effective Residual Load
+    fig.add_trace(
         go.Scatter(
-            x=df_week["timestamp"],
-            y=df_week[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH],
+            x=df_plot["timestamp"],
+            y=df_plot[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH],
             name="EPEX Actual [EUR/MWh]",
             line=dict(color="#1f77b4", width=2),
-        )
+        ),
+        row=1,
+        col=1,
+        secondary_y=False,
     )
-    fig_price.add_trace(
+    fig.add_trace(
         go.Scatter(
-            x=df_week["timestamp"],
-            y=df_week[MarketOutputColumns.EPEX_FORECAST_EUR_MWH],
+            x=df_plot["timestamp"],
+            y=df_plot[MarketOutputColumns.EPEX_FORECAST_EUR_MWH],
             name="EPEX Day-Ahead Forecast [EUR/MWh]",
             line=dict(color="#ff7f0e", width=1.5, dash="dot"),
-        )
+        ),
+        row=1,
+        col=1,
+        secondary_y=False,
     )
-    fig_price.add_trace(
+    fig.add_trace(
         go.Scatter(
-            x=df_week["timestamp"],
-            y=df_week["effective_residual_load_gw"],
+            x=df_plot["timestamp"],
+            y=df_plot["effective_residual_load_gw"],
             name="Effectieve Restvraag [GW]",
             line=dict(color="#d62728", width=1.5, dash="dash"),
-            yaxis="y2",
-        )
+        ),
+        row=1,
+        col=1,
+        secondary_y=True,
     )
-    fig_price.add_hline(y=0.0, line_dash="solid", line_color="gray", opacity=0.4)
-    fig_price.update_layout(
-        title=f"{title_prefix} — EPEX Spotprijs vs. Effectieve Restvraag",
-        yaxis=dict(title="EPEX Prijs (EUR/MWh)"),
-        yaxis2=dict(title="Effectieve Restvraag (GW)", overlaying="y", side="right"),
-        legend=dict(orientation="h", y=-0.22),
-        hovermode="x unified",
-    )
-    st.plotly_chart(fig_price, width="stretch")
+    fig.add_hline(y=0.0, line_dash="solid", line_color="gray", opacity=0.4, row=1, col=1)
 
-    fig_bess = go.Figure()
-    fig_bess.add_trace(
+    # Row 2: Renewables & Virtual Grid Battery
+    fig.add_trace(
         go.Scatter(
-            x=df_week["timestamp"],
-            y=df_week["pv_gen_gw"],
+            x=df_plot["timestamp"],
+            y=df_plot["pv_gen_gw"],
             name="NL Zon-PV [GW]",
             line=dict(color="#f4b400", width=1.5),
             fill="tozeroy",
             fillcolor="rgba(244, 180, 0, 0.15)",
-        )
+        ),
+        row=2,
+        col=1,
+        secondary_y=False,
     )
-    fig_bess.add_trace(
+    fig.add_trace(
         go.Scatter(
-            x=df_week["timestamp"],
-            y=df_week["wind_gen_gw"],
+            x=df_plot["timestamp"],
+            y=df_plot["wind_gen_gw"],
             name="NL Wind [GW]",
             line=dict(color="#00acc1", width=1.5),
-        )
+        ),
+        row=2,
+        col=1,
+        secondary_y=False,
     )
-    fig_bess.add_trace(
+    fig.add_trace(
         go.Bar(
-            x=df_week["timestamp"],
-            y=df_week["battery_dispatch_gw"],
+            x=df_plot["timestamp"],
+            y=df_plot["battery_dispatch_gw"],
             name="Grid BESS (+laden / -ontladen) [GW]",
-            marker_color=np.where(df_week["battery_dispatch_gw"] >= 0, "#2ca02c", "#9467bd"),
+            marker_color=np.where(df_plot["battery_dispatch_gw"] >= 0, "#2ca02c", "#9467bd"),
             opacity=0.65,
-        )
+        ),
+        row=2,
+        col=1,
+        secondary_y=False,
     )
-    fig_bess.add_trace(
+    if (df_plot["electrolyzer_load_gw"] > 0.0).any():
+        fig.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=df_plot["electrolyzer_load_gw"],
+                name="Elektrolyser-afname [GW]",
+                line=dict(color="#e91e63", width=1.8),
+                fill="tozeroy",
+                fillcolor="rgba(233, 30, 99, 0.15)",
+            ),
+            row=2,
+            col=1,
+            secondary_y=False,
+        )
+    fig.add_trace(
         go.Scatter(
-            x=df_week["timestamp"],
-            y=df_week["battery_soc_pct"],
+            x=df_plot["timestamp"],
+            y=df_plot["battery_soc_pct"],
             name="Grid BESS SoC [%]",
             line=dict(color="#333333", width=1.5, dash="dot"),
-            yaxis="y2",
-        )
+        ),
+        row=2,
+        col=1,
+        secondary_y=True,
     )
-    fig_bess.update_layout(
-        title=f"{title_prefix} — Hernieuwbare Opwek & Virtuele Markt-Batterij",
-        yaxis=dict(title="Vermogen (GW)"),
-        yaxis2=dict(title="Batterij SoC (%)", overlaying="y", side="right", range=[0, 105]),
-        legend=dict(orientation="h", y=-0.22),
+
+    # Align 0 EUR/MWh (left y-axis) and 0 GW residual load (right y-axis) on the exact same horizontal line
+    epex_vals = np.concatenate(
+        [
+            df_plot[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float),
+            df_plot[MarketOutputColumns.EPEX_FORECAST_EUR_MWH].to_numpy(dtype=float),
+        ]
+    )
+    rl_vals = df_plot["effective_residual_load_gw"].to_numpy(dtype=float)
+
+    pos_p = max(20.0, float(np.nanmax(epex_vals))) * 1.08
+    neg_p = max(0.0, float(-np.nanmin(epex_vals))) * 1.12
+    pos_rl = max(2.0, float(np.nanmax(rl_vals))) * 1.08
+    neg_rl = max(0.0, float(-np.nanmin(rl_vals))) * 1.12
+    neg_ratio = max(neg_p / pos_p, neg_rl / pos_rl, 0.06)
+
+    fig.update_yaxes(
+        title_text="EPEX Prijs (EUR/MWh)",
+        range=[-pos_p * neg_ratio, pos_p],
+        zeroline=True,
+        zerolinecolor="rgba(128,128,128,0.55)",
+        zerolinewidth=1.2,
+        row=1,
+        col=1,
+        secondary_y=False,
+    )
+    fig.update_yaxes(
+        title_text="Effectieve Restvraag (GW)",
+        range=[-pos_rl * neg_ratio, pos_rl],
+        zeroline=False,
+        row=1,
+        col=1,
+        secondary_y=True,
+    )
+    fig.update_yaxes(title_text="Vermogen (GW)", row=2, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="Batterij SoC (%)", range=[0, 105], row=2, col=1, secondary_y=True)
+    fig.update_xaxes(uirevision=rev)
+    fig.update_xaxes(showticklabels=True, row=2, col=1)
+
+    fig.update_layout(
+        height=760,
+        legend=dict(orientation="h", y=-0.12),
         hovermode="x unified",
+        margin=dict(t=45, b=80),
+        uirevision=rev,
     )
-    st.plotly_chart(fig_bess, width="stretch")
+    st.plotly_chart(fig, width="stretch", key=chart_key)
 
 
 with tab_dunkel:
@@ -300,14 +508,64 @@ with tab_dunkel:
         "### ❄️ Dunkelflaute (15–21 jan): Vorst, weinig wind (<2 m/s), nauwelijks zon (<25 W/m²), schaarstepieken & avond-ramps."
     )
     df_dunkel = df.iloc[14 * QUARTERS_PER_DAY : 21 * QUARTERS_PER_DAY]
-    _plot_week_market(df_dunkel, "Dunkelflaute (15–21 jan)")
+    _plot_week_market(df_dunkel, "Dunkelflaute (15–21 jan)", chart_key="chart_dunkel", ui_rev=f"dunkel_{target_year}")
 
 with tab_spring:
     st.markdown(
         "### ☀️ Zonnige Mei-week (8–14 mei): Hoge zoninstraling (>750 W/m²), middagoverschotten met negatieve EPEX-prijzen & batterij-arbitrage."
     )
     df_spring = df.iloc[127 * QUARTERS_PER_DAY : 134 * QUARTERS_PER_DAY]
-    _plot_week_market(df_spring, "Zonnige Mei-week (8–14 mei)")
+    _plot_week_market(df_spring, "Zonnige Mei-week (8–14 mei)", chart_key="chart_spring", ui_rev=f"spring_{target_year}")
+
+with tab_custom:
+    st.markdown("### 📅 Vrije Periode — Inspecteer een willekeurig tijdvak (kwartierbasis)")
+    min_date = df["timestamp"].min().date()
+    max_date = df["timestamp"].max().date()
+    default_start = date(target_year, 7, 1)
+    default_end = date(target_year, 7, 8)
+    if default_start < min_date or default_end > max_date:
+        default_start = min_date
+        default_end = min(max_date, date.fromordinal(min_date.toordinal() + 7))
+
+    p1, p2 = st.columns(2)
+    custom_start = p1.date_input(
+        "Startdatum",
+        value=default_start,
+        min_value=min_date,
+        max_value=max_date,
+        key="custom_period_start",
+    )
+    custom_end = p2.date_input(
+        "Einddatum (inclusief)",
+        value=default_end,
+        min_value=min_date,
+        max_value=max_date,
+        key="custom_period_end",
+    )
+
+    if custom_end < custom_start:
+        st.error("Einddatum moet op of na de startdatum liggen.")
+    else:
+        tz = df["timestamp"].dt.tz
+        start_ts = pd.Timestamp(custom_start, tz=tz)
+        end_ts = pd.Timestamp(custom_end, tz=tz) + pd.Timedelta(days=1)
+        df_custom = df[(df["timestamp"] >= start_ts) & (df["timestamp"] < end_ts)]
+
+        if df_custom.empty:
+            st.warning("Geen data gevonden in het geselecteerde tijdvak.")
+        else:
+            sub_epex = df_custom[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH]
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Kwartieren", f"{len(df_custom):,}")
+            c2.metric("Gem. EPEX", f"€ {sub_epex.mean():.1f} /MWh")
+            c3.metric("Negatieve uren", f"{float((sub_epex < 0.0).sum() * DT_HOURS):.1f} u")
+            c4.metric("Min / Max EPEX", f"€ {sub_epex.min():.0f} / € {sub_epex.max():.0f}")
+            _plot_week_market(
+                df_custom,
+                f"Periode {custom_start} t/m {custom_end}",
+                chart_key="chart_custom",
+                ui_rev=f"custom_{target_year}_{custom_start}_{custom_end}",
+            )
 
 with tab_curve:
     col_left, col_right = st.columns(2)
@@ -435,8 +693,8 @@ with tab_calibrate:
                 rl_arr, ts_idx, hist_config, cal_result.params, ttf_gas_series_eur_mwh=ttf_arr
             )
 
-        st.session_state["calibrated_params_json"] = cal_result.params.model_dump_json()
-        st.session_state["calibration_meta"] = {
+        params_json = cal_result.params.model_dump_json()
+        meta_dict = {
             "success": cal_result.success,
             "n_samples": cal_result.n_samples,
             "initial_rmse": cal_result.initial_rmse_eur_mwh,
@@ -445,6 +703,10 @@ with tab_calibrate:
             "message": cal_result.message,
             "used_time_varying_ttf": cal_result.used_time_varying_ttf,
         }
+        _save_calibration(params_json, meta_dict)
+
+        st.session_state["calibrated_params_json"] = params_json
+        st.session_state["calibration_meta"] = meta_dict
         st.session_state["calibration_plot_df"] = pd.DataFrame(
             {
                 "timestamp": ts_idx,

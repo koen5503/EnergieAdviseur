@@ -157,6 +157,55 @@ def _consecutive_surplus_hours(effective_residual_load_gw: np.ndarray) -> np.nda
     return dur_steps * DT_HOURS
 
 
+def base_scurve_price_scalar(
+    l_eff_gw: float,
+    config: MarketScenarioConfig,
+    params: PriceModelParams = PriceModelParams(),
+) -> float:
+    """Evaluates the monotonic steady-state 3-regime base S-curve price (no ramp, d_surp=0)."""
+    p_gas = (
+        params.gas_efficiency_factor * config.ttf_gas_eur_mwh
+        + params.co2_intensity_t_mwh * config.co2_eur_ton
+    )
+    if l_eff_gw < 0.0:
+        surplus_mag = -l_eff_gw
+        sig_arg = max(-40.0, min(40.0, params.surplus_steepness * (surplus_mag - params.surplus_curtail_gw)))
+        curtail_sigmoid = 1.0 / (1.0 + math.exp(-sig_arg))
+        smooth_turn_on = math.tanh(surplus_mag / params.surplus_transition_gw)
+        raw_depth = (params.surplus_base_eur_mwh + params.surplus_deep_eur_mwh * curtail_sigmoid) * smooth_turn_on
+        return max(params.price_floor_eur_mwh, min(0.0, -raw_depth))
+
+    p_plateau = p_gas * math.tanh(l_eff_gw / params.gas_mid_gw) + params.merit_slope_eur_mwh_gw * l_eff_gw
+    scarcity_excess = max(0.0, l_eff_gw - params.scarcity_threshold_gw)
+    exp_arg = min(params.scarcity_exp_rate * scarcity_excess, 20.0)
+    p_scarcity = params.scarcity_scale_eur_mwh * (math.exp(exp_arg) - 1.0)
+    return min(params.price_cap_eur_mwh, p_plateau + p_scarcity)
+
+
+def solve_residual_load_for_price(
+    target_price_eur_mwh: float,
+    config: MarketScenarioConfig,
+    params: PriceModelParams = PriceModelParams(),
+    tol: float = 1e-4,
+) -> float:
+    """Inverts the monotonic base S-curve via 1D bisection to find ``L_wtp`` with ``P_base(L_wtp) = target``."""
+    lo, hi = -50.0, 50.0
+    if target_price_eur_mwh <= base_scurve_price_scalar(lo, config, params):
+        return lo
+    if target_price_eur_mwh >= base_scurve_price_scalar(hi, config, params):
+        return hi
+
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if base_scurve_price_scalar(mid, config, params) < target_price_eur_mwh:
+            lo = mid
+        else:
+            hi = mid
+        if (hi - lo) < tol:
+            break
+    return 0.5 * (lo + hi)
+
+
 def compute_epex_actual(
     effective_residual_load_gw: np.ndarray,
     timestamps: Union[pd.Series, pd.DatetimeIndex, np.ndarray],
@@ -236,17 +285,37 @@ def compute_epex_actual(
     base_price = np.where(l_eff < 0.0, p_surplus, p_plateau + p_scarcity)
 
     # --- Thermal ramp-up penalty on positive d(L_eff)/dt [GW/h] ---
+    # Thermal power plants (CCGT/OCGT) face hourly ramp constraints, not 15-minute white wind noise.
+    # For 15-minute series (n >= 8), compute the 1-hour ramp on a 1-hour (4-quarter) smoothed
+    # residual load to filter single-quarter synoptic wind noise while preserving true evening ramps.
     ts_index = pd.DatetimeIndex(timestamps)
     d_rl_dt = np.zeros(n, dtype=float)
     if n > 1:
-        dt_hours = (ts_index[1:] - ts_index[:-1]).total_seconds().to_numpy(dtype=float) / 3600.0
-        valid_step = (dt_hours > 0.0) & (dt_hours <= DT_HOURS * 1.5)
-        safe_dt = np.where(valid_step, dt_hours, 1.0)
-        d_rl_dt[1:] = np.where(
-            valid_step,
-            np.maximum(0.0, (l_eff[1:] - l_eff[:-1]) / safe_dt),
-            0.0,
-        )
+        step_hours = (ts_index[1:] - ts_index[:-1]).total_seconds().to_numpy(dtype=float) / 3600.0
+        median_dt = float(np.median(step_hours))
+        if n >= 8 and 0.0 < median_dt <= DT_HOURS * 1.25:
+            # 4-quarter (1-hour) trailing moving average -> 1-hour ramp [GW/h]
+            kernel = np.ones(4, dtype=float) / 4.0
+            l_smooth = np.convolve(l_eff, kernel, mode="full")[:n]
+            for i in range(3):
+                l_smooth[i] = float(np.mean(l_eff[: i + 1]))
+
+            dt_1h = (ts_index[4:] - ts_index[:-4]).total_seconds().to_numpy(dtype=float) / 3600.0
+            valid_1h = (dt_1h > 0.0) & (dt_1h <= 1.5)
+            safe_dt_1h = np.where(valid_1h, dt_1h, 1.0)
+            d_rl_dt[4:] = np.where(
+                valid_1h,
+                np.maximum(0.0, (l_smooth[4:] - l_smooth[:-4]) / safe_dt_1h),
+                0.0,
+            )
+        else:
+            valid_step = (step_hours > 0.0) & (step_hours <= 1.5)
+            safe_dt = np.where(valid_step, step_hours, 1.0)
+            d_rl_dt[1:] = np.where(
+                valid_step,
+                np.maximum(0.0, (l_eff[1:] - l_eff[:-1]) / safe_dt),
+                0.0,
+            )
 
     local_hours = ts_index.hour.to_numpy()
     evening_weight = np.where(

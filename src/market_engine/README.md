@@ -103,21 +103,28 @@ Alle 18 parameters van de 3-regime S-curve en Day-Ahead forecast zijn gedefiniee
 
 ---
 
-## 5. Algoritme voor de Inzet van de Virtuele Markt-Batterij (BESS)
+## 5. Algoritme voor de Inzet van de Virtuele Markt-Batterij (BESS) & Elektrolysers
 
-Geïmplementeerd in `dispatch_virtual_grid_battery` (`src/market_engine/residual_load.py`). Het algoritme is bewust **strikt causaal** (geen jaarlijkse of dagelijkse perfect foresight):
+### A. Endogene Price-Maker BESS (36-uurs Rolling Horizon, `scipy.optimize.minimize`)
+Geïmplementeerd in `optimize_bess_rolling_horizon` (`src/market_engine/residual_load.py`) en direct gekoppeld aan de bestaande prijsfunctie `compute_epex_actual` in `MarketEngine` — géén jaarlijkse perfect foresight:
 
-1. **Causale 24-uurs referentie**: Op elk kwartier $t$ worden over het afgelopen 24-uursvenster $[t-95, t]$ het lopend gemiddelde $\mu_{24\text{h}}(t)$ en de lopende standaarddeviatie $\sigma_{24\text{h}}(t)$ van $L_{\text{res}}^{\text{raw}}$ berekend.
-2. **Dynamische dode band**:
-   $$b(t) = 0.45 \cdot \max\!\big(\sigma_{24\text{h}}(t),\; 0.5\text{ GW}\big), \quad \theta_{\text{chg}}(t) = \mu_{24\text{h}}(t) - b(t), \quad \theta_{\text{dis}}(t) = \mu_{24\text{h}}(t) + b(t)$$
-3. **Beslisregels per kwartier** (tekenconventie: $P_{\text{bat}} > 0$ = laden, $P_{\text{bat}} < 0$ = ontladen):
-   - **Overschotprioriteit ($L_{\text{raw}}(t) < 0$)**: Laad middag-/windoverschotten met prioriteit op: $P_{\text{des}} = \min\big(P_{\max},\; \max(-L_{\text{raw}},\, \theta_{\text{chg}} - L_{\text{raw}})\big)$.
-   - **Daluur-laden ($0 \le L_{\text{raw}}(t) < \theta_{\text{chg}}(t)$)**: Laad in het dagelijkse dal (bijv. nacht) voor de komende avondpiek: $P_{\text{des}} = \min(P_{\max},\, \theta_{\text{chg}} - L_{\text{raw}})$.
-   - **Piek-ontladen ($L_{\text{raw}}(t) > \theta_{\text{dis}}(t)$ en $L_{\text{raw}}(t) > 0$)**: Ontlaad tijdens avondpieken/schaarste: $P_{\text{des}} = \min(P_{\max},\, L_{\text{raw}} - \theta_{\text{dis}})$.
-   - **Dode band**: $P_{\text{bat}}(t) = 0$ (voorkomt onnodig cyclen bij kleine fluctuaties).
-4. **Fysische limieten & SoC-update**:
-   - Round-trip rendement $\eta_{\text{RT}} = 0.88 \implies$ one-way rendement $\eta = \sqrt{0.88} \approx 0.9381$, initiële $\text{SoC}_0 = 0.50$.
-   - Laden begrensd door headroom $\frac{(1 - \text{SoC})\,E_{\max}}{\eta\,\Delta t}$; ontladen begrensd door voorraad $\frac{\text{SoC}\,E_{\max}\,\eta}{\Delta t}$; $\text{SoC}$ blijft strikt in $[0, 1]$.
+1. **Rolling Horizon**: Optimaliseert per dag over de komende **36 uur** (uurblokken), voert de eerste **24 uur** uit op kwartierbasis en geeft de exacte eind-SoC door naar de volgende dag.
+2. **Endogene prijsimpact (`Price-Maker`)**: Elke iteratie van `L-BFGS-B` (met analytische gradiënt `jac=True`) evalueert direct $P(L_{\text{raw}} + p_{\text{netto}})$ op de bestaande 3-regime S-curve.
+3. **Twee kiesbare doelfuncties** (`bess_mode` op `MarketEngine` en in `app/market_dashboard.py`):
+   - **Optie 1 — Commerciële arbitrage (`"commercial"`, monopolist)**: $\max \sum \big(P(L_{\text{nieuw}})\cdot(-p_{\text{netto}}) - c_{\text{deg}}P_{\text{ontlaad}}\big)$.
+   - **Optie 2 — Systeemoptimum (`"welfare"`, concurrerende markt)**: $\min \sum \big(\int_0^{L_{\text{nieuw}}} P(x)\,\mathrm{d}x + c_{\text{deg}}P_{\text{ontlaad}}\big)$.
+4. **Fysische garanties**: Eén netto vermogensvariabele $p_{\text{netto}}[t] \in [-P_{\max}, +P_{\max}]$ garandeert $P_{\text{laad}}[t]\cdot P_{\text{ontlaad}}[t] \equiv 0$; harde box-bounds verbieden ontladen bij $L_{\text{raw}} \le 0$ (negatieve prijzen); exacte SoC-vergelijking met $\eta_c = \eta_d = \sqrt{0{,}88}$ en $c_{\text{deg}} = €\ 5/\text{MWh}$.
+
+### B. Optionele Elektrolyser-laag (Power-to-H₂)
+Optionele parameters op `MarketEngine`: `electrolyzer_gw: float = 0.0` [GW] en `electrolyzer_wtp_eur_mwh: float = 30.0` [EUR/MWh] (`src/shared/` blijft ongewijzigd).
+
+- **Tekenconventie**: `electrolyzer_load_gw >= 0` (`+` = afname van het net), gerapporteerd in `ResidualLoadResult.electrolyzer_load_gw`, terwijl `MarketOutputFrame["residual_load_gw"]` de ruwe restvraag $L_{\text{raw}}$ blijft.
+- **Dispatch-volgorde (BESS eerst → Elektrolyser daarna)**:
+  1. De Grid BESS vangt eerst dagelijkse overschotten af voor avond-arbitrage ($L_{\text{post-BESS}} = L_{\text{raw}} + P_{\text{bat}}$).
+  2. Daarna neemt de elektrolyser het resterende (vaak meerdaagse) laaggeprijsde overschot af: via één 1D-bisectie op de monotone basis-S-curve wordt $L_{\text{WTP}}$ bepaald waarvoor $P_{\text{base}}(L_{\text{WTP}}) = P_{\text{WTP}}$, waarna per kwartier geldt:
+     $$P_{\text{elec}}(t) = \text{clip}\!\big(L_{\text{WTP}} - L_{\text{post-BESS}}(t),\; 0,\; P_{\text{elec}}^{\max}\big), \qquad L_{\text{eff}}(t) = L_{\text{raw}}(t) + P_{\text{bat}}(t) + P_{\text{elec}}(t)$$
+  Hierdoor drukt de elektrolyser de basis-marktprijs nooit boven zijn eigen Willingness-to-Pay uit en schakelt hij tijdens avondpieken en de januari-Dunkelflaute volledig af (`0 GW`).
+- **Modelaanname WTP**: In deze versie is `electrolyzer_wtp_eur_mwh` een directe scenario-invoer (default € 30/MWh); in de praktijk hangt de betalingsbereidheid mede af van TTF-aardgas- en $\text{CO}_2$-prijzen (via de grijze $\text{H}_2$-SMR referentiekostprijs) en waterstofsubsidies.
 
 ---
 
