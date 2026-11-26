@@ -19,6 +19,10 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 
+from src.market_engine.demand_model import (
+    DemandScenarioConfig,
+    compute_scenario_load,
+)
 from src.shared.contracts import (
     DT_HOURS,
     QUARTERS_PER_DAY,
@@ -53,6 +57,11 @@ class ResidualLoadResult:
     electrolyzer_load_gw: np.ndarray
     wind_onshore_gen_gw: Optional[np.ndarray] = None
     wind_offshore_gen_gw: Optional[np.ndarray] = None
+    base_load_gw: Optional[np.ndarray] = None
+    industrial_load_gw: Optional[np.ndarray] = None
+    ev_load_gw: Optional[np.ndarray] = None
+    hp_load_gw: Optional[np.ndarray] = None
+    total_load_gw: Optional[np.ndarray] = None
 
 
 def dispatch_electrolyzers(
@@ -394,16 +403,18 @@ def compute_residual_load(
     bess_mode: BessObjectiveMode = "commercial",
     electrolyzer_gw: float = 0.0,
     electrolyzer_l_wtp_gw: Optional[float] = None,
+    demand_config: Optional[DemandScenarioConfig] = None,
 ) -> ResidualLoadResult:
     """Computes Dutch raw and BESS + electrolyzer adjusted effective residual load.
 
     Dispatch order:
-    1. Raw residual load ``L_raw = L_NL - (PV + Wind + DE_wind_eff)``.
-    2. Virtual grid BESS (36h rolling endogenous Price-Maker): ``L_post_bess = L_raw + P_bat``.
-    3. Unidirectional electrolyzers (Power-to-H2): ``P_elec = clip(L_wtp - L_post_bess, 0, P_elec_max)``
+    1. Scenario demand ``L_total = L_base + L_ind + L_hp + L_ev`` (smart EV shifts daily toward
+       lowest preliminary residual load).
+    2. Raw residual load ``L_raw = L_total - (PV + Wind + DE_wind_eff)``.
+    3. Virtual grid BESS (36h rolling endogenous Price-Maker): ``L_post_bess = L_raw + P_bat``.
+    4. Unidirectional electrolyzers (Power-to-H2): ``P_elec = clip(L_wtp - L_post_bess, 0, P_elec_max)``
        so ``L_eff = L_raw + P_bat + P_elec``.
     """
-    nl_load_gw = weather_df[WeatherColumns.NL_LOAD_GW].to_numpy(dtype=float)
     pv_gen_gw = weather_df[WeatherColumns.NL_PV_CF].to_numpy(dtype=float) * config.nl_pv_gw
 
     # Use explicit onshore/offshore wind split when configured and available in weather_df
@@ -429,7 +440,14 @@ def compute_residual_load(
         * config.de_wind_gw,
     )
 
-    raw_residual_load_gw = nl_load_gw - (pv_gen_gw + wind_gen_gw + de_wind_effect_gw)
+    raw_renewable_gw = pv_gen_gw + wind_gen_gw + de_wind_effect_gw
+    demand_breakdown = compute_scenario_load(
+        weather_df=weather_df,
+        demand_config=demand_config,
+        raw_renewable_gw=raw_renewable_gw,
+    )
+
+    raw_residual_load_gw = demand_breakdown.total_load_gw - raw_renewable_gw
     battery_dispatch_gw, battery_soc = dispatch_virtual_grid_battery(
         raw_residual_load_gw,
         config,
@@ -460,4 +478,9 @@ def compute_residual_load(
         electrolyzer_load_gw=electrolyzer_load_gw,
         wind_onshore_gen_gw=wind_onshore_gen_gw,
         wind_offshore_gen_gw=wind_offshore_gen_gw,
+        base_load_gw=demand_breakdown.base_load_gw,
+        industrial_load_gw=demand_breakdown.industrial_load_gw,
+        ev_load_gw=demand_breakdown.ev_load_gw,
+        hp_load_gw=demand_breakdown.hp_load_gw,
+        total_load_gw=demand_breakdown.total_load_gw,
     )

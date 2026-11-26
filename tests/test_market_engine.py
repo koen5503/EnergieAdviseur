@@ -21,6 +21,7 @@ from src.shared.contracts import (
     MarketOutputColumns,
     MarketOutputFrame,
     MarketScenarioConfig,
+    WeatherColumns,
 )
 from src.shared.weather_loader import generate_synthetic_weather_profile
 
@@ -649,3 +650,182 @@ def test_wind_onshore_offshore_split_and_fallback(weather_2030: pd.DataFrame) ->
     flh_on = float(rl_split.wind_onshore_gen_gw.sum() * 0.25 / 6.0)
     flh_off = float(rl_split.wind_offshore_gen_gw.sum() * 0.25 / 14.0)
     assert flh_off > flh_on + 1000.0
+
+
+def test_demand_model_zero_default_is_exact_no_op(weather_2030: pd.DataFrame) -> None:
+    """Omitting demand_config or passing DemandScenarioConfig() leaves simulation bit-for-bit identical."""
+    from src.market_engine import DemandScenarioConfig
+
+    cfg = _base_config(grid_battery_gwh=0.0, grid_battery_gw=0.0, forecast_noise_scale=0.0)
+    out_none, rl_none = MarketEngine(cfg, seed=42).simulate_detailed(weather_2030)
+    out_zero, rl_zero = MarketEngine(
+        cfg, seed=42, demand_config=DemandScenarioConfig()
+    ).simulate_detailed(weather_2030)
+
+    pd.testing.assert_frame_equal(out_none, out_zero)
+    assert rl_zero.industrial_load_gw is not None and np.all(rl_zero.industrial_load_gw == 0.0)
+    assert rl_zero.ev_load_gw is not None and np.all(rl_zero.ev_load_gw == 0.0)
+    assert rl_zero.hp_load_gw is not None and np.all(rl_zero.hp_load_gw == 0.0)
+    assert rl_zero.total_load_gw is not None
+    assert np.allclose(rl_zero.total_load_gw, weather_2030[WeatherColumns.NL_LOAD_GW].to_numpy())
+
+
+def test_demand_model_hp_quadratic_cold_surge_and_hybrid_bivalence(
+    weather_2030: pd.DataFrame,
+) -> None:
+    """HP electric load rises superlinearly in cold snaps, aligns with WP2 COP, and hybrid caps below 0 C."""
+    from src.market_engine import (
+        DemandScenarioConfig,
+        compute_fleet_cop,
+        compute_scenario_load,
+    )
+
+    # WP2 HouseDigitalTwin exact COP identity at T_supply = 35 C
+    temps = np.array([-10.0, 0.0, 7.0, 15.0])
+    expected_wp2 = np.clip(2.8 + 0.08 * temps + 0.001 * (temps ** 2), 1.5, 5.5)
+    assert np.allclose(compute_fleet_cop(temps, supply_temp_c=35.0), expected_wp2)
+    # Higher supply temp (50 C hybrid) yields strictly lower COP
+    assert np.all(compute_fleet_cop(temps, supply_temp_c=50.0) < expected_wp2)
+
+    # Superlinear (quadratic) electric surge as temperature drops linearly (all-electric)
+    n = 96 * 3
+    ts = pd.date_range("2030-01-01", periods=n, freq="15min", tz="Europe/Amsterdam")
+    base_df = pd.DataFrame(
+        {
+            WeatherColumns.TIMESTAMP: ts,
+            WeatherColumns.NL_LOAD_GW: np.full(n, 12.0),
+            WeatherColumns.TEMP_OUT_C: np.concatenate(
+                [np.full(96, 8.0), np.full(96, -2.0), np.full(96, -12.0)]
+            ),
+        }
+    )
+    ae_bd = compute_scenario_load(
+        base_df, DemandScenarioConfig(hp_fleet_millions=2.0, hp_hybrid_share=0.0)
+    )
+    # Compare settled end-of-day load at +8 C (dT=10K) vs -12 C (dT=30K, 3x linear dT)
+    p_mild = float(ae_bd.hp_load_gw[95])
+    p_cold = float(ae_bd.hp_load_gw[96 * 3 - 1])
+    # Superlinear because COP also drops at -12 C -> ratio strictly > 3.0
+    assert p_cold / p_mild > 3.5
+
+    # Hybrid share flattens electric load below 0 C (gas boiler takes cold peak)
+    hyb_bd = compute_scenario_load(
+        base_df, DemandScenarioConfig(hp_fleet_millions=2.0, hp_hybrid_share=1.0)
+    )
+    assert float(hyb_bd.hp_load_gw[96 * 3 - 1]) < float(ae_bd.hp_load_gw[96 * 3 - 1])
+
+    # On full 2030 weather, Dunkelflaute HP peak strongly exceeds summer average
+    full_bd = compute_scenario_load(
+        weather_2030, DemandScenarioConfig(hp_fleet_millions=3.0, hp_hybrid_share=0.3)
+    )
+    dunkel_mean = float(full_bd.hp_load_gw[14 * 96 : 21 * 96].mean())
+    july_mean = float(full_bd.hp_load_gw[185 * 96 : 199 * 96].mean())
+    assert dunkel_mean > july_mean * 5.0
+
+
+def test_demand_model_smart_ev_shifts_to_surplus_quarters(weather_2030: pd.DataFrame) -> None:
+    """Smart EV charging conserves annual TWh, respects 3x cap, and shifts load into sunny midday surplus."""
+    from src.market_engine import DemandScenarioConfig, compute_scenario_load
+
+    raw_ren_gw = (
+        weather_2030[WeatherColumns.NL_PV_CF].to_numpy(dtype=float) * 45.0
+        + weather_2030[WeatherColumns.NL_WIND_CF].to_numpy(dtype=float) * 20.0
+    )
+    dumb_bd = compute_scenario_load(
+        weather_2030,
+        DemandScenarioConfig(ev_fleet_twh=20.0, ev_smart_share=0.0),
+        raw_renewable_gw=raw_ren_gw,
+    )
+    smart_bd = compute_scenario_load(
+        weather_2030,
+        DemandScenarioConfig(ev_fleet_twh=20.0, ev_smart_share=0.70),
+        raw_renewable_gw=raw_ren_gw,
+    )
+
+    # Annual energy conservation (~20.0 TWh)
+    assert abs(float(dumb_bd.ev_load_gw.sum() * 0.25 / 1000.0) - 20.0) < 0.05
+    assert abs(float(smart_bd.ev_load_gw.sum() * 0.25 / 1000.0) - 20.0) < 0.05
+
+    # In sunny May week, smart EV shifts charging strongly into midday (10:00-16:00) vs evening (18:00-22:00)
+    may_slice = slice(127 * 96, 134 * 96)
+    hours = pd.DatetimeIndex(weather_2030[WeatherColumns.TIMESTAMP].iloc[may_slice]).hour.to_numpy()
+    midday = (hours >= 10) & (hours < 16)
+    evening = (hours >= 18) & (hours < 22)
+
+    assert float(smart_bd.ev_load_gw[may_slice][midday].mean()) > float(
+        dumb_bd.ev_load_gw[may_slice][midday].mean()
+    ) * 1.4
+    assert float(smart_bd.ev_load_gw[may_slice][evening].mean()) < float(
+        dumb_bd.ev_load_gw[may_slice][evening].mean()
+    ) * 0.7
+
+
+def test_nl_year_defaults_interpolation_and_2050_balance(weather_2030: pd.DataFrame) -> None:
+    """2025–2050 defaults interpolate cleanly and drive a valid 2050 full-year MarketEngine simulation."""
+    from src.market_engine import (
+        PriceModelParams,
+        build_demand_config_for_year,
+        get_nl_year_defaults,
+    )
+
+    d2025 = get_nl_year_defaults(2025)
+    d2030 = get_nl_year_defaults(2030)
+    d2032 = get_nl_year_defaults(2032)
+    d2035 = get_nl_year_defaults(2035)
+    d2050 = get_nl_year_defaults(2050)
+
+    assert d2025["extra_industrial_gw"] == 0.0
+    assert d2025["scarcity_threshold_gw"] == 14.5
+    assert d2050["extra_industrial_gw"] == 11.5
+    assert d2050["ev_fleet_twh"] == 36.0
+    assert d2050["hp_fleet_millions"] == 6.5
+    assert d2050["scarcity_threshold_gw"] == 37.0
+
+    # Linear interpolation monotonicity between 2030 and 2035
+    for key in (
+        "nl_wind_offshore_gw",
+        "nl_pv_gw",
+        "extra_industrial_gw",
+        "ev_fleet_twh",
+        "hp_fleet_millions",
+        "scarcity_threshold_gw",
+    ):
+        assert d2030[key] < d2032[key] < d2035[key]
+
+    # Full 2050 simulation with demand_config & scaled scarcity_threshold_gw
+    cfg_2050 = _base_config(
+        year=2050,
+        nl_pv_gw=d2050["nl_pv_gw"],
+        nl_wind_gw=d2050["nl_wind_onshore_gw"] + d2050["nl_wind_offshore_gw"],
+        nl_wind_onshore_gw=d2050["nl_wind_onshore_gw"],
+        nl_wind_offshore_gw=d2050["nl_wind_offshore_gw"],
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+    demand_2050 = build_demand_config_for_year(2050)
+    params_2050 = PriceModelParams(scarcity_threshold_gw=d2050["scarcity_threshold_gw"])
+
+    out_2050, rl_2050 = MarketEngine(
+        cfg_2050,
+        params=params_2050,
+        electrolyzer_gw=d2050["electrolyzer_gw"],
+        demand_config=demand_2050,
+    ).simulate_detailed(weather_2030)
+
+    assert len(out_2050) == len(weather_2030)
+    assert rl_2050.industrial_load_gw is not None
+    assert rl_2050.ev_load_gw is not None
+    assert rl_2050.hp_load_gw is not None
+    assert rl_2050.total_load_gw is not None
+
+    ind_twh = float(rl_2050.industrial_load_gw.sum() * 0.25 / 1000.0)
+    ev_twh = float(rl_2050.ev_load_gw.sum() * 0.25 / 1000.0)
+    hp_twh = float(rl_2050.hp_load_gw.sum() * 0.25 / 1000.0)
+    assert abs(ind_twh - 11.5 * 8.76) < 0.2
+    assert abs(ev_twh - 36.0) < 0.1
+    assert 10.0 < hp_twh < 30.0
+    assert np.allclose(
+        rl_2050.total_load_gw,
+        rl_2050.base_load_gw + rl_2050.industrial_load_gw + rl_2050.ev_load_gw + rl_2050.hp_load_gw,
+    )

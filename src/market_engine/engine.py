@@ -16,6 +16,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from src.market_engine.demand_model import DemandScenarioConfig
 from src.market_engine.price_model import (
     PriceModelParams,
     compute_epex_actual,
@@ -47,6 +48,7 @@ class MarketEngine:
         bess_mode: BessObjectiveMode = "commercial",
         electrolyzer_gw: float = 0.0,
         electrolyzer_wtp_eur_mwh: float = 30.0,
+        demand_config: Optional[DemandScenarioConfig] = None,
     ) -> None:
         if electrolyzer_gw < 0.0:
             raise ValueError("electrolyzer_gw must be non-negative")
@@ -56,6 +58,7 @@ class MarketEngine:
         self.bess_mode: BessObjectiveMode = bess_mode
         self.electrolyzer_gw: float = float(electrolyzer_gw)
         self.electrolyzer_wtp_eur_mwh: float = float(electrolyzer_wtp_eur_mwh)
+        self.demand_config: Optional[DemandScenarioConfig] = demand_config
         self.last_residual_load: Optional[ResidualLoadResult] = None
 
     def simulate(self, weather_df: pd.DataFrame) -> pd.DataFrame:
@@ -123,6 +126,7 @@ class MarketEngine:
                 bess_mode=self.bess_mode,
                 electrolyzer_gw=self.electrolyzer_gw,
                 electrolyzer_l_wtp_gw=l_wtp_gw,
+                demand_config=self.demand_config,
             )
         else:
             rl_result = compute_residual_load(
@@ -130,6 +134,7 @@ class MarketEngine:
                 self.config,
                 electrolyzer_gw=self.electrolyzer_gw,
                 electrolyzer_l_wtp_gw=l_wtp_gw,
+                demand_config=self.demand_config,
             )
 
         self.last_residual_load = rl_result
@@ -193,6 +198,11 @@ class MarketEngine:
                 electrolyzer_load_gw=elec,
                 wind_onshore_gen_gw=rl_result.wind_onshore_gen_gw,
                 wind_offshore_gen_gw=rl_result.wind_offshore_gen_gw,
+                base_load_gw=rl_result.base_load_gw,
+                industrial_load_gw=rl_result.industrial_load_gw,
+                ev_load_gw=rl_result.ev_load_gw,
+                hp_load_gw=rl_result.hp_load_gw,
+                total_load_gw=rl_result.total_load_gw,
             )
             self.last_residual_load = rl_result
 

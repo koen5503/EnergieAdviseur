@@ -29,11 +29,14 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from src.market_engine import (
+    NL_PROJECTION_ANCHORS,
+    DemandScenarioConfig,
     MarketEngine,
     PriceModelParams,
     calibrate_price_model,
     compute_epex_actual,
     gather_and_groom_calibration_data,
+    get_nl_year_defaults,
 )
 from src.market_engine.calibrator import _FIT_SPEC, _extract_calibration_series
 from src.market_engine.data_gatherer import load_local_env
@@ -61,89 +64,23 @@ st.markdown(
 )
 
 # ---------------------------------------------------------------------------
-# NL Capacity Projections 2025–2050 (II3050, TenneT IP2024, PBL KEV, Beleidsagenda Opslag)
+# NL Capacity & Demand Projections 2025–2050 (from src.market_engine.demand_model)
 # ---------------------------------------------------------------------------
-_NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
-    2025: {
-        "nl_wind_offshore_gw": 4.7,
-        "nl_wind_onshore_gw": 6.8,
-        "nl_pv_gw": 25.5,
-        "grid_battery_gw": 0.5,
-        "grid_battery_gwh": 1.5,
-        "electrolyzer_gw": 0.2,
-    },
-    2030: {
-        "nl_wind_offshore_gw": 21.0,
-        "nl_wind_onshore_gw": 7.5,
-        "nl_pv_gw": 38.0,
-        "grid_battery_gw": 9.0,
-        "grid_battery_gwh": 27.0,
-        "electrolyzer_gw": 3.5,
-    },
-    2035: {
-        "nl_wind_offshore_gw": 35.0,
-        "nl_wind_onshore_gw": 8.5,
-        "nl_pv_gw": 65.0,
-        "grid_battery_gw": 18.0,
-        "grid_battery_gwh": 65.0,
-        "electrolyzer_gw": 10.0,
-    },
-    2040: {
-        "nl_wind_offshore_gw": 50.0,
-        "nl_wind_onshore_gw": 9.5,
-        "nl_pv_gw": 95.0,
-        "grid_battery_gw": 28.0,
-        "grid_battery_gwh": 110.0,
-        "electrolyzer_gw": 18.0,
-    },
-    2045: {
-        "nl_wind_offshore_gw": 58.0,
-        "nl_wind_onshore_gw": 10.5,
-        "nl_pv_gw": 115.0,
-        "grid_battery_gw": 42.0,
-        "grid_battery_gwh": 165.0,
-        "electrolyzer_gw": 23.0,
-    },
-    2050: {
-        "nl_wind_offshore_gw": 65.0,
-        "nl_wind_onshore_gw": 11.5,
-        "nl_pv_gw": 135.0,
-        "grid_battery_gw": 55.0,
-        "grid_battery_gwh": 220.0,
-        "electrolyzer_gw": 28.0,
-    },
-}
-
-
-def _get_nl_year_defaults(year: int) -> dict[str, float]:
-    """Linearly interpolates NL capacity defaults (2025–2050) for a given year."""
-    anchor_years = sorted(_NL_PROJECTION_ANCHORS.keys())
-    y = int(np.clip(year, anchor_years[0], anchor_years[-1]))
-    if y in _NL_PROJECTION_ANCHORS:
-        return dict(_NL_PROJECTION_ANCHORS[y])
-
-    y_low = max(ay for ay in anchor_years if ay <= y)
-    y_high = min(ay for ay in anchor_years if ay >= y)
-    frac = (y - y_low) / float(y_high - y_low)
-    low_vals = _NL_PROJECTION_ANCHORS[y_low]
-    high_vals = _NL_PROJECTION_ANCHORS[y_high]
-    half_step_keys = {"nl_pv_gw", "grid_battery_gw", "grid_battery_gwh"}
-    result: dict[str, float] = {}
-    for k in low_vals:
-        raw = low_vals[k] + frac * (high_vals[k] - low_vals[k])
-        result[k] = round(raw * 2.0) / 2.0 if k in half_step_keys else round(raw, 1)
-    return result
-
-
 def _apply_year_defaults(year: int) -> None:
     """Writes interpolated NL defaults for `year` into Streamlit session_state."""
-    defaults = _get_nl_year_defaults(year)
+    defaults = get_nl_year_defaults(year)
     st.session_state["cfg_nl_pv_gw"] = float(defaults["nl_pv_gw"])
     st.session_state["cfg_nl_wind_onshore_gw"] = float(defaults["nl_wind_onshore_gw"])
     st.session_state["cfg_nl_wind_offshore_gw"] = float(defaults["nl_wind_offshore_gw"])
     st.session_state["cfg_grid_battery_gwh"] = float(defaults["grid_battery_gwh"])
     st.session_state["cfg_grid_battery_gw"] = float(defaults["grid_battery_gw"])
     st.session_state["cfg_electrolyzer_gw"] = float(defaults["electrolyzer_gw"])
+    st.session_state["cfg_extra_industrial_gw"] = float(defaults["extra_industrial_gw"])
+    st.session_state["cfg_ev_fleet_twh"] = float(defaults["ev_fleet_twh"])
+    st.session_state["cfg_ev_smart_share"] = float(defaults["ev_smart_share"])
+    st.session_state["cfg_hp_fleet_millions"] = float(defaults["hp_fleet_millions"])
+    st.session_state["cfg_hp_hybrid_share"] = float(defaults["hp_hybrid_share"])
+    st.session_state["cfg_scarcity_threshold_gw"] = float(defaults["scarcity_threshold_gw"])
 
 
 def _on_target_year_change() -> None:
@@ -153,27 +90,33 @@ def _on_target_year_change() -> None:
 if "cfg_target_year" not in st.session_state:
     st.session_state["cfg_target_year"] = 2030
     _apply_year_defaults(2030)
-elif "cfg_nl_pv_gw" not in st.session_state:
+elif "cfg_extra_industrial_gw" not in st.session_state:
     _apply_year_defaults(int(st.session_state["cfg_target_year"]))
 
-with st.expander("📊 NL Capaciteitsschattingen 2025–2050 (ingevulde jaar-defaults)", expanded=False):
+with st.expander("📊 NL Capaciteit-, Vraag- & Schaarsteschattingen 2025–2050 (ingevulde jaar-defaults)", expanded=False):
     proj_rows = []
-    for yr, vals in _NL_PROJECTION_ANCHORS.items():
+    for yr, vals in NL_PROJECTION_ANCHORS.items():
         proj_rows.append(
             {
                 "Jaar": yr,
-                "Wind op zee [GW]": vals["nl_wind_offshore_gw"],
-                "Wind op land [GW]": vals["nl_wind_onshore_gw"],
+                "Wind zee [GW]": vals["nl_wind_offshore_gw"],
+                "Wind land [GW]": vals["nl_wind_onshore_gw"],
                 "Zon-PV [GW]": vals["nl_pv_gw"],
                 "Batterij [GW]": vals["grid_battery_gw"],
                 "Batterij [GWh]": vals["grid_battery_gwh"],
                 "Elektrolyser [GW]": vals["electrolyzer_gw"],
+                "Ind. +[GW]": vals["extra_industrial_gw"],
+                "EV [TWh]": vals["ev_fleet_twh"],
+                "EV slim": vals["ev_smart_share"],
+                "WP [mln]": vals["hp_fleet_millions"],
+                "WP hybride": vals["hp_hybrid_share"],
+                "Schaarste [GW]": vals["scarcity_threshold_gw"],
             }
         )
     st.dataframe(pd.DataFrame(proj_rows).set_index("Jaar"), use_container_width=True)
     st.caption(
-        "Bronnen (middenpad): Netbeheer Nederland II3050, TenneT IP2024, PBL KEV 2024, "
-        "EZK Routekaart Wind op Zee & Beleidsagenda Energieopslag. "
+        "Bronnen (middenpad, Single Source of Truth in `src/market_engine/demand_model.py`): "
+        "Netbeheer Nederland II3050, TenneT IP2024, PBL KEV 2024, EZK Routekaart Wind op Zee & Beleidsagenda Energieopslag. "
         "Tussenliggende jaren (2025–2050) worden lineair geïnterpoleerd wanneer je `Simulatiejaar` wijzigt."
     )
 
@@ -224,9 +167,56 @@ st.sidebar.subheader("💧 Elektrolysers (Power-to-H₂)")
 electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 100.0, step=0.1, key="cfg_electrolyzer_gw")
 electrolyzer_wtp = st.sidebar.slider("Willingness-to-Pay (WTP) [EUR/MWh]", 0.0, 80.0, 30.0, step=5.0)
 
-st.sidebar.subheader("Brandstof, CO₂ & Forecast-onzekerheid")
+st.sidebar.subheader("⚡ Elektrificatie & Vraag (2025–2050)")
+extra_industrial_gw = st.sidebar.slider(
+    "Extra industrie-baseload [GW]",
+    0.0,
+    25.0,
+    step=0.5,
+    key="cfg_extra_industrial_gw",
+)
+ev_fleet_twh = st.sidebar.slider(
+    "EV-vloot verbruik [TWh/jaar]",
+    0.0,
+    60.0,
+    step=0.5,
+    key="cfg_ev_fleet_twh",
+)
+ev_smart_share = st.sidebar.slider(
+    "Slim EV-laden aandeel",
+    0.0,
+    1.0,
+    step=0.05,
+    key="cfg_ev_smart_share",
+    help="Fractie EV-vraag die per dag verschuift naar kwartieren met laagste restvraag (max 3x gem. vermogen).",
+)
+hp_fleet_millions = st.sidebar.slider(
+    "Warmtepompen [mln woningen]",
+    0.0,
+    10.0,
+    step=0.1,
+    key="cfg_hp_fleet_millions",
+)
+hp_hybrid_share = st.sidebar.slider(
+    "Hybride WP-aandeel",
+    0.0,
+    1.0,
+    step=0.05,
+    key="cfg_hp_hybrid_share",
+    help="Fractie hybride WP's (50 °C aanvoer + bivalentiepunt rond 0 °C met gas-bijstook).",
+)
+
+st.sidebar.subheader("Brandstof, CO₂, Schaarste & Forecast")
 ttf_gas = st.sidebar.slider("TTF Aardgasprijs [EUR/MWh]", 15.0, 120.0, 35.0, step=1.0)
 co2_price = st.sidebar.slider("EU ETS CO₂-prijs [EUR/tCO₂]", 20.0, 200.0, 85.0, step=5.0)
+scarcity_threshold_gw = st.sidebar.slider(
+    "Schaarstedrempel [GW]",
+    10.0,
+    50.0,
+    step=0.5,
+    key="cfg_scarcity_threshold_gw",
+    help="Effectieve restvraag waarbij schaarsteprijsvorming inzet (schaalt mee met jaarlijkse vraag/opwekcapaciteit).",
+)
 forecast_noise = st.sidebar.slider("Day-Ahead Forecast-ruis schaal", 0.0, 0.25, 0.05, step=0.01)
 
 _CALIBRATION_FILE = Path(_REPO_ROOT) / "data" / "calibrated_params.json"
@@ -284,11 +274,14 @@ if st.session_state["calibrated_params_json"] is not None:
 else:
     st.sidebar.caption("Actief: standaard S-curve parameters (kalibreer via tabblad 🎯).")
 
-active_params_json: Optional[str] = (
-    st.session_state["calibrated_params_json"]
-    if st.session_state["use_calibrated"]
-    else None
+_base_params = (
+    PriceModelParams.model_validate_json(st.session_state["calibrated_params_json"])
+    if st.session_state["use_calibrated"] and st.session_state["calibrated_params_json"] is not None
+    else PriceModelParams()
 )
+active_params_json: Optional[str] = _base_params.model_copy(
+    update={"scarcity_threshold_gw": float(scarcity_threshold_gw)}
+).model_dump_json()
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +308,11 @@ def run_cached_market(
     bess_mode: str = "commercial",
     electrolyzer_gw: float = 0.0,
     electrolyzer_wtp_eur_mwh: float = 30.0,
+    extra_industrial_gw: float = 0.0,
+    ev_fleet_twh: float = 0.0,
+    ev_smart_share: float = 0.35,
+    hp_fleet_millions: float = 0.0,
+    hp_hybrid_share: float = 0.45,
 ) -> pd.DataFrame:
     weather_df = load_cached_weather(year)
     config = MarketScenarioConfig(
@@ -330,6 +328,13 @@ def run_cached_market(
         co2_eur_ton=co2_eur_ton,
         forecast_noise_scale=forecast_noise_scale,
     )
+    demand_config = DemandScenarioConfig(
+        extra_industrial_gw=extra_industrial_gw,
+        ev_fleet_twh=ev_fleet_twh,
+        ev_smart_share=ev_smart_share,
+        hp_fleet_millions=hp_fleet_millions,
+        hp_hybrid_share=hp_hybrid_share,
+    )
     params = (
         PriceModelParams.model_validate_json(params_json)
         if params_json is not None
@@ -342,6 +347,7 @@ def run_cached_market(
         bess_mode=bess_mode,
         electrolyzer_gw=electrolyzer_gw,
         electrolyzer_wtp_eur_mwh=electrolyzer_wtp_eur_mwh,
+        demand_config=demand_config,
     )
     market_df, rl = engine.simulate_detailed(weather_df)
 
@@ -359,14 +365,28 @@ def run_cached_market(
         rl.wind_offshore_gen_gw if rl.wind_offshore_gen_gw is not None else np.zeros(len(combined)), 3
     )
     combined["de_wind_effect_gw"] = np.round(rl.de_wind_effect_gw, 3)
-    combined["nl_load_gw"] = weather_df["nl_load_gw"].values
+    combined["base_load_gw"] = np.round(
+        rl.base_load_gw if rl.base_load_gw is not None else weather_df["nl_load_gw"].to_numpy(dtype=float), 3
+    )
+    combined["industrial_load_gw"] = np.round(
+        rl.industrial_load_gw if rl.industrial_load_gw is not None else np.zeros(len(combined)), 3
+    )
+    combined["ev_load_gw"] = np.round(
+        rl.ev_load_gw if rl.ev_load_gw is not None else np.zeros(len(combined)), 3
+    )
+    combined["hp_load_gw"] = np.round(
+        rl.hp_load_gw if rl.hp_load_gw is not None else np.zeros(len(combined)), 3
+    )
+    combined["nl_load_gw"] = np.round(
+        rl.total_load_gw if rl.total_load_gw is not None else weather_df["nl_load_gw"].to_numpy(dtype=float), 3
+    )
     combined["temp_out_c"] = weather_df["temp_out_c"].values
     combined["ghi_w_m2"] = weather_df["ghi_w_m2"].values
     combined["wind_speed_ms"] = weather_df["wind_speed_ms"].values
     return combined
 
 
-with st.spinner("Simuleren van 35.040 kwartieren (weer, restvraag, netbatterij, elektrolyse & EPEX)..."):
+with st.spinner("Simuleren van 35.040 kwartieren (weer, vraag, restvraag, netbatterij, elektrolyse & EPEX)..."):
     df = run_cached_market(
         year=target_year,
         nl_pv_gw=nl_pv_gw,
@@ -382,6 +402,11 @@ with st.spinner("Simuleren van 35.040 kwartieren (weer, restvraag, netbatterij, 
         bess_mode=bess_mode,
         electrolyzer_gw=electrolyzer_gw,
         electrolyzer_wtp_eur_mwh=electrolyzer_wtp,
+        extra_industrial_gw=extra_industrial_gw,
+        ev_fleet_twh=ev_fleet_twh,
+        ev_smart_share=ev_smart_share,
+        hp_fleet_millions=hp_fleet_millions,
+        hp_hybrid_share=hp_hybrid_share,
     )
 
 # ---------------------------------------------------------------------------

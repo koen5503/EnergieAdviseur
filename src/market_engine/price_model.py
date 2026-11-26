@@ -100,7 +100,7 @@ class PriceModelParams(BaseModel):
     scarcity_threshold_gw: float = Field(
         default=14.5,
         gt=0.0,
-        le=35.0,
+        le=80.0,
         description="Effective residual load threshold where scarcity pricing begins [GW]",
     )
     scarcity_scale_eur_mwh: float = Field(
