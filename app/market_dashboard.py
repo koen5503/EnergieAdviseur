@@ -61,21 +61,152 @@ st.markdown(
 )
 
 # ---------------------------------------------------------------------------
+# NL Capacity Projections 2025–2050 (II3050, TenneT IP2024, PBL KEV, Beleidsagenda Opslag)
+# ---------------------------------------------------------------------------
+_NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
+    2025: {
+        "nl_wind_offshore_gw": 4.7,
+        "nl_wind_onshore_gw": 6.8,
+        "nl_pv_gw": 25.5,
+        "grid_battery_gw": 0.5,
+        "grid_battery_gwh": 1.5,
+        "electrolyzer_gw": 0.2,
+    },
+    2030: {
+        "nl_wind_offshore_gw": 21.0,
+        "nl_wind_onshore_gw": 7.5,
+        "nl_pv_gw": 38.0,
+        "grid_battery_gw": 9.0,
+        "grid_battery_gwh": 27.0,
+        "electrolyzer_gw": 3.5,
+    },
+    2035: {
+        "nl_wind_offshore_gw": 35.0,
+        "nl_wind_onshore_gw": 8.5,
+        "nl_pv_gw": 65.0,
+        "grid_battery_gw": 18.0,
+        "grid_battery_gwh": 65.0,
+        "electrolyzer_gw": 10.0,
+    },
+    2040: {
+        "nl_wind_offshore_gw": 50.0,
+        "nl_wind_onshore_gw": 9.5,
+        "nl_pv_gw": 95.0,
+        "grid_battery_gw": 28.0,
+        "grid_battery_gwh": 110.0,
+        "electrolyzer_gw": 18.0,
+    },
+    2045: {
+        "nl_wind_offshore_gw": 58.0,
+        "nl_wind_onshore_gw": 10.5,
+        "nl_pv_gw": 115.0,
+        "grid_battery_gw": 42.0,
+        "grid_battery_gwh": 165.0,
+        "electrolyzer_gw": 23.0,
+    },
+    2050: {
+        "nl_wind_offshore_gw": 65.0,
+        "nl_wind_onshore_gw": 11.5,
+        "nl_pv_gw": 135.0,
+        "grid_battery_gw": 55.0,
+        "grid_battery_gwh": 220.0,
+        "electrolyzer_gw": 28.0,
+    },
+}
+
+
+def _get_nl_year_defaults(year: int) -> dict[str, float]:
+    """Linearly interpolates NL capacity defaults (2025–2050) for a given year."""
+    anchor_years = sorted(_NL_PROJECTION_ANCHORS.keys())
+    y = int(np.clip(year, anchor_years[0], anchor_years[-1]))
+    if y in _NL_PROJECTION_ANCHORS:
+        return dict(_NL_PROJECTION_ANCHORS[y])
+
+    y_low = max(ay for ay in anchor_years if ay <= y)
+    y_high = min(ay for ay in anchor_years if ay >= y)
+    frac = (y - y_low) / float(y_high - y_low)
+    low_vals = _NL_PROJECTION_ANCHORS[y_low]
+    high_vals = _NL_PROJECTION_ANCHORS[y_high]
+    half_step_keys = {"nl_pv_gw", "grid_battery_gw", "grid_battery_gwh"}
+    result: dict[str, float] = {}
+    for k in low_vals:
+        raw = low_vals[k] + frac * (high_vals[k] - low_vals[k])
+        result[k] = round(raw * 2.0) / 2.0 if k in half_step_keys else round(raw, 1)
+    return result
+
+
+def _apply_year_defaults(year: int) -> None:
+    """Writes interpolated NL defaults for `year` into Streamlit session_state."""
+    defaults = _get_nl_year_defaults(year)
+    st.session_state["cfg_nl_pv_gw"] = float(defaults["nl_pv_gw"])
+    st.session_state["cfg_nl_wind_onshore_gw"] = float(defaults["nl_wind_onshore_gw"])
+    st.session_state["cfg_nl_wind_offshore_gw"] = float(defaults["nl_wind_offshore_gw"])
+    st.session_state["cfg_grid_battery_gwh"] = float(defaults["grid_battery_gwh"])
+    st.session_state["cfg_grid_battery_gw"] = float(defaults["grid_battery_gw"])
+    st.session_state["cfg_electrolyzer_gw"] = float(defaults["electrolyzer_gw"])
+
+
+def _on_target_year_change() -> None:
+    _apply_year_defaults(int(st.session_state["cfg_target_year"]))
+
+
+if "cfg_target_year" not in st.session_state:
+    st.session_state["cfg_target_year"] = 2030
+    _apply_year_defaults(2030)
+elif "cfg_nl_pv_gw" not in st.session_state:
+    _apply_year_defaults(int(st.session_state["cfg_target_year"]))
+
+with st.expander("📊 NL Capaciteitsschattingen 2025–2050 (ingevulde jaar-defaults)", expanded=False):
+    proj_rows = []
+    for yr, vals in _NL_PROJECTION_ANCHORS.items():
+        proj_rows.append(
+            {
+                "Jaar": yr,
+                "Wind op zee [GW]": vals["nl_wind_offshore_gw"],
+                "Wind op land [GW]": vals["nl_wind_onshore_gw"],
+                "Zon-PV [GW]": vals["nl_pv_gw"],
+                "Batterij [GW]": vals["grid_battery_gw"],
+                "Batterij [GWh]": vals["grid_battery_gwh"],
+                "Elektrolyser [GW]": vals["electrolyzer_gw"],
+            }
+        )
+    st.dataframe(pd.DataFrame(proj_rows).set_index("Jaar"), use_container_width=True)
+    st.caption(
+        "Bronnen (middenpad): Netbeheer Nederland II3050, TenneT IP2024, PBL KEV 2024, "
+        "EZK Routekaart Wind op Zee & Beleidsagenda Energieopslag. "
+        "Tussenliggende jaren (2025–2050) worden lineair geïnterpoleerd wanneer je `Simulatiejaar` wijzigt."
+    )
+
+# ---------------------------------------------------------------------------
 # Sidebar: WP1 Market Scenario Configuration
 # ---------------------------------------------------------------------------
 st.sidebar.header("⚙️ Marktscenario (WP1)")
-target_year = int(st.sidebar.number_input("Simulatiejaar", min_value=2024, max_value=2050, value=2030))
+target_year = int(
+    st.sidebar.number_input(
+        "Simulatiejaar",
+        min_value=2025,
+        max_value=2050,
+        key="cfg_target_year",
+        on_change=_on_target_year_change,
+        help="Wijzigen van het jaar vult automatisch de bijbehorende NL-capaciteitsschattingen in (2025–2050).",
+    )
+)
+st.sidebar.button(
+    "↺ Herstel jaar-defaults",
+    on_click=_on_target_year_change,
+    help="Zet opwek, batterij en elektrolyser terug naar de standaard schatting voor het gekozen jaar.",
+)
 
 st.sidebar.subheader("Hernieuwbare Opwek")
-nl_pv_gw = st.sidebar.slider("NL Zon-PV [GW]", 5.0, 60.0, 28.0, step=1.0)
-nl_wind_onshore_gw = st.sidebar.slider("NL Wind op land [GW]", 0.0, 25.0, 7.5, step=0.5)
-nl_wind_offshore_gw = st.sidebar.slider("NL Wind op zee [GW]", 0.0, 50.0, 14.0, step=0.5)
+nl_pv_gw = st.sidebar.slider("NL Zon-PV [GW]", 5.0, 200.0, step=0.5, key="cfg_nl_pv_gw")
+nl_wind_onshore_gw = st.sidebar.slider("NL Wind op land [GW]", 0.0, 25.0, step=0.1, key="cfg_nl_wind_onshore_gw")
+nl_wind_offshore_gw = st.sidebar.slider("NL Wind op zee [GW]", 0.0, 80.0, step=0.1, key="cfg_nl_wind_offshore_gw")
 nl_wind_gw = nl_wind_onshore_gw + nl_wind_offshore_gw
 de_wind_gw = st.sidebar.slider("DE Wind (interconnectie) [GW]", 20.0, 160.0, 95.0, step=5.0)
 
 st.sidebar.subheader("Virtuele Markt-Batterij (Grid BESS)")
-grid_battery_gwh = st.sidebar.slider("Batterijcapaciteit [GWh]", 0.0, 300.0, 10.0, step=5.0)
-grid_battery_gw = st.sidebar.slider("Batterijvermogen [GW]", 0.0, 150.0, 3.5, step=0.5)
+grid_battery_gwh = st.sidebar.slider("Batterijcapaciteit [GWh]", 0.0, 300.0, step=0.5, key="cfg_grid_battery_gwh")
+grid_battery_gw = st.sidebar.slider("Batterijvermogen [GW]", 0.0, 150.0, step=0.5, key="cfg_grid_battery_gw")
 bess_mode_label = st.sidebar.radio(
     "BESS Optimalisatiedoel (36u rolling, L-BFGS-B)",
     [
@@ -90,7 +221,7 @@ bess_mode_label = st.sidebar.radio(
 bess_mode = "commercial" if bess_mode_label.startswith("Optie 1") else "welfare"
 
 st.sidebar.subheader("💧 Elektrolysers (Power-to-H₂)")
-electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 100.0, 0.0, step=1.0)
+electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 100.0, step=0.1, key="cfg_electrolyzer_gw")
 electrolyzer_wtp = st.sidebar.slider("Willingness-to-Pay (WTP) [EUR/MWh]", 0.0, 80.0, 30.0, step=5.0)
 
 st.sidebar.subheader("Brandstof, CO₂ & Forecast-onzekerheid")
@@ -410,12 +541,13 @@ with st.expander("💶 Uitsplitsing Positieve vs. Negatieve Opbrengst per Bron (
 # ---------------------------------------------------------------------------
 # Interactive Visualization Tabs
 # ---------------------------------------------------------------------------
-tab_dunkel, tab_spring, tab_custom, tab_curve, tab_calibrate, tab_weather = st.tabs(
+tab_dunkel, tab_spring, tab_custom, tab_curve, tab_lcoe, tab_calibrate, tab_weather = st.tabs(
     [
         "❄️ Dunkelflaute (15–21 jan)",
         "☀️ Zonnige Mei-week (8–14 mei)",
         "📅 Vrije Periode",
         "📊 Merit-Order S-Curve & Jaaranalyse",
+        "💶 LCOE / LCOS / LCOH",
         "🎯 Kalibratie (ENTSO-E CSV)",
         "🇳🇱 Weer & Belasting",
     ]
@@ -659,6 +791,98 @@ def _plot_week_market(
         uirevision=rev,
     )
     st.plotly_chart(fig, width="stretch", key=chart_key)
+
+    # Chart 3 & 4: Renewable split (Onshore, Offshore, Solar) + Negative Residual Load (Surplus)
+    neg_demand_gw = np.maximum(0.0, -df_plot["effective_residual_load_gw"].to_numpy(dtype=float))
+    w_on_p = df_plot["wind_onshore_gen_gw"].to_numpy(dtype=float)
+    w_off_p = df_plot["wind_offshore_gen_gw"].to_numpy(dtype=float)
+    pv_p = df_plot["pv_gen_gw"].to_numpy(dtype=float)
+    de_p = df_plot["de_wind_effect_gw"].to_numpy(dtype=float)
+
+    col_neg_ts, col_neg_tot = st.columns([2, 1])
+
+    with col_neg_ts:
+        fig_neg_ts = go.Figure()
+        fig_neg_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=w_off_p,
+                name="Wind op zee [GW]",
+                line=dict(color="#0077b6", width=1.6),
+            )
+        )
+        fig_neg_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=w_on_p,
+                name="Wind op land [GW]",
+                line=dict(color="#00acc1", width=1.5, dash="dot"),
+            )
+        )
+        fig_neg_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=pv_p,
+                name="Zon-PV [GW]",
+                line=dict(color="#f4b400", width=1.6),
+            )
+        )
+        fig_neg_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=-neg_demand_gw,
+                name="Negatieve restvraag / Overschot [GW]",
+                line=dict(color="#d62728", width=2),
+                fill="tozeroy",
+                fillcolor="rgba(214, 39, 40, 0.20)",
+            )
+        )
+        fig_neg_ts.add_hline(y=0.0, line_dash="solid", line_color="gray", opacity=0.45)
+        fig_neg_ts.update_layout(
+            title=f"{title_prefix} — Wind op zee, Wind op land, Zon & Negatieve Restvraag",
+            yaxis_title="Vermogen (GW)",
+            legend=dict(orientation="h", y=-0.24),
+            hovermode="x unified",
+            height=420,
+            uirevision=rev,
+        )
+        st.plotly_chart(fig_neg_ts, width="stretch", key=f"{chart_key}_neg_ts")
+
+    with col_neg_tot:
+        # Proportional attribution of negative residual load (surplus after BESS + electrolyzer) per source
+        tot_ren = w_off_p + w_on_p + pv_p + de_p
+        safe_tot = np.where(tot_ren > 1e-6, tot_ren, 1.0)
+        share_off = np.where(tot_ren > 1e-6, w_off_p / safe_tot, 0.0)
+        share_on = np.where(tot_ren > 1e-6, w_on_p / safe_tot, 0.0)
+        share_pv = np.where(tot_ren > 1e-6, pv_p / safe_tot, 0.0)
+        share_de = np.where(tot_ren > 1e-6, de_p / safe_tot, 0.0)
+
+        tot_neg_gwh = float(np.sum(neg_demand_gw) * DT_HOURS)
+        neg_off_gwh = float(np.sum(neg_demand_gw * share_off) * DT_HOURS)
+        neg_on_gwh = float(np.sum(neg_demand_gw * share_on) * DT_HOURS)
+        neg_pv_gwh = float(np.sum(neg_demand_gw * share_pv) * DT_HOURS)
+        neg_de_gwh = float(np.sum(neg_demand_gw * share_de) * DT_HOURS)
+
+        bar_labels = ["Totaal overschot", "Wind op zee", "Wind op land", "Zon-PV", "DE-wind spillover"]
+        bar_vals = [tot_neg_gwh, neg_off_gwh, neg_on_gwh, neg_pv_gwh, neg_de_gwh]
+        bar_colors = ["#d62728", "#0077b6", "#00acc1", "#f4b400", "#7f7f7f"]
+
+        fig_neg_tot = go.Figure(
+            data=go.Bar(
+                x=bar_labels,
+                y=bar_vals,
+                marker_color=bar_colors,
+                text=[f"{v:.1f}" for v in bar_vals],
+                textposition="outside",
+            )
+        )
+        fig_neg_tot.update_layout(
+            title="Totaal Negatieve Restvraag [GWh] (proportioneel per bron)",
+            yaxis_title="Overschot / Curtailment + Export (GWh)",
+            height=420,
+            margin=dict(t=45, b=80),
+        )
+        st.plotly_chart(fig_neg_tot, width="stretch", key=f"{chart_key}_neg_tot")
 
 
 with tab_dunkel:
@@ -982,6 +1206,257 @@ with tab_curve:
         legend=dict(orientation="h", y=-0.22),
     )
     st.plotly_chart(fig_month, width="stretch")
+
+with tab_lcoe:
+    st.markdown(
+        """
+        ### 💶 Integrale Kostprijsanalyse: LCOE, LCOS & LCOH
+        Berekening op basis van annuïteiten ($\text{CRF} = \\frac{r(1+r)^n}{(1+r)^n - 1}$) gekoppeld aan de **live vollasturen,
+        productie en behaalde marktprijzen** uit de huidige simulatie. Pas de investerings- en bedrijfsparameters hieronder aan.
+        """
+    )
+
+    def _crf(rate: float, years: int) -> float:
+        if years <= 0:
+            return 1.0
+        if rate <= 1e-9:
+            return 1.0 / years
+        factor = (1.0 + rate) ** years
+        return (rate * factor) / (factor - 1.0)
+
+    wacc_pct = st.slider("Discontovoet / WACC [%]", 0.0, 15.0, 6.0, step=0.5, key="lcoe_wacc")
+    wacc = wacc_pct / 100.0
+
+    # Parameter input grid across the 6 technologies
+    col_a, col_b, col_c = st.columns(3)
+
+    with col_a:
+        st.markdown("#### ☀️ Zon-PV (grootschalig)")
+        pv_capex = st.number_input("PV CAPEX [€/kW]", 100.0, 3000.0, 650.0, step=25.0, key="lcoe_pv_capex")
+        pv_opex = st.number_input("PV OPEX vast [€/kW/jr]", 0.0, 200.0, 12.0, step=1.0, key="lcoe_pv_opex")
+        pv_life = int(st.number_input("PV Levensduur [jr]", 5, 40, 25, step=1, key="lcoe_pv_life"))
+
+        st.markdown("#### 🔥 Gascentrale (CCGT)")
+        gas_capex = st.number_input("Gas CAPEX [€/kW]", 200.0, 3000.0, 950.0, step=50.0, key="lcoe_gas_capex")
+        gas_opex_fix = st.number_input("Gas OPEX vast [€/kW/jr]", 0.0, 200.0, 25.0, step=2.0, key="lcoe_gas_opex_fix")
+        gas_opex_var = st.number_input("Gas OPEX var [€/MWh]", 0.0, 50.0, 4.0, step=0.5, key="lcoe_gas_opex_var")
+        gas_eff_pct = st.number_input("Gas Rendement η_el [%]", 30.0, 65.0, 50.0, step=1.0, key="lcoe_gas_eff")
+        gas_life = int(st.number_input("Gas Levensduur [jr]", 10, 40, 25, step=1, key="lcoe_gas_life"))
+
+    with col_b:
+        st.markdown("#### 🌊 Wind op zee (Offshore)")
+        woff_capex = st.number_input("Wind zee CAPEX [€/kW]", 500.0, 6000.0, 2400.0, step=50.0, key="lcoe_woff_capex")
+        woff_opex = st.number_input("Wind zee OPEX vast [€/kW/jr]", 0.0, 300.0, 65.0, step=5.0, key="lcoe_woff_opex")
+        woff_life = int(st.number_input("Wind zee Levensduur [jr]", 10, 40, 25, step=1, key="lcoe_woff_life"))
+
+        st.markdown("#### 🌬️ Wind op land (Onshore)")
+        won_capex = st.number_input("Wind land CAPEX [€/kW]", 400.0, 4000.0, 1350.0, step=50.0, key="lcoe_won_capex")
+        won_opex = st.number_input("Wind land OPEX vast [€/kW/jr]", 0.0, 200.0, 35.0, step=2.0, key="lcoe_won_opex")
+        won_life = int(st.number_input("Wind land Levensduur [jr]", 10, 40, 25, step=1, key="lcoe_won_life"))
+
+    with col_c:
+        st.markdown("#### 🔋 Grid BESS (LCOS)")
+        bess_capex_e = st.number_input("BESS CAPEX energie [€/kWh]", 50.0, 1000.0, 220.0, step=10.0, key="lcoe_bess_capex_e")
+        bess_capex_p = st.number_input("BESS CAPEX vermogen [€/kW]", 0.0, 1000.0, 150.0, step=10.0, key="lcoe_bess_capex_p")
+        bess_opex = st.number_input("BESS OPEX vast [€/kW/jr]", 0.0, 100.0, 6.0, step=1.0, key="lcoe_bess_opex")
+        bess_life = int(st.number_input("BESS Levensduur [jr]", 5, 25, 15, step=1, key="lcoe_bess_life"))
+
+        st.markdown("#### 💧 Elektrolyser (LCOH)")
+        elec_capex = st.number_input("Elektrolyser CAPEX [€/kW_el]", 300.0, 4000.0, 1400.0, step=50.0, key="lcoe_elec_capex")
+        elec_opex = st.number_input("Elektrolyser OPEX vast [€/kW/jr]", 0.0, 200.0, 40.0, step=5.0, key="lcoe_elec_opex")
+        elec_eff_pct = st.number_input("Elektrolyser Rendement η_LHV [%]", 45.0, 85.0, 65.0, step=1.0, key="lcoe_elec_eff")
+        elec_life = int(st.number_input("Elektrolyser Levensduur [jr]", 5, 30, 15, step=1, key="lcoe_elec_life"))
+
+    # --- Calculations ---
+    # 1. Solar PV LCOE [EUR/MWh]
+    lcoe_pv_mwh = ((pv_capex * _crf(wacc, pv_life) + pv_opex) / flh_pv * 1000.0) if flh_pv > 1.0 else None
+
+    # 2. Offshore Wind LCOE [EUR/MWh]
+    lcoe_woff_mwh = ((woff_capex * _crf(wacc, woff_life) + woff_opex) / flh_wind_off * 1000.0) if flh_wind_off > 1.0 else None
+
+    # 3. Onshore Wind LCOE [EUR/MWh]
+    lcoe_won_mwh = ((won_capex * _crf(wacc, won_life) + won_opex) / flh_wind_on * 1000.0) if flh_wind_on > 1.0 else None
+
+    # 4. Gas CCGT LCOE [EUR/MWh] using simulated peak fossil capacity and annual fossil TWh
+    gas_peak_gw = float(np.max(fossil_arr)) if len(fossil_arr) > 0 else 0.0
+    flh_gas = (fossil_twh * 1000.0 / gas_peak_gw) if gas_peak_gw > 1e-3 else 0.0
+    gas_srmc_mwh = (ttf_gas / (gas_eff_pct / 100.0)) + (0.4 * co2_price) + gas_opex_var
+    lcoe_gas_mwh = (
+        ((gas_capex * _crf(wacc, gas_life) + gas_opex_fix) / flh_gas * 1000.0 + gas_srmc_mwh)
+        if flh_gas > 1.0
+        else None
+    )
+
+    # 5. Grid BESS LCOS [EUR/MWh discharged]
+    bess_annual_fixed_eur = (
+        (bess_capex_e * (grid_battery_gwh * 1e6) + bess_capex_p * (grid_battery_gw * 1e6))
+        * _crf(wacc, bess_life)
+        + bess_opex * (grid_battery_gw * 1e6)
+    )
+    if bess_dis_gwh > 1e-6:
+        bess_dis_mwh = bess_dis_gwh * 1000.0
+        lcos_fixed_mwh = bess_annual_fixed_eur / bess_dis_mwh
+        bess_chg_cost_eur = float(np.sum(bess_chg_arr * epex_arr) * (1000.0 * DT_HOURS))
+        lcos_total_mwh = lcos_fixed_mwh + (bess_chg_cost_eur / bess_dis_mwh)
+    else:
+        lcos_fixed_mwh = None
+        lcos_total_mwh = None
+
+    # 6. Electrolyzer LCOH [EUR/kg H2] and [EUR/MWh_H2] (LHV H2 = 33.33 kWh/kg)
+    LHV_H2_KWH_KG = 33.33
+    elec_eff = elec_eff_pct / 100.0
+    h2_kton_year = (elec_gwh * 1e6 * elec_eff / LHV_H2_KWH_KG) / 1e6  # kg -> kton
+    if flh_elec > 1.0 and p_elec_kwh is not None:
+        elec_fixed_eur_kwh = (elec_capex * _crf(wacc, elec_life) + elec_opex) / flh_elec
+        lcoh_capex_kg = (elec_fixed_eur_kwh / elec_eff) * LHV_H2_KWH_KG
+        lcoh_power_kg = (p_elec_kwh / elec_eff) * LHV_H2_KWH_KG
+        lcoh_total_kg = lcoh_capex_kg + lcoh_power_kg
+        lcoh_mwh_h2 = lcoh_total_kg / (LHV_H2_KWH_KG / 1000.0)
+    else:
+        lcoh_capex_kg = None
+        lcoh_power_kg = None
+        lcoh_total_kg = None
+        lcoh_mwh_h2 = None
+
+    # --- Top Summary KPI Cards ---
+    st.markdown("---")
+    st.markdown("#### 📊 Samenvatting Kostprijzen vs. Marktwaarde")
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("LCOE Zon-PV", f"€ {lcoe_pv_mwh:.1f} /MWh" if lcoe_pv_mwh is not None else "—", f"€ {lcoe_pv_mwh/1000:.3f}/kWh" if lcoe_pv_mwh is not None else None, delta_color="off")
+    m2.metric("LCOE Wind zee", f"€ {lcoe_woff_mwh:.1f} /MWh" if lcoe_woff_mwh is not None else "—", f"€ {lcoe_woff_mwh/1000:.3f}/kWh" if lcoe_woff_mwh is not None else None, delta_color="off")
+    m3.metric("LCOE Wind land", f"€ {lcoe_won_mwh:.1f} /MWh" if lcoe_won_mwh is not None else "—", f"€ {lcoe_won_mwh/1000:.3f}/kWh" if lcoe_won_mwh is not None else None, delta_color="off")
+    m4.metric("LCOE Gascentrale", f"€ {lcoe_gas_mwh:.1f} /MWh" if lcoe_gas_mwh is not None else "—", f"FLH: {flh_gas:,.0f} u ({gas_peak_gw:.1f} GW)" if lcoe_gas_mwh is not None else None, delta_color="off")
+    m5.metric(
+        "LCOS Batterij (vast)",
+        f"€ {lcos_fixed_mwh:.1f} /MWh" if lcos_fixed_mwh is not None else "—",
+        f"Incl. stroom: € {lcos_total_mwh:.1f}/MWh" if lcos_total_mwh is not None else None,
+        delta_color="off",
+        help="LCOS (vast) = CAPEX + OPEX per ontladen MWh (benodigde netto handels-spread om break-even te draaien).",
+    )
+    m6.metric(
+        "LCOH Waterstof",
+        f"€ {lcoh_total_kg:.2f} /kg H₂" if lcoh_total_kg is not None else "—",
+        f"{h2_kton_year:.0f} kton H₂/jr (€ {lcoh_mwh_h2:.0f}/MWh_H2)" if lcoh_total_kg is not None else None,
+        delta_color="off",
+        help=(
+            f"Opbouw: CAPEX+OPEX € {lcoh_capex_kg:.2f}/kg + Stroom € {lcoh_power_kg:.2f}/kg "
+            f"(bij {flh_elec:,.0f} FLH, {LHV_H2_KWH_KG/elec_eff:.1f} kWh/kg)"
+            if lcoh_total_kg is not None
+            else "Zet elektrolyser-vermogen > 0 GW."
+        ),
+    )
+
+    # --- Comparison Table ---
+    def _fmt_mwh(val: Optional[float]) -> str:
+        return f"€ {val:.1f}" if val is not None else "—"
+
+    def _fmt_kwh(val: Optional[float]) -> str:
+        return f"€ {val / 1000.0:.3f}" if val is not None else "—"
+
+    def _margin_str(rev_kwh: Optional[float], cost_mwh: Optional[float]) -> str:
+        if rev_kwh is None or cost_mwh is None:
+            return "—"
+        diff = rev_kwh * 1000.0 - cost_mwh
+        return f"{diff:+.1f} €/MWh"
+
+    lcoe_table = [
+        {
+            "Component": "Zon-PV",
+            "Capaciteit": f"{nl_pv_gw:.1f} GW",
+            "Jaarvolume": f"{pv_twh:.1f} TWh",
+            "Vollasturen": f"{flh_pv:,.0f} u",
+            "Kostprijs [€/MWh]": _fmt_mwh(lcoe_pv_mwh),
+            "Kostprijs [€/kWh]": _fmt_kwh(lcoe_pv_mwh),
+            "Marktprijs / Spread [€/MWh]": _fmt_mwh(p_pv_kwh * 1000.0 if p_pv_kwh is not None else None),
+            "Marge (Markt − Kost)": _margin_str(p_pv_kwh, lcoe_pv_mwh),
+        },
+        {
+            "Component": "Wind op zee",
+            "Capaciteit": f"{nl_wind_offshore_gw:.1f} GW",
+            "Jaarvolume": f"{wind_off_twh:.1f} TWh",
+            "Vollasturen": f"{flh_wind_off:,.0f} u",
+            "Kostprijs [€/MWh]": _fmt_mwh(lcoe_woff_mwh),
+            "Kostprijs [€/kWh]": _fmt_kwh(lcoe_woff_mwh),
+            "Marktprijs / Spread [€/MWh]": _fmt_mwh(p_wind_off_kwh * 1000.0 if p_wind_off_kwh is not None else None),
+            "Marge (Markt − Kost)": _margin_str(p_wind_off_kwh, lcoe_woff_mwh),
+        },
+        {
+            "Component": "Wind op land",
+            "Capaciteit": f"{nl_wind_onshore_gw:.1f} GW",
+            "Jaarvolume": f"{wind_on_twh:.1f} TWh",
+            "Vollasturen": f"{flh_wind_on:,.0f} u",
+            "Kostprijs [€/MWh]": _fmt_mwh(lcoe_won_mwh),
+            "Kostprijs [€/kWh]": _fmt_kwh(lcoe_won_mwh),
+            "Marktprijs / Spread [€/MWh]": _fmt_mwh(p_wind_on_kwh * 1000.0 if p_wind_on_kwh is not None else None),
+            "Marge (Markt − Kost)": _margin_str(p_wind_on_kwh, lcoe_won_mwh),
+        },
+        {
+            "Component": "Gascentrale (CCGT)",
+            "Capaciteit": f"{gas_peak_gw:.1f} GW (piek)",
+            "Jaarvolume": f"{fossil_twh:.1f} TWh",
+            "Vollasturen": f"{flh_gas:,.0f} u",
+            "Kostprijs [€/MWh]": _fmt_mwh(lcoe_gas_mwh),
+            "Kostprijs [€/kWh]": _fmt_kwh(lcoe_gas_mwh),
+            "Marktprijs / Spread [€/MWh]": _fmt_mwh(p_fossil_kwh * 1000.0 if p_fossil_kwh is not None else None),
+            "Marge (Markt − Kost)": _margin_str(p_fossil_kwh, lcoe_gas_mwh),
+        },
+        {
+            "Component": "Grid BESS (LCOS vast vs. netto spread)",
+            "Capaciteit": f"{grid_battery_gwh:.0f} GWh / {grid_battery_gw:.1f} GW",
+            "Jaarvolume": f"{bess_dis_gwh / 1000.0:.2f} TWh ontl.",
+            "Vollasturen": f"{flh_bess_chg:,.0f} u (laden)",
+            "Kostprijs [€/MWh]": _fmt_mwh(lcos_fixed_mwh),
+            "Kostprijs [€/kWh]": _fmt_kwh(lcos_fixed_mwh),
+            "Marktprijs / Spread [€/MWh]": _fmt_mwh(bess_net_spread_kwh * 1000.0 if bess_net_spread_kwh is not None else None),
+            "Marge (Markt − Kost)": _margin_str(bess_net_spread_kwh, lcos_fixed_mwh),
+        },
+        {
+            "Component": "Elektrolyser (H₂, per MWh_H2)",
+            "Capaciteit": f"{electrolyzer_gw:.1f} GW_el",
+            "Jaarvolume": f"{h2_kton_year:.0f} kton H₂",
+            "Vollasturen": f"{flh_elec:,.0f} u",
+            "Kostprijs [€/MWh]": f"€ {lcoh_mwh_h2:.1f} (€ {lcoh_total_kg:.2f}/kg)" if lcoh_mwh_h2 is not None else "—",
+            "Kostprijs [€/kWh]": _fmt_kwh(lcoh_mwh_h2),
+            "Marktprijs / Spread [€/MWh]": f"Stroom: {_fmt_mwh(p_elec_kwh * 1000.0 if p_elec_kwh is not None else None)}",
+            "Marge (Markt − Kost)": "—",
+        },
+    ]
+    st.dataframe(pd.DataFrame(lcoe_table), hide_index=True, width="stretch")
+
+    # --- Visual Bar Chart: LCOE vs Live Capture Price ---
+    comp_labels = ["Zon-PV", "Wind op zee", "Wind op land", "Gascentrale", "Grid BESS (vast vs. spread)"]
+    comp_costs = [lcoe_pv_mwh, lcoe_woff_mwh, lcoe_won_mwh, lcoe_gas_mwh, lcos_fixed_mwh]
+    comp_revs = [
+        p_pv_kwh * 1000.0 if p_pv_kwh is not None else None,
+        p_wind_off_kwh * 1000.0 if p_wind_off_kwh is not None else None,
+        p_wind_on_kwh * 1000.0 if p_wind_on_kwh is not None else None,
+        p_fossil_kwh * 1000.0 if p_fossil_kwh is not None else None,
+        bess_net_spread_kwh * 1000.0 if bess_net_spread_kwh is not None else None,
+    ]
+    fig_lcoe = go.Figure()
+    fig_lcoe.add_trace(
+        go.Bar(
+            x=comp_labels,
+            y=[c if c is not None else 0.0 for c in comp_costs],
+            name="Integrale kostprijs (LCOE / LCOS vast) [EUR/MWh]",
+            marker_color="#d62728",
+        )
+    )
+    fig_lcoe.add_trace(
+        go.Bar(
+            x=comp_labels,
+            y=[r if r is not None else 0.0 for r in comp_revs],
+            name="Live behaalde marktprijs / netto BESS-spread [EUR/MWh]",
+            marker_color="#2ca02c",
+        )
+    )
+    fig_lcoe.update_layout(
+        barmode="group",
+        title="Integrale Kostprijs (LCOE / LCOS) vs. Live Behaalde Marktprijs / Spread",
+        yaxis_title="EUR / MWh",
+        legend=dict(orientation="h", y=-0.22),
+    )
+    st.plotly_chart(fig_lcoe, width="stretch")
 
 with tab_calibrate:
     load_local_env()
