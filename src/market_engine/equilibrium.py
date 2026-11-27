@@ -9,6 +9,7 @@ controllable back-up capacity (`scarcity_threshold_gw`).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Literal, Optional
 
 import numpy as np
@@ -476,19 +477,17 @@ def solve_market_equilibrium(
         "scarcity_threshold_gw": float(base_params.scarcity_threshold_gw),
     }
 
-    x0 = np.array([current_vals[v] for v in vars_to_opt], dtype=float)
-    bnds = [default_bounds[v] for v in vars_to_opt]
     timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
     eval_counter = [0]
 
-    def _build_cfg_params(
-        x_vec: np.ndarray,
-        fuel_override: Optional[float] = None,
-    ) -> tuple[MarketScenarioConfig, PriceModelParams, float, dict[str, float]]:
-        vals = dict(current_vals)
-        for v, val in zip(vars_to_opt, x_vec):
+    def _eval_fast_point(
+        vals_in: dict[str, float],
+        polish_scarcity: bool = True,
+    ) -> tuple[MarketScenarioConfig, PriceModelParams, float, dict[str, float], ResidualLoadResult, np.ndarray, SystemEconomics]:
+        vals = dict(vals_in)
+        for v in vars_to_opt:
             lo, hi = default_bounds[v]
-            vals[v] = float(np.clip(val, lo, hi))
+            vals[v] = float(np.clip(vals[v], lo, hi))
         upd: dict[str, float] = {
             "nl_pv_gw": vals["nl_pv_gw"],
             "nl_wind_onshore_gw": vals["nl_wind_onshore_gw"],
@@ -499,16 +498,12 @@ def solve_market_equilibrium(
         }
         if autarkic_h2:
             upd["co2_eur_ton"] = 0.0
-            if fuel_override is not None:
-                upd["ttf_gas_eur_mwh"] = float(np.clip(fuel_override, 30.0, 350.0))
         cfg = effective_base_cfg.model_copy(update=upd)
         params = base_params.model_copy(
             update={"scarcity_threshold_gw": vals["scarcity_threshold_gw"]}
         )
-        return cfg, params, vals["electrolyzer_gw"], vals
+        elec_gw_val = vals["electrolyzer_gw"]
 
-    def _eval_fast_point(x_vec: np.ndarray) -> tuple[MarketScenarioConfig, PriceModelParams, float, dict[str, float], ResidualLoadResult, np.ndarray, SystemEconomics]:
-        cfg, params, elec_gw_val, vals = _build_cfg_params(x_vec)
         l_wtp = (
             solve_residual_load_for_price(electrolyzer_wtp_eur_mwh, cfg, params)
             if elec_gw_val > 0.0
@@ -535,7 +530,12 @@ def solve_market_equilibrium(
         )
         # In autarkic mode, couple endogenous H2 LCOH (incl. storage loss) back into turbine fuel price
         if autarkic_h2 and econ.h2_fuel_price_eur_mwh is not None:
-            cfg, params, elec_gw_val, vals = _build_cfg_params(x_vec, fuel_override=econ.h2_fuel_price_eur_mwh)
+            cfg = cfg.model_copy(
+                update={
+                    "ttf_gas_eur_mwh": float(np.clip(econ.h2_fuel_price_eur_mwh, 30.0, 350.0)),
+                    "co2_eur_ton": 0.0,
+                }
+            )
             epex = compute_epex_actual(rl.effective_residual_load_gw, timestamps, cfg, params=params)
             econ = evaluate_system_economics(
                 epex,
@@ -546,36 +546,179 @@ def solve_market_equilibrium(
                 autarkic_h2=True,
                 h2_storage_loss_pct=h2_storage_loss_pct,
             )
+
+        # Solve scarcity_threshold_gw analytically via 1D bisection so Gas/H2 CCGT is always break-even
+        if polish_scarcity and "scarcity_threshold_gw" in vars_to_opt:
+            s_opt, epex, econ = _polish_scarcity_for_gas_breakeven(
+                rl=rl,
+                timestamps=timestamps,
+                config=cfg,
+                base_params=params,
+                lcoe=lcoe,
+                electrolyzer_gw=elec_gw_val,
+                bounds=default_bounds["scarcity_threshold_gw"],
+                autarkic_h2=autarkic_h2,
+                h2_storage_loss_pct=h2_storage_loss_pct,
+            )
+            vals["scarcity_threshold_gw"] = s_opt
+            params = params.model_copy(update={"scarcity_threshold_gw": s_opt})
+
         return cfg, params, elec_gw_val, vals, rl, epex, econ
 
-    def _loss(x_vec: np.ndarray) -> float:
-        eval_counter[0] += 1
-        _, _, _, _, _, _, econ = _eval_fast_point(x_vec)
+    # Only include players whose capacity (or scarcity threshold) is actually controlled by the solver
+    controlled_player_prefixes: list[str] = []
+    if "nl_pv_gw" in vars_to_opt:
+        controlled_player_prefixes.append("Zon-PV")
+    if "nl_wind_offshore_gw" in vars_to_opt:
+        controlled_player_prefixes.append("Wind op zee")
+    if "nl_wind_onshore_gw" in vars_to_opt:
+        controlled_player_prefixes.append("Wind op land")
+    if "grid_battery_gw" in vars_to_opt or "grid_battery_gwh" in vars_to_opt:
+        controlled_player_prefixes.append("Grid BESS")
+    if "scarcity_threshold_gw" in vars_to_opt:
+        controlled_player_prefixes.extend(["Gas", "H₂-centrale"])
+    if "electrolyzer_gw" in vars_to_opt and not autarkic_h2:
+        controlled_player_prefixes.append("Elektrolyser")
 
-        margins = [p.margin_eur_mwh for p in econ.players if p.margin_eur_mwh is not None]
+    def _controlled_margins(econ: SystemEconomics, vals_ref: Optional[dict[str, float]] = None) -> list[float]:
+        """Returns margins of controlled players, respecting Kuhn-Tucker boundary complementarity.
+
+        If a player has already exited (capacity == 0) or hit its lower bound with a negative
+        margin, it cannot shrink further and satisfies the boundary equilibrium condition
+        (K_i = K_min, margin_i <= 0), so it does not distort interior players.
+        """
+        out: list[float] = []
+        for pl in econ.players:
+            if pl.margin_eur_mwh is None:
+                continue
+            if not any(pl.name.startswith(pref) for pref in controlled_player_prefixes):
+                continue
+            if vals_ref is not None and pl.margin_eur_mwh < 0.0:
+                if pl.name == "Grid BESS (Batterij)" and vals_ref.get("grid_battery_gw", 0.0) <= 0.5:
+                    continue
+                if pl.name == "Zon-PV" and vals_ref.get("nl_pv_gw", 0.0) <= default_bounds["nl_pv_gw"][0] + 0.1:
+                    continue
+                if pl.name == "Wind op zee" and vals_ref.get("nl_wind_offshore_gw", 0.0) <= default_bounds["nl_wind_offshore_gw"][0] + 0.1:
+                    continue
+                if pl.name == "Wind op land" and vals_ref.get("nl_wind_onshore_gw", 0.0) <= default_bounds["nl_wind_onshore_gw"][0] + 0.1:
+                    continue
+            out.append(pl.margin_eur_mwh)
+        return out
+
+    def _score_econ(econ: SystemEconomics, vals_ref: Optional[dict[str, float]] = None) -> float:
+        margins = _controlled_margins(econ, vals_ref=vals_ref)
         autarky_penalty = 0.0
         if autarkic_h2:
             h2_deficit = max(0.0, econ.h2_needed_twh - econ.h2_usable_twh)
-            # Strong quadratic penalty on any H2 deficit [TWh_H2] so solver achieves >=100% self-sufficiency
             autarky_penalty = 200.0 * (h2_deficit ** 2) + 50.0 * h2_deficit
-
         if objective == "boiteux":
             return float(sum(m * m for m in margins) + autarky_penalty)
         if objective == "min_price_breakeven":
             loss_penalty = sum(max(0.0, -m) ** 2 for m in margins)
-            return float(econ.weighted_load_price_eur_mwh + 2.5 * loss_penalty + autarky_penalty)
+            return float(econ.weighted_load_price_eur_mwh + 5.0 * loss_penalty + autarky_penalty)
         loss_penalty = sum(max(0.0, -m) ** 2 for m in margins)
-        return float(econ.total_system_cost_beur * 100.0 + 0.5 * loss_penalty + autarky_penalty)
+        return float(econ.total_system_cost_beur * 100.0 + 1.5 * loss_penalty + autarky_penalty)
 
-    res = minimize(
-        _loss,
-        x0=x0,
-        method="Powell",
-        bounds=bnds,
-        options={"maxfev": max_evals, "xtol": 0.5, "ftol": 0.5},
-    )
+    # Phase 1: Damped Walrasian tâtonnement (economic entry/exit dynamics)
+    # Simultaneously scales every free capacity up when profitable (margin > 0) and down when losing (margin < 0),
+    # while solving scarcity_threshold_gw exactly at every step -> converges PV, Wind, BESS & Gas rapidly!
+    tat_iters = min(max(30, max_evals // 2), 50)
+    vals_cur = dict(current_vals)
+    best_score = float("inf")
+    best_snapshot: Optional[tuple[MarketScenarioConfig, PriceModelParams, float, dict[str, float], SystemEconomics]] = None
 
-    best_cfg, best_params, best_elec_gw, best_vals, _, _, prelim_econ = _eval_fast_point(res.x)
+    player_var_map = {
+        "Zon-PV": ["nl_pv_gw"],
+        "Wind op zee": ["nl_wind_offshore_gw"],
+        "Wind op land": ["nl_wind_onshore_gw"],
+        "Grid BESS (Batterij)": ["grid_battery_gw", "grid_battery_gwh"],
+    }
+
+    for step_idx in range(tat_iters):
+        eval_counter[0] += 1
+        cfg_t, params_t, elec_t, vals_t, _, _, econ_t = _eval_fast_point(vals_cur, polish_scarcity=True)
+        sc = _score_econ(econ_t, vals_ref=vals_t)
+        if sc < best_score:
+            best_score = sc
+            best_snapshot = (cfg_t, params_t, elec_t, dict(vals_t), econ_t)
+
+        # Early exit for pure Boiteux when every active interior player is within +/- 2 EUR/MWh & autarky met
+        ctrl_m = _controlled_margins(econ_t, vals_ref=vals_t)
+        max_ctrl_m = max((abs(m) for m in ctrl_m), default=0.0)
+        if (
+            objective == "boiteux"
+            and max_ctrl_m < 2.0
+            and (not autarkic_h2 or econ_t.h2_coverage_pct >= 99.5)
+        ):
+            break
+
+        # Damped multiplicative update rate (starts brisk, decays smoothly for fine convergence)
+        eta = 0.65 / (1.0 + 0.08 * step_idx)
+        next_vals = dict(vals_t)
+        for pl in econ_t.players:
+            if pl.name not in player_var_map or pl.margin_eur_mwh is None or pl.lcoe_eur_mwh is None:
+                continue
+            rel_margin = float(np.clip(pl.margin_eur_mwh / max(pl.lcoe_eur_mwh, 20.0), -0.65, 0.65))
+            factor = math.exp(eta * rel_margin)
+            for vname in player_var_map[pl.name]:
+                if vname in vars_to_opt:
+                    lo, hi = default_bounds[vname]
+                    new_v = float(np.clip(next_vals[vname] * factor, lo, hi))
+                    # Clean market exit for unprofitable BESS once below 0.5 GW / 1.0 GWh
+                    if vname == "grid_battery_gw" and pl.margin_eur_mwh < 0.0 and new_v < 0.5:
+                        new_v = 0.0
+                    if vname == "grid_battery_gwh" and pl.margin_eur_mwh < 0.0 and new_v < 1.0:
+                        new_v = 0.0
+                    next_vals[vname] = new_v
+
+        if "electrolyzer_gw" in vars_to_opt:
+            lo_e, hi_e = default_bounds["electrolyzer_gw"]
+            if autarkic_h2 and econ_t.h2_needed_twh > 1e-6:
+                ratio = econ_t.h2_needed_twh / max(econ_t.h2_usable_twh, 1e-3)
+                # Target ~102% coverage so rounding stays >= 100%
+                e_factor = float(np.clip((1.02 * ratio) ** 0.55, 0.65, 1.65))
+                next_vals["electrolyzer_gw"] = float(np.clip(max(next_vals["electrolyzer_gw"], 2.0) * e_factor, lo_e, hi_e))
+            else:
+                elec_pl = next((p for p in econ_t.players if p.name.startswith("Elektrolyser")), None)
+                if elec_pl is not None and elec_pl.margin_eur_mwh is not None and elec_pl.lcoe_eur_mwh is not None:
+                    rel_m = float(np.clip(elec_pl.margin_eur_mwh / max(elec_pl.lcoe_eur_mwh, 20.0), -0.6, 0.6))
+                    next_vals["electrolyzer_gw"] = float(np.clip(next_vals["electrolyzer_gw"] * math.exp(eta * rel_m), lo_e, hi_e))
+
+        vals_cur = next_vals
+
+    assert best_snapshot is not None
+    best_cfg, best_params, best_elec_gw, best_vals, prelim_econ = best_snapshot
+
+    # Phase 2: Powell refinement for min_price_breakeven / min_system_cost (tâtonnement already nails pure Boiteux)
+    rem_evals = max(0, max_evals - eval_counter[0])
+    powell_vars = [v for v in vars_to_opt if v != "scarcity_threshold_gw"]
+    if rem_evals >= 12 and powell_vars and objective != "boiteux":
+        x0_p = np.array([best_vals[v] for v in powell_vars], dtype=float)
+        bnds_p = [default_bounds[v] for v in powell_vars]
+
+        def _powell_loss(x_vec: np.ndarray) -> float:
+            eval_counter[0] += 1
+            cand = dict(best_vals)
+            for v, val in zip(powell_vars, x_vec):
+                lo, hi = default_bounds[v]
+                cand[v] = float(np.clip(val, lo, hi))
+            _, _, _, vals_c, _, _, ec = _eval_fast_point(cand, polish_scarcity=True)
+            return _score_econ(ec, vals_ref=vals_c)
+
+        res = minimize(
+            _powell_loss,
+            x0=x0_p,
+            method="Powell",
+            bounds=bnds_p,
+            options={"maxfev": rem_evals, "xtol": 0.5, "ftol": 0.5},
+        )
+        cand_best = dict(best_vals)
+        for v, val in zip(powell_vars, res.x):
+            lo, hi = default_bounds[v]
+            cand_best[v] = float(np.clip(val, lo, hi))
+        cfg_p, params_p, elec_p, vals_p, _, _, econ_p = _eval_fast_point(cand_best, polish_scarcity=True)
+        if _score_econ(econ_p, vals_ref=vals_p) < best_score:
+            best_cfg, best_params, best_elec_gw, best_vals, prelim_econ = cfg_p, params_p, elec_p, vals_p, econ_p
 
     # Final exact verification pass with full MarketEngine (endogenous 36h L-BFGS-B BESS)
     if verify_endogenous_bess:
@@ -671,7 +814,7 @@ def solve_market_equilibrium(
         economics=final_econ,
         iterations=eval_counter[0],
         converged=bool(
-            (res.success or final_econ.max_abs_margin_eur_mwh < 15.0)
+            final_econ.max_abs_margin_eur_mwh < 15.0
             and (not autarkic_h2 or final_econ.h2_coverage_pct >= 99.0)
         ),
     )
