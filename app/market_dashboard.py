@@ -1917,17 +1917,6 @@ with tab_eq:
     )
     eq_objective = eq_obj_map[eq_obj_label]
 
-    st.markdown("**Vrije variabelen voor de solver** (niet aangevinkt = blijft op huidige sidebar-waarde):")
-    v1, v2, v3, v4 = st.columns(4)
-    opt_pv = v1.checkbox("NL Zon-PV [GW]", value=True, key="eq_opt_pv")
-    opt_woff = v1.checkbox("NL Wind op zee [GW]", value=True, key="eq_opt_woff")
-    opt_won = v2.checkbox("NL Wind op land [GW]", value=True, key="eq_opt_won")
-    opt_bess_gw = v2.checkbox("Batterijvermogen [GW]", value=True, key="eq_opt_bess_gw")
-    opt_bess_gwh = v3.checkbox("Batterijcapaciteit [GWh]", value=True, key="eq_opt_bess_gwh")
-    opt_scarc = v3.checkbox("Schaarstedrempel [GW]", value=True, key="eq_opt_scarc")
-    opt_elec = v4.checkbox("Elektrolyser [GW]", value=False, key="eq_opt_elec")
-    eq_target_h2 = v4.number_input("Doelprijs H₂ [€/kg]", 1.0, 15.0, 5.0, step=0.5, key="eq_target_h2")
-
     s1, s2, s3 = st.columns(3)
     eq_autarkic_h2 = s1.checkbox(
         "🔋 Autarkisch op eigen H₂ (dekking ≥ 100%, CO₂ = 0)",
@@ -1941,6 +1930,26 @@ with tab_eq:
         value=True,
         key="eq_verify_bess",
     )
+
+    st.markdown("**Vrije variabelen voor de solver** (niet aangevinkt = blijft op huidige sidebar-waarde):")
+    v1, v2, v3, v4 = st.columns(4)
+    opt_pv = v1.checkbox("NL Zon-PV [GW]", value=True, key="eq_opt_pv")
+    opt_woff = v1.checkbox("NL Wind op zee [GW]", value=True, key="eq_opt_woff")
+    opt_won = v2.checkbox("NL Wind op land [GW]", value=True, key="eq_opt_won")
+    opt_bess_gw = v2.checkbox("Batterijvermogen [GW]", value=True, key="eq_opt_bess_gw")
+    opt_bess_gwh = v3.checkbox("Batterijcapaciteit [GWh]", value=True, key="eq_opt_bess_gwh")
+    opt_scarc = v3.checkbox("Schaarstedrempel [GW]", value=True, key="eq_opt_scarc")
+    opt_elec = v4.checkbox(
+        "Elektrolyser [GW]",
+        value=True if eq_autarkic_h2 else False,
+        disabled=eq_autarkic_h2,
+        key="eq_opt_elec",
+    )
+    if eq_autarkic_h2:
+        eq_target_h2 = 5.0
+        v4.caption("🌿 Autarkisch: H₂-prijs volgt endogeen uit eigen LCOH (geen externe doelprijs).")
+    else:
+        eq_target_h2 = v4.number_input("Externe doelprijs H₂ [€/kg]", 1.0, 15.0, 5.0, step=0.5, key="eq_target_h2")
 
     free_vars: list[str] = []
     if opt_pv:
