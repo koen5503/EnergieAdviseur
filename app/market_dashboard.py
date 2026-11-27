@@ -81,6 +81,7 @@ def _apply_year_defaults(year: int) -> None:
     st.session_state["cfg_hp_fleet_millions"] = float(defaults["hp_fleet_millions"])
     st.session_state["cfg_hp_hybrid_share"] = float(defaults["hp_hybrid_share"])
     st.session_state["cfg_scarcity_threshold_gw"] = float(defaults["scarcity_threshold_gw"])
+    st.session_state["cfg_price_floor_eur_mwh"] = float(defaults["price_floor_eur_mwh"])
 
 
 def _on_target_year_change() -> None:
@@ -90,7 +91,7 @@ def _on_target_year_change() -> None:
 if "cfg_target_year" not in st.session_state:
     st.session_state["cfg_target_year"] = 2030
     _apply_year_defaults(2030)
-elif "cfg_extra_industrial_gw" not in st.session_state:
+elif "cfg_price_floor_eur_mwh" not in st.session_state:
     _apply_year_defaults(int(st.session_state["cfg_target_year"]))
 
 with st.expander("📊 NL Capaciteit-, Vraag- & Schaarsteschattingen 2025–2050 (ingevulde jaar-defaults)", expanded=False):
@@ -111,6 +112,7 @@ with st.expander("📊 NL Capaciteit-, Vraag- & Schaarsteschattingen 2025–2050
                 "WP [mln]": vals["hp_fleet_millions"],
                 "WP hybride": vals["hp_hybrid_share"],
                 "Schaarste [GW]": vals["scarcity_threshold_gw"],
+                "EPEX vloer [€/MWh]": vals["price_floor_eur_mwh"],
             }
         )
     st.dataframe(pd.DataFrame(proj_rows).set_index("Jaar"), use_container_width=True)
@@ -191,11 +193,12 @@ ev_smart_share = st.sidebar.slider(
     help="Fractie EV-vraag die per dag verschuift naar kwartieren met laagste restvraag (max 3x gem. vermogen).",
 )
 hp_fleet_millions = st.sidebar.slider(
-    "Warmtepompen [mln woningen]",
+    "Warmtepompen (woningen + utiliteit) [mln woning-eq.]",
     0.0,
-    10.0,
+    15.0,
     step=0.1,
     key="cfg_hp_fleet_millions",
+    help="Inclusief utiliteitsbouw (~2,5 mln woning-eq. bovenop ~6,5 mln woningen in 2050) én warm tapwater (SWW).",
 )
 hp_hybrid_share = st.sidebar.slider(
     "Hybride WP-aandeel",
@@ -207,7 +210,14 @@ hp_hybrid_share = st.sidebar.slider(
 )
 
 st.sidebar.subheader("Brandstof, CO₂, Schaarste & Forecast")
-ttf_gas = st.sidebar.slider("TTF Aardgasprijs [EUR/MWh]", 15.0, 120.0, 35.0, step=1.0)
+ttf_gas = st.sidebar.slider(
+    "TTF Aardgas- / H₂-brandstofprijs [EUR/MWh_th]",
+    15.0,
+    240.0,
+    35.0,
+    step=1.0,
+    help="Brandstofprijs voor regelbare centrales (CCGT / H₂-turbine). Ter referentie: 240 €/MWh_th ≈ € 8 /kg H₂ (LHV 33,3 kWh/kg).",
+)
 co2_price = st.sidebar.slider("EU ETS CO₂-prijs [EUR/tCO₂]", 20.0, 200.0, 85.0, step=5.0)
 scarcity_threshold_gw = st.sidebar.slider(
     "Schaarstedrempel [GW]",
@@ -216,6 +226,17 @@ scarcity_threshold_gw = st.sidebar.slider(
     step=0.5,
     key="cfg_scarcity_threshold_gw",
     help="Effectieve restvraag waarbij schaarsteprijsvorming inzet (schaalt mee met jaarlijkse vraag/opwekcapaciteit).",
+)
+price_floor_eur_mwh = st.sidebar.slider(
+    "EPEX prijsvloer (moderne contracten) [EUR/MWh]",
+    -150.0,
+    0.0,
+    step=1.0,
+    key="cfg_price_floor_eur_mwh",
+    help=(
+        "Ondergrens van de EPEX-prijs bij overschot. Moderne SDE++/CfD-contracten en afschaffing saldering "
+        "beperken negatieve prijzen richting 0 €/MWh (2025: -150 -> 2030: -25 -> 2050: 0 €/MWh)."
+    ),
 )
 forecast_noise = st.sidebar.slider("Day-Ahead Forecast-ruis schaal", 0.0, 0.25, 0.05, step=0.01)
 
@@ -280,7 +301,10 @@ _base_params = (
     else PriceModelParams()
 )
 active_params_json: Optional[str] = _base_params.model_copy(
-    update={"scarcity_threshold_gw": float(scarcity_threshold_gw)}
+    update={
+        "scarcity_threshold_gw": float(scarcity_threshold_gw),
+        "price_floor_eur_mwh": float(price_floor_eur_mwh),
+    }
 ).model_dump_json()
 
 
@@ -468,6 +492,9 @@ fossil_arr = np.maximum(0.0, df["effective_residual_load_gw"].to_numpy(dtype=flo
 bess_chg_arr = np.maximum(0.0, df["battery_dispatch_gw"].to_numpy(dtype=float))
 bess_dis_arr = np.maximum(0.0, -df["battery_dispatch_gw"].to_numpy(dtype=float))
 elec_arr = df["electrolyzer_load_gw"].to_numpy(dtype=float)
+base_load_arr = df["base_load_gw"].to_numpy(dtype=float)
+hp_load_arr = df["hp_load_gw"].to_numpy(dtype=float)
+ev_load_arr = df["ev_load_gw"].to_numpy(dtype=float)
 
 
 def _weighted_price_eur_kwh(weights_gw: np.ndarray, prices_eur_mwh: np.ndarray) -> Optional[float]:
@@ -482,6 +509,10 @@ p_wind_on_kwh = _weighted_price_eur_kwh(wind_on_arr, epex_arr)
 p_wind_off_kwh = _weighted_price_eur_kwh(wind_off_arr, epex_arr)
 p_fossil_kwh = _weighted_price_eur_kwh(fossil_arr, epex_arr)
 p_elec_kwh = _weighted_price_eur_kwh(elec_arr, epex_arr)
+p_base_kwh = _weighted_price_eur_kwh(base_load_arr, epex_arr)
+p_hp_kwh = _weighted_price_eur_kwh(hp_load_arr, epex_arr)
+p_ev_kwh = _weighted_price_eur_kwh(ev_load_arr, epex_arr)
+p_epex_avg_kwh = float(np.mean(epex_arr)) / 1000.0
 
 bess_dis_gwh = float(np.sum(bess_dis_arr) * DT_HOURS)
 if bess_dis_gwh > 1e-6:
@@ -513,6 +544,35 @@ p6.metric(
     "Prijs Elektrolyser",
     f"€ {p_elec_kwh:.3f} /kWh" if p_elec_kwh is not None else "—",
     help=f"Vollasturen elektrolyser: {flh_elec:,.0f} u ({elec_gwh / 1000.0:.2f} TWh)" if electrolyzer_gw > 0 else "Zet elektrolyser-vermogen > 0 GW.",
+)
+
+# Consumer weighted bare market prices (kale EPEX, EUR/kWh)
+c1, c2, c3, c4 = st.columns(4)
+c1.metric(
+    "🔥 Prijs Warmtepomp (kale EPEX)",
+    f"€ {p_hp_kwh:.3f} /kWh" if p_hp_kwh is not None else "—",
+    delta=f"{(p_hp_kwh - p_epex_avg_kwh):+.3f} t.o.v. gem. EPEX" if p_hp_kwh is not None else None,
+    delta_color="inverse",
+    help="Verbruiksgewogen gemiddelde kale EPEX-marktprijs voor de warmtepompvloot (excl. belasting/netkosten).",
+)
+c2.metric(
+    "🚗 Prijs EV-laden (kale EPEX)",
+    f"€ {p_ev_kwh:.3f} /kWh" if p_ev_kwh is not None else "—",
+    delta=f"{(p_ev_kwh - p_epex_avg_kwh):+.3f} t.o.v. gem. EPEX" if p_ev_kwh is not None else None,
+    delta_color="inverse",
+    help="Verbruiksgewogen gemiddelde kale EPEX-marktprijs voor EV-laden (incl. ingesteld aandeel slim laden).",
+)
+c3.metric(
+    "🏠 Prijs Basisvraag (kale EPEX)",
+    f"€ {p_base_kwh:.3f} /kWh" if p_base_kwh is not None else "—",
+    delta=f"{(p_base_kwh - p_epex_avg_kwh):+.3f} t.o.v. gem. EPEX" if p_base_kwh is not None else None,
+    delta_color="inverse",
+    help="Verbruiksgewogen gemiddelde kale EPEX-marktprijs voor de reguliere NL-basisvraag.",
+)
+c4.metric(
+    "⚖️ Gem. EPEX (ongewogen)",
+    f"€ {p_epex_avg_kwh:.3f} /kWh",
+    help="Tijdsgemiddelde (ongewogen) kale EPEX-spotprijs over het hele jaar.",
 )
 
 # Detailed breakdown: Positive vs. Negative EPEX hours (Energy [TWh], Avg Price [EUR/kWh], Cashflow [M€])
@@ -556,6 +616,8 @@ with st.expander("💶 Uitsplitsing Positieve vs. Negatieve Opbrengst per Bron (
         _split_row("Grid BESS (ontladen)", bess_dis_arr, is_consumer=False),
         _split_row("Grid BESS (laden)", bess_chg_arr, is_consumer=True),
         _split_row("Elektrolyser (afname)", elec_arr, is_consumer=True),
+        _split_row("Warmtepomp (afname)", hp_load_arr, is_consumer=True),
+        _split_row("EV-laden (afname)", ev_load_arr, is_consumer=True),
     ]
     st.dataframe(pd.DataFrame(split_rows), hide_index=True, width="stretch")
     st.caption(
@@ -909,6 +971,103 @@ def _plot_week_market(
         )
         st.plotly_chart(fig_neg_tot, width="stretch", key=f"{chart_key}_neg_tot")
 
+    # Chart 5 & 6: Demand / Load Components (Base, Industry, Heat Pumps, EV)
+    base_l = df_plot["base_load_gw"].to_numpy(dtype=float)
+    ind_l = df_plot["industrial_load_gw"].to_numpy(dtype=float)
+    hp_l = df_plot["hp_load_gw"].to_numpy(dtype=float)
+    ev_l = df_plot["ev_load_gw"].to_numpy(dtype=float)
+    tot_l = df_plot["nl_load_gw"].to_numpy(dtype=float)
+
+    col_load_ts, col_load_tot = st.columns([2, 1])
+
+    with col_load_ts:
+        fig_load_ts = go.Figure()
+        fig_load_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=base_l,
+                name="Basisvraag NL [GW]",
+                stackgroup="load",
+                line=dict(color="#4c78a8", width=1.0),
+                fillcolor="rgba(76, 120, 168, 0.55)",
+            )
+        )
+        fig_load_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=ind_l,
+                name="Extra industrie [GW]",
+                stackgroup="load",
+                line=dict(color="#f58518", width=1.0),
+                fillcolor="rgba(245, 133, 24, 0.60)",
+            )
+        )
+        fig_load_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=hp_l,
+                name="Warmtepompen [GW]",
+                stackgroup="load",
+                line=dict(color="#e45756", width=1.0),
+                fillcolor="rgba(228, 87, 86, 0.65)",
+            )
+        )
+        fig_load_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=ev_l,
+                name="EV-laden [GW]",
+                stackgroup="load",
+                line=dict(color="#54a24b", width=1.0),
+                fillcolor="rgba(84, 162, 75, 0.65)",
+            )
+        )
+        fig_load_ts.add_trace(
+            go.Scatter(
+                x=df_plot["timestamp"],
+                y=tot_l,
+                name="Totale vraag [GW]",
+                line=dict(color="#222222", width=1.8, dash="dot"),
+            )
+        )
+        fig_load_ts.update_layout(
+            title=f"{title_prefix} — Opbouw Elektriciteitsvraag (Load-componenten)",
+            yaxis_title="Vermogen (GW)",
+            legend=dict(orientation="h", y=-0.24),
+            hovermode="x unified",
+            height=420,
+            uirevision=rev,
+        )
+        st.plotly_chart(fig_load_ts, width="stretch", key=f"{chart_key}_load_ts")
+
+    with col_load_tot:
+        tot_l_gwh = float(np.sum(tot_l) * DT_HOURS)
+        base_gwh = float(np.sum(base_l) * DT_HOURS)
+        ind_gwh = float(np.sum(ind_l) * DT_HOURS)
+        hp_gwh = float(np.sum(hp_l) * DT_HOURS)
+        ev_gwh = float(np.sum(ev_l) * DT_HOURS)
+
+        load_labels = ["Totaal", "Basisvraag", "Industrie", "Warmtepompen", "EV-laden"]
+        load_vals = [tot_l_gwh, base_gwh, ind_gwh, hp_gwh, ev_gwh]
+        load_colors = ["#222222", "#4c78a8", "#f58518", "#e45756", "#54a24b"]
+
+        fig_load_tot = go.Figure(
+            data=go.Bar(
+                x=load_labels,
+                y=load_vals,
+                marker_color=load_colors,
+                text=[f"{v:.1f}" for v in load_vals],
+                textposition="outside",
+            )
+        )
+        fig_load_tot.update_layout(
+            title="Totale Vraag per Component [GWh]",
+            yaxis_title="Elektriciteitsvraag (GWh)",
+            height=420,
+            margin=dict(t=45, b=80),
+        )
+        st.plotly_chart(fig_load_tot, width="stretch", key=f"{chart_key}_load_tot")
+
 
 with tab_dunkel:
     st.markdown(
@@ -1050,6 +1209,10 @@ with tab_curve:
     ]
     if float(np.sum(elec_arr)) > 1e-6:
         pdc_sources.append(("Elektrolyser afname", elec_arr, "#e91e63", "dot"))
+    if float(np.sum(hp_load_arr)) > 1e-6:
+        pdc_sources.append(("Warmtepomp (afname)", hp_load_arr, "#e45756", "solid"))
+    if float(np.sum(ev_load_arr)) > 1e-6:
+        pdc_sources.append(("EV-laden (afname)", ev_load_arr, "#54a24b", "dash"))
 
     fig_pdc_src = go.Figure()
     for label, p_gw, color, dash_style in pdc_sources:
@@ -1095,6 +1258,103 @@ with tab_curve:
         hovermode="x unified",
     )
     st.plotly_chart(fig_pdc_src, width="stretch")
+
+    # Consumer weighted bare EPEX prices (EUR/kWh): Warmtepomp vs EV-laden vs Basisvraag
+    st.markdown("#### 🏠 Consumentenprijs Warmtepomp & EV-laden (kale marktprijs, €/kWh)")
+    months = df["timestamp"].dt.month.to_numpy()
+    month_labels = ["Jan", "Feb", "Mrt", "Apr", "Mei", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dec"]
+    m_hp, m_ev, m_base, m_epex = [], [], [], []
+    for m_idx in range(1, 13):
+        mask_m = months == m_idx
+        if not np.any(mask_m):
+            m_hp.append(np.nan)
+            m_ev.append(np.nan)
+            m_base.append(np.nan)
+            m_epex.append(np.nan)
+            continue
+        p_m = epex_arr[mask_m]
+        m_hp.append(_weighted_price_eur_kwh(hp_load_arr[mask_m], p_m) if np.any(hp_load_arr[mask_m] > 1e-6) else np.nan)
+        m_ev.append(_weighted_price_eur_kwh(ev_load_arr[mask_m], p_m) if np.any(ev_load_arr[mask_m] > 1e-6) else np.nan)
+        m_base.append(_weighted_price_eur_kwh(base_load_arr[mask_m], p_m))
+        m_epex.append(float(np.mean(p_m)) / 1000.0)
+
+    col_c_month, col_c_avg = st.columns([2, 1])
+
+    with col_c_month:
+        fig_cons_month = go.Figure()
+        if p_hp_kwh is not None:
+            fig_cons_month.add_trace(
+                go.Scatter(
+                    x=month_labels,
+                    y=m_hp,
+                    name="Warmtepomp [€/kWh]",
+                    mode="lines+markers",
+                    line=dict(color="#e45756", width=2.4),
+                )
+            )
+        if p_ev_kwh is not None:
+            fig_cons_month.add_trace(
+                go.Scatter(
+                    x=month_labels,
+                    y=m_ev,
+                    name="EV-laden [€/kWh]",
+                    mode="lines+markers",
+                    line=dict(color="#54a24b", width=2.4),
+                )
+            )
+        fig_cons_month.add_trace(
+            go.Scatter(
+                x=month_labels,
+                y=m_base,
+                name="Basisvraag [€/kWh]",
+                mode="lines+markers",
+                line=dict(color="#4c78a8", width=1.8, dash="dot"),
+            )
+        )
+        fig_cons_month.add_trace(
+            go.Scatter(
+                x=month_labels,
+                y=m_epex,
+                name="Gem. EPEX (ongewogen) [€/kWh]",
+                mode="lines",
+                line=dict(color="#555555", width=1.5, dash="dash"),
+            )
+        )
+        fig_cons_month.add_hline(y=0.0, line_dash="solid", line_color="gray", opacity=0.4)
+        fig_cons_month.update_layout(
+            title="Maandgemiddelde Kale Marktprijs per Verbruikstype (€/kWh)",
+            yaxis_title="Kale EPEX-prijs (€/kWh)",
+            legend=dict(orientation="h", y=-0.22),
+            hovermode="x unified",
+            height=410,
+        )
+        st.plotly_chart(fig_cons_month, width="stretch")
+
+    with col_c_avg:
+        avg_labels = ["Warmtepomp", "EV-laden", "Basisvraag", "Gem. EPEX"]
+        avg_vals = [
+            p_hp_kwh if p_hp_kwh is not None else 0.0,
+            p_ev_kwh if p_ev_kwh is not None else 0.0,
+            p_base_kwh if p_base_kwh is not None else 0.0,
+            p_epex_avg_kwh,
+        ]
+        avg_colors = ["#e45756", "#54a24b", "#4c78a8", "#666666"]
+        fig_cons_avg = go.Figure(
+            data=go.Bar(
+                x=avg_labels,
+                y=avg_vals,
+                marker_color=avg_colors,
+                text=[f"€ {v:.3f}" for v in avg_vals],
+                textposition="outside",
+            )
+        )
+        fig_cons_avg.update_layout(
+            title="Jaargemiddelde Kale Marktprijs (€/kWh)",
+            yaxis_title="Gewogen gemiddelde (€/kWh)",
+            height=410,
+            margin=dict(t=45, b=60),
+        )
+        st.plotly_chart(fig_cons_avg, width="stretch")
 
     # Dedicated view: Offshore Wind & Solar PV strictly during negative EPEX hours (EPEX < 0)
     st.markdown("#### 🔴 Wind op zee & Zon-PV tijdens Negatieve EPEX-uren (`EPEX < 0`)")

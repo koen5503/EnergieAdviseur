@@ -33,8 +33,11 @@ HP_ALL_ELECTRIC_SUPPLY_C: float = 35.0
 HP_HYBRID_SUPPLY_C: float = 50.0
 HP_HYBRID_BIVALENCE_TEMP_C: float = 0.0
 # Thermal heat loss coefficient per million dwelling-equivalents [GW_th / K]
-# (~0.14 kW_th/K per dwelling -> ~9,400 kWh_th/yr in NL, ~8.5-9.5 GW_el peak for 6.5 mln WP in Dunkelflaute)
+# (~0.14 kW_th/K per dwelling-eq -> ~9,400 kWh_th/yr space heating in NL)
 HP_UA_GW_TH_PER_K_PER_MLN: float = 0.14
+# Domestic / utility hot water (DHW / SWW) baseline electric load per million dwelling-equivalents [GW_el]
+# (~0.07 kW_el continuous -> ~610 kWh_el/yr per dwelling-eq; brings 9.0 mln eq in 2050 to ~32-34 TWh/yr incl. utility)
+HP_DHW_EL_GW_PER_MLN: float = 0.07
 
 # EV smart charging maximum power multiple relative to daily smart average
 EV_SMART_MAX_POWER_MULTIPLE: float = 3.0
@@ -121,6 +124,7 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "hp_fleet_millions": 0.0,
         "hp_hybrid_share": 0.50,
         "scarcity_threshold_gw": 14.5,
+        "price_floor_eur_mwh": -150.0,
     },
     2030: {
         "nl_wind_offshore_gw": 21.0,
@@ -132,9 +136,10 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "extra_industrial_gw": 2.5,
         "ev_fleet_twh": 10.0,
         "ev_smart_share": 0.35,
-        "hp_fleet_millions": 1.5,
+        "hp_fleet_millions": 2.0,
         "hp_hybrid_share": 0.45,
         "scarcity_threshold_gw": 18.5,
+        "price_floor_eur_mwh": -25.0,
     },
     2035: {
         "nl_wind_offshore_gw": 35.0,
@@ -146,9 +151,10 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "extra_industrial_gw": 5.0,
         "ev_fleet_twh": 20.0,
         "ev_smart_share": 0.50,
-        "hp_fleet_millions": 3.0,
+        "hp_fleet_millions": 4.2,
         "hp_hybrid_share": 0.35,
         "scarcity_threshold_gw": 23.0,
+        "price_floor_eur_mwh": -5.0,
     },
     2040: {
         "nl_wind_offshore_gw": 50.0,
@@ -160,9 +166,10 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "extra_industrial_gw": 7.5,
         "ev_fleet_twh": 28.0,
         "ev_smart_share": 0.60,
-        "hp_fleet_millions": 4.5,
+        "hp_fleet_millions": 6.2,
         "hp_hybrid_share": 0.25,
         "scarcity_threshold_gw": 28.0,
+        "price_floor_eur_mwh": -2.0,
     },
     2045: {
         "nl_wind_offshore_gw": 58.0,
@@ -174,9 +181,10 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "extra_industrial_gw": 9.5,
         "ev_fleet_twh": 33.0,
         "ev_smart_share": 0.65,
-        "hp_fleet_millions": 5.5,
+        "hp_fleet_millions": 7.6,
         "hp_hybrid_share": 0.15,
         "scarcity_threshold_gw": 32.5,
+        "price_floor_eur_mwh": -1.0,
     },
     2050: {
         "nl_wind_offshore_gw": 65.0,
@@ -188,9 +196,10 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "extra_industrial_gw": 11.5,
         "ev_fleet_twh": 36.0,
         "ev_smart_share": 0.70,
-        "hp_fleet_millions": 6.5,
+        "hp_fleet_millions": 9.0,
         "hp_hybrid_share": 0.10,
         "scarcity_threshold_gw": 37.0,
+        "price_floor_eur_mwh": 0.0,
     },
 }
 
@@ -202,6 +211,7 @@ _HALF_STEP_KEYS = {
     "ev_fleet_twh",
     "scarcity_threshold_gw",
 }
+_INT_STEP_KEYS = {"price_floor_eur_mwh"}
 _TWO_DECIMAL_KEYS = {"ev_smart_share", "hp_hybrid_share"}
 
 
@@ -223,6 +233,8 @@ def get_nl_year_defaults(year: int) -> dict[str, float]:
         raw = low_vals[k] + frac * (high_vals[k] - low_vals[k])
         if k in _HALF_STEP_KEYS:
             result[k] = round(raw * 2.0) / 2.0
+        elif k in _INT_STEP_KEYS:
+            result[k] = float(round(raw))
         elif k in _TWO_DECIMAL_KEYS:
             result[k] = round(raw, 2)
         else:
@@ -347,7 +359,10 @@ def _compute_hp_load_gw(
     p_el_hyb_per_mln = np.minimum(q_th_per_mln_gw / cop_hyb, p_el_hyb_cap_per_mln)
 
     ae_share = 1.0 - hp_hybrid_share
-    return hp_fleet_millions * (ae_share * p_el_ae_per_mln + hp_hybrid_share * p_el_hyb_per_mln)
+    space_heating_gw = hp_fleet_millions * (ae_share * p_el_ae_per_mln + hp_hybrid_share * p_el_hyb_per_mln)
+    # All-electric fleet also supplies domestic/utility hot water (SWW) year-round
+    dhw_gw = hp_fleet_millions * ae_share * HP_DHW_EL_GW_PER_MLN * diurnal
+    return space_heating_gw + dhw_gw
 
 
 def _ev_dumb_diurnal_profile(hour_of_day: np.ndarray) -> np.ndarray:

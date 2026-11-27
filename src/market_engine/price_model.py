@@ -284,21 +284,23 @@ def compute_epex_actual(
 
     base_price = np.where(l_eff < 0.0, p_surplus, p_plateau + p_scarcity)
 
-    # --- Thermal ramp-up penalty on positive d(L_eff)/dt [GW/h] ---
-    # Thermal power plants (CCGT/OCGT) face hourly ramp constraints, not 15-minute white wind noise.
+    # --- Thermal ramp-up penalty on positive d(L_thermal)/dt [GW/h] ---
+    # Only positive thermal generation L_thermal = max(0, L_eff) requires CCGT/OCGT ramping;
+    # a falling PV surplus (e.g. L_eff rising from -110 GW to -80 GW) involves zero thermal ramp.
     # For 15-minute series (n >= 8), compute the 1-hour ramp on a 1-hour (4-quarter) smoothed
-    # residual load to filter single-quarter synoptic wind noise while preserving true evening ramps.
+    # thermal load to filter single-quarter synoptic wind noise while preserving true evening ramps.
+    l_thermal = np.maximum(0.0, l_eff)
     ts_index = pd.DatetimeIndex(timestamps)
     d_rl_dt = np.zeros(n, dtype=float)
     if n > 1:
         step_hours = (ts_index[1:] - ts_index[:-1]).total_seconds().to_numpy(dtype=float) / 3600.0
         median_dt = float(np.median(step_hours))
         if n >= 8 and 0.0 < median_dt <= DT_HOURS * 1.25:
-            # 4-quarter (1-hour) trailing moving average -> 1-hour ramp [GW/h]
+            # 4-quarter (1-hour) trailing moving average -> 1-hour thermal ramp [GW/h]
             kernel = np.ones(4, dtype=float) / 4.0
-            l_smooth = np.convolve(l_eff, kernel, mode="full")[:n]
+            l_smooth = np.convolve(l_thermal, kernel, mode="full")[:n]
             for i in range(3):
-                l_smooth[i] = float(np.mean(l_eff[: i + 1]))
+                l_smooth[i] = float(np.mean(l_thermal[: i + 1]))
 
             dt_1h = (ts_index[4:] - ts_index[:-4]).total_seconds().to_numpy(dtype=float) / 3600.0
             valid_1h = (dt_1h > 0.0) & (dt_1h <= 1.5)
@@ -313,7 +315,7 @@ def compute_epex_actual(
             safe_dt = np.where(valid_step, step_hours, 1.0)
             d_rl_dt[1:] = np.where(
                 valid_step,
-                np.maximum(0.0, (l_eff[1:] - l_eff[:-1]) / safe_dt),
+                np.maximum(0.0, (l_thermal[1:] - l_thermal[:-1]) / safe_dt),
                 0.0,
             )
 

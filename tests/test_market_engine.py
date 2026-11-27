@@ -776,10 +776,12 @@ def test_nl_year_defaults_interpolation_and_2050_balance(weather_2030: pd.DataFr
 
     assert d2025["extra_industrial_gw"] == 0.0
     assert d2025["scarcity_threshold_gw"] == 14.5
+    assert d2025["price_floor_eur_mwh"] == -150.0
     assert d2050["extra_industrial_gw"] == 11.5
     assert d2050["ev_fleet_twh"] == 36.0
-    assert d2050["hp_fleet_millions"] == 6.5
+    assert d2050["hp_fleet_millions"] == 9.0
     assert d2050["scarcity_threshold_gw"] == 37.0
+    assert d2050["price_floor_eur_mwh"] == 0.0
 
     # Linear interpolation monotonicity between 2030 and 2035
     for key in (
@@ -789,10 +791,11 @@ def test_nl_year_defaults_interpolation_and_2050_balance(weather_2030: pd.DataFr
         "ev_fleet_twh",
         "hp_fleet_millions",
         "scarcity_threshold_gw",
+        "price_floor_eur_mwh",
     ):
         assert d2030[key] < d2032[key] < d2035[key]
 
-    # Full 2050 simulation with demand_config & scaled scarcity_threshold_gw
+    # Full 2050 simulation with demand_config, scaled scarcity_threshold_gw & modern 0 EUR/MWh floor
     cfg_2050 = _base_config(
         year=2050,
         nl_pv_gw=d2050["nl_pv_gw"],
@@ -804,7 +807,10 @@ def test_nl_year_defaults_interpolation_and_2050_balance(weather_2030: pd.DataFr
         forecast_noise_scale=0.0,
     )
     demand_2050 = build_demand_config_for_year(2050)
-    params_2050 = PriceModelParams(scarcity_threshold_gw=d2050["scarcity_threshold_gw"])
+    params_2050 = PriceModelParams(
+        scarcity_threshold_gw=d2050["scarcity_threshold_gw"],
+        price_floor_eur_mwh=d2050["price_floor_eur_mwh"],
+    )
 
     out_2050, rl_2050 = MarketEngine(
         cfg_2050,
@@ -814,6 +820,7 @@ def test_nl_year_defaults_interpolation_and_2050_balance(weather_2030: pd.DataFr
     ).simulate_detailed(weather_2030)
 
     assert len(out_2050) == len(weather_2030)
+    assert float(out_2050[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].min()) >= 0.0
     assert rl_2050.industrial_load_gw is not None
     assert rl_2050.ev_load_gw is not None
     assert rl_2050.hp_load_gw is not None
@@ -824,8 +831,21 @@ def test_nl_year_defaults_interpolation_and_2050_balance(weather_2030: pd.DataFr
     hp_twh = float(rl_2050.hp_load_gw.sum() * 0.25 / 1000.0)
     assert abs(ind_twh - 11.5 * 8.76) < 0.2
     assert abs(ev_twh - 36.0) < 0.1
-    assert 10.0 < hp_twh < 30.0
+    assert 25.0 < hp_twh < 42.0
     assert np.allclose(
         rl_2050.total_load_gw,
         rl_2050.base_load_gw + rl_2050.industrial_load_gw + rl_2050.ev_load_gw + rl_2050.hp_load_gw,
     )
+
+
+def test_no_thermal_ramp_penalty_during_falling_renewable_surplus() -> None:
+    """When residual load rises from -100 GW to -60 GW (still surplus), thermal ramp penalty must be zero."""
+    n = 16
+    ts = pd.date_range("2050-06-24 13:00", periods=n, freq="15min", tz="Europe/Amsterdam")
+    l_eff = np.linspace(-100.0, -60.0, n)  # +10 GW/h rise, but strictly in surplus (L_thermal == 0)
+    cfg = _base_config(year=2050, nl_pv_gw=135.0, grid_battery_gwh=0.0, grid_battery_gw=0.0)
+    params = PriceModelParams(price_floor_eur_mwh=-1.0)
+
+    epex = compute_epex_actual(l_eff, ts, cfg, params=params)
+    assert float(epex.max()) <= 0.0
+    assert np.allclose(epex, -1.0)
