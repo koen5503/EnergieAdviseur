@@ -849,3 +849,49 @@ def test_no_thermal_ramp_penalty_during_falling_renewable_surplus() -> None:
     epex = compute_epex_actual(l_eff, ts, cfg, params=params)
     assert float(epex.max()) <= 0.0
     assert np.allclose(epex, -1.0)
+
+
+def test_equilibrium_solver_finds_gas_breakeven_and_valid_economics(
+    weather_2030: pd.DataFrame,
+) -> None:
+    """solve_market_equilibrium reduces gas CCGT loss to ~0 via scarcity_threshold_gw and returns valid economics."""
+    from src.market_engine import (
+        LcoeParams,
+        build_demand_config_for_year,
+        get_nl_year_defaults,
+        solve_market_equilibrium,
+    )
+
+    d2030 = get_nl_year_defaults(2030)
+    cfg = _base_config(
+        year=2030,
+        nl_pv_gw=d2030["nl_pv_gw"],
+        nl_wind_gw=d2030["nl_wind_onshore_gw"] + d2030["nl_wind_offshore_gw"],
+        nl_wind_onshore_gw=d2030["nl_wind_onshore_gw"],
+        nl_wind_offshore_gw=d2030["nl_wind_offshore_gw"],
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+    params = PriceModelParams(
+        scarcity_threshold_gw=d2030["scarcity_threshold_gw"],
+        price_floor_eur_mwh=d2030["price_floor_eur_mwh"],
+    )
+    res = solve_market_equilibrium(
+        weather_df=weather_2030,
+        base_config=cfg,
+        base_params=params,
+        lcoe=LcoeParams(),
+        demand_config=build_demand_config_for_year(2030),
+        objective="boiteux",
+        free_vars=["nl_pv_gw", "scarcity_threshold_gw"],
+        max_evals=25,
+        verify_endogenous_bess=False,
+    )
+
+    assert res.iterations > 0
+    assert res.economics.total_system_cost_beur > 0.0
+    gas_player = next(p for p in res.economics.players if p.name.startswith("Gas"))
+    assert gas_player.margin_eur_mwh is not None
+    # Gas CCGT is polished right to break-even (within +/- 5 EUR/MWh)
+    assert abs(gas_player.margin_eur_mwh) < 5.0

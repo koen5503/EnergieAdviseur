@@ -31,12 +31,14 @@ import streamlit as st
 from src.market_engine import (
     NL_PROJECTION_ANCHORS,
     DemandScenarioConfig,
+    LcoeParams,
     MarketEngine,
     PriceModelParams,
     calibrate_price_model,
     compute_epex_actual,
     gather_and_groom_calibration_data,
     get_nl_year_defaults,
+    solve_market_equilibrium,
 )
 from src.market_engine.calibrator import _FIT_SPEC, _extract_calibration_series
 from src.market_engine.data_gatherer import load_local_env
@@ -123,8 +125,74 @@ with st.expander("📊 NL Capaciteit-, Vraag- & Schaarsteschattingen 2025–2050
     )
 
 # ---------------------------------------------------------------------------
-# Sidebar: WP1 Market Scenario Configuration
+# Sidebar: WP1 Market Scenario Configuration & Saved Scenarios
 # ---------------------------------------------------------------------------
+_SCENARIOS_FILE = Path(_REPO_ROOT) / "data" / "saved_scenarios.json"
+_BESS_MODE_OPTIONS = [
+    "Optie 1: Commerciële arbitrage (Price-Maker)",
+    "Optie 2: Systeemoptimum (Concurrerende markt)",
+]
+_CFG_EXTRA_DEFAULTS: dict[str, object] = {
+    "cfg_de_wind_gw": 95.0,
+    "cfg_bess_mode_label": _BESS_MODE_OPTIONS[0],
+    "cfg_electrolyzer_wtp": 30.0,
+    "cfg_ttf_gas": 35.0,
+    "cfg_co2_price": 85.0,
+    "cfg_forecast_noise": 0.05,
+}
+for _k, _v in _CFG_EXTRA_DEFAULTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
+
+_SCENARIO_KEYS: list[str] = [
+    "cfg_target_year",
+    "cfg_nl_pv_gw",
+    "cfg_nl_wind_onshore_gw",
+    "cfg_nl_wind_offshore_gw",
+    "cfg_de_wind_gw",
+    "cfg_grid_battery_gwh",
+    "cfg_grid_battery_gw",
+    "cfg_bess_mode_label",
+    "cfg_electrolyzer_gw",
+    "cfg_electrolyzer_wtp",
+    "cfg_extra_industrial_gw",
+    "cfg_ev_fleet_twh",
+    "cfg_ev_smart_share",
+    "cfg_hp_fleet_millions",
+    "cfg_hp_hybrid_share",
+    "cfg_ttf_gas",
+    "cfg_co2_price",
+    "cfg_scarcity_threshold_gw",
+    "cfg_price_floor_eur_mwh",
+    "cfg_forecast_noise",
+]
+
+
+def _load_saved_scenarios() -> dict[str, dict]:
+    if not _SCENARIOS_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(_SCENARIOS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_saved_scenarios(scenarios: dict[str, dict]) -> None:
+    _SCENARIOS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _SCENARIOS_FILE.write_text(json.dumps(scenarios, indent=2), encoding="utf-8")
+
+
+def _apply_saved_scenario(scenario_name: str) -> None:
+    scenarios = _load_saved_scenarios()
+    payload = scenarios.get(scenario_name)
+    if not isinstance(payload, dict):
+        return
+    for key, val in payload.items():
+        if key.startswith(("cfg_", "lcoe_")):
+            st.session_state[key] = val
+
+
 st.sidebar.header("⚙️ Marktscenario (WP1)")
 target_year = int(
     st.sidebar.number_input(
@@ -142,22 +210,63 @@ st.sidebar.button(
     help="Zet opwek, batterij en elektrolyser terug naar de standaard schatting voor het gekozen jaar.",
 )
 
+with st.sidebar.expander("💾 Scenario's opslaan / laden", expanded=False):
+    saved_scenarios = _load_saved_scenarios()
+    scen_name = st.text_input(
+        "Naam voor scenario",
+        value=f"Evenwicht {target_year}",
+        key="scenario_save_name",
+    )
+    if st.button("💾 Opslaan", key="btn_save_scenario"):
+        clean_name = scen_name.strip()
+        if clean_name:
+            snapshot: dict[str, object] = {
+                k: st.session_state[k] for k in _SCENARIO_KEYS if k in st.session_state
+            }
+            for k, v in st.session_state.items():
+                if k.startswith("lcoe_"):
+                    snapshot[k] = v
+            saved_scenarios[clean_name] = snapshot
+            _write_saved_scenarios(saved_scenarios)
+            st.success(f"Scenario '{clean_name}' opgeslagen.")
+            st.rerun()
+        else:
+            st.warning("Vul een naam in.")
+
+    if saved_scenarios:
+        chosen_scen = st.selectbox(
+            "Opgeslagen scenario's",
+            sorted(saved_scenarios.keys()),
+            key="scenario_load_select",
+        )
+        b_load, b_del = st.columns(2)
+        b_load.button(
+            "📂 Laden",
+            key="btn_load_scenario",
+            on_click=_apply_saved_scenario,
+            args=(chosen_scen,),
+        )
+        if b_del.button("🗑️ Wis", key="btn_del_scenario"):
+            saved_scenarios.pop(chosen_scen, None)
+            _write_saved_scenarios(saved_scenarios)
+            st.rerun()
+    else:
+        st.caption("Nog geen scenario's opgeslagen (`data/saved_scenarios.json`).")
+
 st.sidebar.subheader("Hernieuwbare Opwek")
 nl_pv_gw = st.sidebar.slider("NL Zon-PV [GW]", 5.0, 200.0, step=0.5, key="cfg_nl_pv_gw")
 nl_wind_onshore_gw = st.sidebar.slider("NL Wind op land [GW]", 0.0, 25.0, step=0.1, key="cfg_nl_wind_onshore_gw")
 nl_wind_offshore_gw = st.sidebar.slider("NL Wind op zee [GW]", 0.0, 80.0, step=0.1, key="cfg_nl_wind_offshore_gw")
 nl_wind_gw = nl_wind_onshore_gw + nl_wind_offshore_gw
-de_wind_gw = st.sidebar.slider("DE Wind (interconnectie) [GW]", 20.0, 160.0, 95.0, step=5.0)
+de_wind_gw = st.sidebar.slider("DE Wind (interconnectie) [GW]", 20.0, 160.0, step=5.0, key="cfg_de_wind_gw")
 
 st.sidebar.subheader("Virtuele Markt-Batterij (Grid BESS)")
 grid_battery_gwh = st.sidebar.slider("Batterijcapaciteit [GWh]", 0.0, 300.0, step=0.5, key="cfg_grid_battery_gwh")
 grid_battery_gw = st.sidebar.slider("Batterijvermogen [GW]", 0.0, 150.0, step=0.5, key="cfg_grid_battery_gw")
 bess_mode_label = st.sidebar.radio(
     "BESS Optimalisatiedoel (36u rolling, L-BFGS-B)",
-    [
-        "Optie 1: Commerciële arbitrage (Price-Maker)",
-        "Optie 2: Systeemoptimum (Concurrerende markt)",
-    ],
+    _BESS_MODE_OPTIONS,
+    key="cfg_bess_mode_label",
     help=(
         "Optie 1 maximaliseert commerciële arbitragewinst incl. eigen prijsimpact. "
         "Optie 2 minimaliseert de maatschappelijke/systeemkosten (competitief evenwicht)."
@@ -167,7 +276,7 @@ bess_mode = "commercial" if bess_mode_label.startswith("Optie 1") else "welfare"
 
 st.sidebar.subheader("💧 Elektrolysers (Power-to-H₂)")
 electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 100.0, step=0.1, key="cfg_electrolyzer_gw")
-electrolyzer_wtp = st.sidebar.slider("Willingness-to-Pay (WTP) [EUR/MWh]", 0.0, 80.0, 30.0, step=5.0)
+electrolyzer_wtp = st.sidebar.slider("Willingness-to-Pay (WTP) [EUR/MWh]", 0.0, 80.0, step=5.0, key="cfg_electrolyzer_wtp")
 
 st.sidebar.subheader("⚡ Elektrificatie & Vraag (2025–2050)")
 extra_industrial_gw = st.sidebar.slider(
@@ -214,15 +323,15 @@ ttf_gas = st.sidebar.slider(
     "TTF Aardgas- / H₂-brandstofprijs [EUR/MWh_th]",
     15.0,
     240.0,
-    35.0,
     step=1.0,
+    key="cfg_ttf_gas",
     help="Brandstofprijs voor regelbare centrales (CCGT / H₂-turbine). Ter referentie: 240 €/MWh_th ≈ € 8 /kg H₂ (LHV 33,3 kWh/kg).",
 )
-co2_price = st.sidebar.slider("EU ETS CO₂-prijs [EUR/tCO₂]", 20.0, 200.0, 85.0, step=5.0)
+co2_price = st.sidebar.slider("EU ETS CO₂-prijs [EUR/tCO₂]", 20.0, 200.0, step=5.0, key="cfg_co2_price")
 scarcity_threshold_gw = st.sidebar.slider(
     "Schaarstedrempel [GW]",
     10.0,
-    50.0,
+    55.0,
     step=0.5,
     key="cfg_scarcity_threshold_gw",
     help="Effectieve restvraag waarbij schaarsteprijsvorming inzet (schaalt mee met jaarlijkse vraag/opwekcapaciteit).",
@@ -238,7 +347,7 @@ price_floor_eur_mwh = st.sidebar.slider(
         "beperken negatieve prijzen richting 0 €/MWh (2025: -150 -> 2030: -25 -> 2050: 0 €/MWh)."
     ),
 )
-forecast_noise = st.sidebar.slider("Day-Ahead Forecast-ruis schaal", 0.0, 0.25, 0.05, step=0.01)
+forecast_noise = st.sidebar.slider("Day-Ahead Forecast-ruis schaal", 0.0, 0.25, step=0.01, key="cfg_forecast_noise")
 
 _CALIBRATION_FILE = Path(_REPO_ROOT) / "data" / "calibrated_params.json"
 
@@ -628,13 +737,14 @@ with st.expander("💶 Uitsplitsing Positieve vs. Negatieve Opbrengst per Bron (
 # ---------------------------------------------------------------------------
 # Interactive Visualization Tabs
 # ---------------------------------------------------------------------------
-tab_dunkel, tab_spring, tab_custom, tab_curve, tab_lcoe, tab_calibrate, tab_weather = st.tabs(
+tab_dunkel, tab_spring, tab_custom, tab_curve, tab_lcoe, tab_eq, tab_calibrate, tab_weather = st.tabs(
     [
         "❄️ Dunkelflaute (15–21 jan)",
         "☀️ Zonnige Mei-week (8–14 mei)",
         "📅 Vrije Periode",
         "📊 Merit-Order S-Curve & Jaaranalyse",
         "💶 LCOE / LCOS / LCOH",
+        "⚖️ Marktevenwicht Solver",
         "🎯 Kalibratie (ENTSO-E CSV)",
         "🇳🇱 Weer & Belasting",
     ]
@@ -1742,6 +1852,196 @@ with tab_lcoe:
         legend=dict(orientation="h", y=-0.22),
     )
     st.plotly_chart(fig_lcoe, width="stretch")
+
+with tab_eq:
+    st.markdown(
+        """
+        ### ⚖️ Automatische Marktevenwicht-Solver (Boiteux / Laagste Prijs / Systeemoptimum)
+        Zoekt automatisch naar de optimale opgestelde capaciteiten (`GW` / `GWh`) en `Schaarstedrempel [GW]`
+        op basis van de ingestelde **LCOE / LCOS / LCOH-parameters** (uit tabblad `💶`) en het huidige vraagscenario.
+        """
+    )
+
+    eq_obj_map = {
+        "Boiteux Marktevenwicht (alle actieve spelers winst ≈ 0)": "boiteux",
+        "Laagste gewogen stroomprijs (onder voorwaarde: verlies = 0 voor alle spelers)": "min_price_breakeven",
+        "Laagste totale systeemkosten (CAPEX + OPEX + brandstof + CO₂)": "min_system_cost",
+    }
+    eq_obj_label = st.radio(
+        "Optimalisatiedoel",
+        list(eq_obj_map.keys()),
+        key="eq_objective_label",
+    )
+    eq_objective = eq_obj_map[eq_obj_label]
+
+    st.markdown("**Vrije variabelen voor de solver** (niet aangevinkt = blijft op huidige sidebar-waarde):")
+    v1, v2, v3, v4 = st.columns(4)
+    opt_pv = v1.checkbox("NL Zon-PV [GW]", value=True, key="eq_opt_pv")
+    opt_woff = v1.checkbox("NL Wind op zee [GW]", value=True, key="eq_opt_woff")
+    opt_won = v2.checkbox("NL Wind op land [GW]", value=True, key="eq_opt_won")
+    opt_bess_gw = v2.checkbox("Batterijvermogen [GW]", value=True, key="eq_opt_bess_gw")
+    opt_bess_gwh = v3.checkbox("Batterijcapaciteit [GWh]", value=True, key="eq_opt_bess_gwh")
+    opt_scarc = v3.checkbox("Schaarstedrempel [GW]", value=True, key="eq_opt_scarc")
+    opt_elec = v4.checkbox("Elektrolyser [GW]", value=False, key="eq_opt_elec")
+    eq_target_h2 = v4.number_input("Doelprijs H₂ [€/kg]", 1.0, 15.0, 5.0, step=0.5, key="eq_target_h2")
+
+    s1, s2 = st.columns(2)
+    eq_max_evals = int(s1.slider("Max. solver-evaluaties (hoger = nauwkeuriger)", 30, 150, 75, step=5, key="eq_max_evals"))
+    eq_verify_bess = s2.checkbox(
+        "Eindverificatie met exacte 36u L-BFGS-B batterij (aanbevolen, +4 sec)",
+        value=True,
+        key="eq_verify_bess",
+    )
+
+    free_vars: list[str] = []
+    if opt_pv:
+        free_vars.append("nl_pv_gw")
+    if opt_woff:
+        free_vars.append("nl_wind_offshore_gw")
+    if opt_won:
+        free_vars.append("nl_wind_onshore_gw")
+    if opt_bess_gw:
+        free_vars.append("grid_battery_gw")
+    if opt_bess_gwh:
+        free_vars.append("grid_battery_gwh")
+    if opt_elec:
+        free_vars.append("electrolyzer_gw")
+    if opt_scarc:
+        free_vars.append("scarcity_threshold_gw")
+
+    if st.button("🚀 Zoek Marktevenwicht", type="primary", key="btn_run_eq_solver"):
+        if not free_vars:
+            st.warning("Vink minimaal één vrije variabele aan.")
+        else:
+            lcoe_params = LcoeParams(
+                wacc=float(st.session_state.get("lcoe_wacc", 6.0)) / 100.0,
+                pv_capex_eur_kw=float(st.session_state.get("lcoe_pv_capex", 650.0)),
+                pv_opex_eur_kw_yr=float(st.session_state.get("lcoe_pv_opex", 12.0)),
+                pv_life_yr=int(st.session_state.get("lcoe_pv_life", 25)),
+                woff_capex_eur_kw=float(st.session_state.get("lcoe_woff_capex", 2400.0)),
+                woff_opex_eur_kw_yr=float(st.session_state.get("lcoe_woff_opex", 65.0)),
+                woff_life_yr=int(st.session_state.get("lcoe_woff_life", 25)),
+                won_capex_eur_kw=float(st.session_state.get("lcoe_won_capex", 1400.0)),
+                won_opex_eur_kw_yr=float(st.session_state.get("lcoe_won_opex", 35.0)),
+                won_life_yr=int(st.session_state.get("lcoe_won_life", 25)),
+                gas_capex_eur_kw=float(st.session_state.get("lcoe_gas_capex", 950.0)),
+                gas_opex_fix_eur_kw_yr=float(st.session_state.get("lcoe_gas_opex_fix", 25.0)),
+                gas_opex_var_eur_mwh=float(st.session_state.get("lcoe_gas_opex_var", 3.0)),
+                gas_eff=float(st.session_state.get("lcoe_gas_eff", 58.0)) / 100.0,
+                gas_life_yr=int(st.session_state.get("lcoe_gas_life", 25)),
+                bess_capex_eur_kwh=float(st.session_state.get("lcoe_bess_capex_e", 200.0)),
+                bess_capex_eur_kw=float(st.session_state.get("lcoe_bess_capex_p", 150.0)),
+                bess_opex_eur_kw_yr=float(st.session_state.get("lcoe_bess_opex", 10.0)),
+                bess_life_yr=int(st.session_state.get("lcoe_bess_life", 15)),
+                elec_capex_eur_kw=float(st.session_state.get("lcoe_elec_capex", 1400.0)),
+                elec_opex_eur_kw_yr=float(st.session_state.get("lcoe_elec_opex", 40.0)),
+                elec_eff=float(st.session_state.get("lcoe_elec_eff", 65.0)) / 100.0,
+                elec_life_yr=int(st.session_state.get("lcoe_elec_life", 15)),
+                target_h2_eur_kg=float(eq_target_h2),
+            )
+            eq_base_cfg = MarketScenarioConfig(
+                year=target_year,
+                nl_pv_gw=nl_pv_gw,
+                nl_wind_gw=nl_wind_onshore_gw + nl_wind_offshore_gw,
+                nl_wind_onshore_gw=nl_wind_onshore_gw,
+                nl_wind_offshore_gw=nl_wind_offshore_gw,
+                de_wind_gw=de_wind_gw,
+                grid_battery_gwh=grid_battery_gwh,
+                grid_battery_gw=grid_battery_gw,
+                ttf_gas_eur_mwh=ttf_gas,
+                co2_eur_ton=co2_price,
+                forecast_noise_scale=forecast_noise,
+            )
+            eq_demand_cfg = DemandScenarioConfig(
+                extra_industrial_gw=extra_industrial_gw,
+                ev_fleet_twh=ev_fleet_twh,
+                ev_smart_share=ev_smart_share,
+                hp_fleet_millions=hp_fleet_millions,
+                hp_hybrid_share=hp_hybrid_share,
+            )
+            eq_params = PriceModelParams.model_validate_json(active_params_json)
+            weather_eq = load_cached_weather(target_year)
+
+            with st.spinner("Optimaliseren van marktevenwicht over 35.040 kwartieren..."):
+                eq_res = solve_market_equilibrium(
+                    weather_df=weather_eq,
+                    base_config=eq_base_cfg,
+                    base_params=eq_params,
+                    lcoe=lcoe_params,
+                    demand_config=eq_demand_cfg,
+                    bess_mode=bess_mode,
+                    electrolyzer_gw=electrolyzer_gw,
+                    electrolyzer_wtp_eur_mwh=electrolyzer_wtp,
+                    objective=eq_objective,
+                    free_vars=free_vars,
+                    max_evals=eq_max_evals,
+                    verify_endogenous_bess=eq_verify_bess,
+                )
+            st.session_state["eq_last_result"] = eq_res
+
+    eq_res = st.session_state.get("eq_last_result")
+    if eq_res is not None:
+        econ = eq_res.economics
+        bv = eq_res.best_values
+        st.success(
+            f"Oplossing gevonden in {eq_res.iterations} evaluaties "
+            f"(max |marge|: € {econ.max_abs_margin_eur_mwh:.1f}/MWh, kleinste marge: € {econ.min_margin_eur_mwh:+.1f}/MWh)."
+        )
+
+        ek1, ek2, ek3, ek4, ek5 = st.columns(5)
+        ek1.metric("Gem. EPEX", f"€ {econ.avg_epex_eur_mwh:.1f} /MWh")
+        ek2.metric("Gewogen verbruiksprijs", f"€ {econ.weighted_load_price_eur_mwh / 1000.0:.3f} /kWh")
+        ek3.metric("Totale systeemkosten", f"€ {econ.total_system_cost_beur:.2f} mld/jr")
+        ek4.metric("Gas-piek / Schaarstedrempel", f"{econ.gas_peak_gw:.1f} / {bv['scarcity_threshold_gw']:.1f} GW")
+        ek5.metric("Max |marge|", f"€ {econ.max_abs_margin_eur_mwh:.1f} /MWh")
+
+        def _apply_eq_solution(vals: dict[str, float]) -> None:
+            st.session_state["cfg_nl_pv_gw"] = float(vals["nl_pv_gw"])
+            st.session_state["cfg_nl_wind_offshore_gw"] = float(vals["nl_wind_offshore_gw"])
+            st.session_state["cfg_nl_wind_onshore_gw"] = float(vals["nl_wind_onshore_gw"])
+            st.session_state["cfg_grid_battery_gw"] = float(vals["grid_battery_gw"])
+            st.session_state["cfg_grid_battery_gwh"] = float(vals["grid_battery_gwh"])
+            st.session_state["cfg_electrolyzer_gw"] = float(vals["electrolyzer_gw"])
+            st.session_state["cfg_scarcity_threshold_gw"] = float(vals["scarcity_threshold_gw"])
+
+        st.button(
+            "✅ Pas deze oplossing toe op het dashboard",
+            on_click=_apply_eq_solution,
+            args=(bv,),
+            key="btn_apply_eq_solution",
+        )
+
+        c_cap, c_eco = st.columns([1, 2])
+        with c_cap:
+            cap_rows = [
+                {"Parameter": "NL Zon-PV [GW]", "Huidig": nl_pv_gw, "Optimaal": bv["nl_pv_gw"]},
+                {"Parameter": "NL Wind op zee [GW]", "Huidig": nl_wind_offshore_gw, "Optimaal": bv["nl_wind_offshore_gw"]},
+                {"Parameter": "NL Wind op land [GW]", "Huidig": nl_wind_onshore_gw, "Optimaal": bv["nl_wind_onshore_gw"]},
+                {"Parameter": "Batterijvermogen [GW]", "Huidig": grid_battery_gw, "Optimaal": bv["grid_battery_gw"]},
+                {"Parameter": "Batterijcapaciteit [GWh]", "Huidig": grid_battery_gwh, "Optimaal": bv["grid_battery_gwh"]},
+                {"Parameter": "Elektrolyser [GW]", "Huidig": electrolyzer_gw, "Optimaal": bv["electrolyzer_gw"]},
+                {"Parameter": "Schaarstedrempel [GW]", "Huidig": scarcity_threshold_gw, "Optimaal": bv["scarcity_threshold_gw"]},
+            ]
+            st.markdown("##### Gevonden capaciteiten")
+            st.dataframe(pd.DataFrame(cap_rows), hide_index=True, width="stretch")
+
+        with c_eco:
+            eco_rows = []
+            for pl in econ.players:
+                eco_rows.append(
+                    {
+                        "Speler": pl.name,
+                        "Cap [GW]": round(pl.capacity_gw, 1),
+                        "Energie [TWh]": round(pl.energy_twh, 1),
+                        "FLH [u]": round(pl.flh, 0),
+                        "LCOE [€/MWh]": f"€ {pl.lcoe_eur_mwh:.1f}" if pl.lcoe_eur_mwh is not None else "—",
+                        "Capture [€/MWh]": f"€ {pl.capture_eur_mwh:.1f}" if pl.capture_eur_mwh is not None else "—",
+                        "Marge [€/MWh]": f"{pl.margin_eur_mwh:+.1f}" if pl.margin_eur_mwh is not None else "—",
+                        "Jaarwinst [M€]": round(pl.annual_profit_meur, 0),
+                    }
+                )
+            st.markdown("##### Economische balans per speler")
+            st.dataframe(pd.DataFrame(eco_rows), hide_index=True, width="stretch")
 
 with tab_calibrate:
     load_local_env()

@@ -21,6 +21,15 @@ from src.market_engine.demand_model import (
     get_nl_year_defaults,
 )
 from src.market_engine.engine import MarketEngine
+from src.market_engine.equilibrium import (
+    EquilibriumObjective,
+    EquilibriumResult,
+    LcoeParams,
+    PlayerEconomics,
+    SystemEconomics,
+    evaluate_system_economics,
+    solve_market_equilibrium,
+)
 from src.market_engine.price_model import (
     PriceModelParams,
     base_scurve_price_scalar,
@@ -45,11 +54,16 @@ __all__ = [
     "DemandBreakdown",
     "DemandScenarioConfig",
     "EntsoeClient",
+    "EquilibriumObjective",
+    "EquilibriumResult",
+    "LcoeParams",
     "MarketEngine",
     "NL_PROJECTION_ANCHORS",
     "NedClient",
+    "PlayerEconomics",
     "PriceModelParams",
     "ResidualLoadResult",
+    "SystemEconomics",
     "TtfClient",
     "base_scurve_price_scalar",
     "build_demand_config_for_year",
@@ -61,10 +75,12 @@ __all__ = [
     "dispatch_electrolyzers",
     "dispatch_virtual_grid_battery",
     "enrich_csv_with_ttf",
+    "evaluate_system_economics",
     "gather_and_groom_calibration_data",
     "generate_epex_forecast",
     "get_nl_year_defaults",
     "groom_calibration_dataset",
     "optimize_bess_rolling_horizon",
+    "solve_market_equilibrium",
     "solve_residual_load_for_price",
 ]
