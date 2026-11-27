@@ -895,3 +895,48 @@ def test_equilibrium_solver_finds_gas_breakeven_and_valid_economics(
     assert gas_player.margin_eur_mwh is not None
     # Gas CCGT is polished right to break-even (within +/- 5 EUR/MWh)
     assert abs(gas_player.margin_eur_mwh) < 5.0
+
+
+def test_equilibrium_solver_autarkic_h2_mode(weather_2030: pd.DataFrame) -> None:
+    """Autarkic H2 solver enforces zero CO2, endogenous H2 fuel price, and >=100% H2 coverage after storage loss."""
+    from src.market_engine import (
+        LcoeParams,
+        build_demand_config_for_year,
+        get_nl_year_defaults,
+        solve_market_equilibrium,
+    )
+
+    d2050 = get_nl_year_defaults(2050)
+    cfg = _base_config(
+        year=2050,
+        nl_pv_gw=d2050["nl_pv_gw"],
+        nl_wind_gw=d2050["nl_wind_onshore_gw"] + d2050["nl_wind_offshore_gw"],
+        nl_wind_onshore_gw=d2050["nl_wind_onshore_gw"],
+        nl_wind_offshore_gw=d2050["nl_wind_offshore_gw"],
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+    params = PriceModelParams(
+        scarcity_threshold_gw=d2050["scarcity_threshold_gw"],
+        price_floor_eur_mwh=d2050["price_floor_eur_mwh"],
+    )
+    res = solve_market_equilibrium(
+        weather_df=weather_2030,
+        base_config=cfg,
+        base_params=params,
+        lcoe=LcoeParams(),
+        demand_config=build_demand_config_for_year(2050),
+        electrolyzer_gw=40.0,
+        objective="min_price_breakeven",
+        free_vars=["electrolyzer_gw", "scarcity_threshold_gw"],
+        max_evals=25,
+        verify_endogenous_bess=False,
+        autarkic_h2=True,
+        h2_storage_loss_pct=0.15,
+    )
+
+    assert res.best_values["co2_eur_ton"] == 0.0
+    assert res.economics.h2_fuel_price_eur_mwh is not None and res.economics.h2_fuel_price_eur_mwh > 30.0
+    assert abs(res.economics.h2_usable_twh - res.economics.h2_produced_twh * 0.85) < 1e-6
+    assert res.economics.h2_coverage_pct >= 99.0

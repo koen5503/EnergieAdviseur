@@ -139,6 +139,8 @@ _CFG_EXTRA_DEFAULTS: dict[str, object] = {
     "cfg_ttf_gas": 35.0,
     "cfg_co2_price": 85.0,
     "cfg_forecast_noise": 0.05,
+    "cfg_autarkic_h2": False,
+    "cfg_h2_storage_loss_pct": 10.0,
 }
 for _k, _v in _CFG_EXTRA_DEFAULTS.items():
     if _k not in st.session_state:
@@ -155,6 +157,8 @@ _SCENARIO_KEYS: list[str] = [
     "cfg_bess_mode_label",
     "cfg_electrolyzer_gw",
     "cfg_electrolyzer_wtp",
+    "cfg_autarkic_h2",
+    "cfg_h2_storage_loss_pct",
     "cfg_extra_industrial_gw",
     "cfg_ev_fleet_twh",
     "cfg_ev_smart_share",
@@ -274,9 +278,25 @@ bess_mode_label = st.sidebar.radio(
 )
 bess_mode = "commercial" if bess_mode_label.startswith("Optie 1") else "welfare"
 
-st.sidebar.subheader("💧 Elektrolysers (Power-to-H₂)")
+st.sidebar.subheader("💧 Elektrolysers & H₂-opslag")
 electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 100.0, step=0.1, key="cfg_electrolyzer_gw")
 electrolyzer_wtp = st.sidebar.slider("Willingness-to-Pay (WTP) [EUR/MWh]", 0.0, 80.0, step=5.0, key="cfg_electrolyzer_wtp")
+autarkic_h2 = st.sidebar.checkbox(
+    "🔋 Autarkisch H₂-systeem (eigen H₂ i.p.v. TTF gas)",
+    key="cfg_autarkic_h2",
+    help=(
+        "Gebruikt eigen opgewekte groene H₂ (CO₂ = 0) opgeslagen in lege gasvelden i.p.v. geïmporteerd aardgas. "
+        "Toont H₂-dekkingsgraad en laat de Marktevenwicht-solver automatisch ≥100% H₂-zelfvoorziening afdwingen."
+    ),
+)
+h2_storage_loss_pct = st.sidebar.slider(
+    "H₂-opslagverlies lege gasvelden [%]",
+    0.0,
+    30.0,
+    step=1.0,
+    key="cfg_h2_storage_loss_pct",
+    help="Verliespercentage bij compressie en opslag/terugwinning van waterstof in lege gasvelden of zoutcavernes.",
+)
 
 st.sidebar.subheader("⚡ Elektrificatie & Vraag (2025–2050)")
 extra_industrial_gw = st.sidebar.slider(
@@ -322,12 +342,15 @@ st.sidebar.subheader("Brandstof, CO₂, Schaarste & Forecast")
 ttf_gas = st.sidebar.slider(
     "TTF Aardgas- / H₂-brandstofprijs [EUR/MWh_th]",
     15.0,
-    240.0,
+    350.0,
     step=1.0,
     key="cfg_ttf_gas",
     help="Brandstofprijs voor regelbare centrales (CCGT / H₂-turbine). Ter referentie: 240 €/MWh_th ≈ € 8 /kg H₂ (LHV 33,3 kWh/kg).",
 )
-co2_price = st.sidebar.slider("EU ETS CO₂-prijs [EUR/tCO₂]", 20.0, 200.0, step=5.0, key="cfg_co2_price")
+co2_price_slider = st.sidebar.slider("EU ETS CO₂-prijs [EUR/tCO₂]", 0.0, 200.0, step=5.0, key="cfg_co2_price")
+co2_price = 0.0 if autarkic_h2 else co2_price_slider
+if autarkic_h2:
+    st.sidebar.caption("🌿 Autarkische H₂-modus actief: CO₂-kosten centrale = **€ 0 /tCO₂**.")
 scarcity_threshold_gw = st.sidebar.slider(
     "Schaarstedrempel [GW]",
     10.0,
@@ -683,6 +706,26 @@ c4.metric(
     f"€ {p_epex_avg_kwh:.3f} /kWh",
     help="Tijdsgemiddelde (ongewogen) kale EPEX-spotprijs over het hele jaar.",
 )
+
+if autarkic_h2:
+    _elec_eff_live = float(st.session_state.get("lcoe_elec_eff", 65.0)) / 100.0
+    _ccgt_eff_live = float(st.session_state.get("lcoe_gas_eff", 58.0)) / 100.0
+    _h2_prod_twh = (elec_gwh / 1000.0) * _elec_eff_live
+    _h2_usable_twh = _h2_prod_twh * max(0.1, 1.0 - h2_storage_loss_pct / 100.0)
+    _h2_need_twh = fossil_twh / _ccgt_eff_live if _ccgt_eff_live > 1e-6 else 0.0
+    _h2_cov_pct = (100.0 * _h2_usable_twh / _h2_need_twh) if _h2_need_twh > 1e-6 else 100.0
+    if _h2_cov_pct >= 99.5:
+        st.success(
+            f"🔋 **Autarkisch H₂-systeem: {_h2_cov_pct:.0f}% zelfvoorzienend** — "
+            f"H₂ bruikbaar na {h2_storage_loss_pct:.0f}% opslagverlies: **{_h2_usable_twh:.1f} TWh_H2** "
+            f"(bruto {_h2_prod_twh:.1f} TWh_H2) vs. benodigd voor H₂-centrales: **{_h2_need_twh:.1f} TWh_H2** (CO₂ = 0)."
+        )
+    else:
+        st.warning(
+            f"🔋 **Autarkisch H₂-systeem: {_h2_cov_pct:.0f}% dekking (tekort van {_h2_need_twh - _h2_usable_twh:.1f} TWh_H2)** — "
+            f"H₂ bruikbaar na {h2_storage_loss_pct:.0f}% opslagverlies: **{_h2_usable_twh:.1f} TWh_H2** vs. benodigd: **{_h2_need_twh:.1f} TWh_H2**. "
+            f"Verhoog elektrolyser/opwek of gebruik tabblad **⚖️ Marktevenwicht Solver**."
+        )
 
 # Detailed breakdown: Positive vs. Negative EPEX hours (Energy [TWh], Avg Price [EUR/kWh], Cashflow [M€])
 with st.expander("💶 Uitsplitsing Positieve vs. Negatieve Opbrengst per Bron (Jaaroverzicht)", expanded=True):
@@ -1885,10 +1928,16 @@ with tab_eq:
     opt_elec = v4.checkbox("Elektrolyser [GW]", value=False, key="eq_opt_elec")
     eq_target_h2 = v4.number_input("Doelprijs H₂ [€/kg]", 1.0, 15.0, 5.0, step=0.5, key="eq_target_h2")
 
-    s1, s2 = st.columns(2)
-    eq_max_evals = int(s1.slider("Max. solver-evaluaties (hoger = nauwkeuriger)", 30, 150, 75, step=5, key="eq_max_evals"))
-    eq_verify_bess = s2.checkbox(
-        "Eindverificatie met exacte 36u L-BFGS-B batterij (aanbevolen, +4 sec)",
+    s1, s2, s3 = st.columns(3)
+    eq_autarkic_h2 = s1.checkbox(
+        "🔋 Autarkisch op eigen H₂ (dekking ≥ 100%, CO₂ = 0)",
+        value=bool(autarkic_h2),
+        key="eq_autarkic_h2",
+        help="Dwingt af dat elektrolysers na opslagverlies minstens 100% van de H₂-centrale-vraag dekken en gebruikt eigen LCOH als brandstofprijs.",
+    )
+    eq_max_evals = int(s2.slider("Max. solver-evaluaties (hoger = nauwkeuriger)", 30, 150, 75, step=5, key="eq_max_evals"))
+    eq_verify_bess = s3.checkbox(
+        "Eindverificatie met exacte 36u L-BFGS-B batterij (+4 sec)",
         value=True,
         key="eq_verify_bess",
     )
@@ -1904,7 +1953,7 @@ with tab_eq:
         free_vars.append("grid_battery_gw")
     if opt_bess_gwh:
         free_vars.append("grid_battery_gwh")
-    if opt_elec:
+    if opt_elec or eq_autarkic_h2:
         free_vars.append("electrolyzer_gw")
     if opt_scarc:
         free_vars.append("scarcity_threshold_gw")
@@ -1976,10 +2025,14 @@ with tab_eq:
                     free_vars=free_vars,
                     max_evals=eq_max_evals,
                     verify_endogenous_bess=eq_verify_bess,
+                    autarkic_h2=eq_autarkic_h2,
+                    h2_storage_loss_pct=h2_storage_loss_pct / 100.0,
                 )
             st.session_state["eq_last_result"] = eq_res
+            st.session_state["eq_last_autarkic"] = eq_autarkic_h2
 
     eq_res = st.session_state.get("eq_last_result")
+    eq_was_autarkic = bool(st.session_state.get("eq_last_autarkic", False))
     if eq_res is not None:
         econ = eq_res.economics
         bv = eq_res.best_values
@@ -1992,10 +2045,27 @@ with tab_eq:
         ek1.metric("Gem. EPEX", f"€ {econ.avg_epex_eur_mwh:.1f} /MWh")
         ek2.metric("Gewogen verbruiksprijs", f"€ {econ.weighted_load_price_eur_mwh / 1000.0:.3f} /kWh")
         ek3.metric("Totale systeemkosten", f"€ {econ.total_system_cost_beur:.2f} mld/jr")
-        ek4.metric("Gas-piek / Schaarstedrempel", f"{econ.gas_peak_gw:.1f} / {bv['scarcity_threshold_gw']:.1f} GW")
+        ek4.metric("Gas/H₂-piek / Schaarstedrempel", f"{econ.gas_peak_gw:.1f} / {bv['scarcity_threshold_gw']:.1f} GW")
         ek5.metric("Max |marge|", f"€ {econ.max_abs_margin_eur_mwh:.1f} /MWh")
 
-        def _apply_eq_solution(vals: dict[str, float]) -> None:
+        if eq_was_autarkic or econ.h2_produced_twh > 0.0:
+            h1, h2, h3, h4 = st.columns(4)
+            h1.metric("H₂ bruikbaar (na opslagverlies)", f"{econ.h2_usable_twh:.1f} TWh_H2", f"Bruto: {econ.h2_produced_twh:.1f} TWh_H2", delta_color="off")
+            h2.metric("H₂ benodigd (H₂-centrales)", f"{econ.h2_needed_twh:.1f} TWh_H2")
+            h3.metric(
+                "H₂-zelfvoorziening (autarkie)",
+                f"{econ.h2_coverage_pct:.0f}%",
+                "Autarkisch ✓" if econ.h2_coverage_pct >= 99.5 else "Tekort",
+                delta_color="normal" if econ.h2_coverage_pct >= 99.5 else "inverse",
+            )
+            h4.metric(
+                "Endogene H₂-brandstofprijs",
+                f"€ {bv.get('ttf_gas_eur_mwh', ttf_gas):.0f} /MWh_th",
+                f"≈ € {bv.get('ttf_gas_eur_mwh', ttf_gas) * 33.33 / 1000.0:.2f}/kg H₂ (CO₂=0)",
+                delta_color="off",
+            )
+
+        def _apply_eq_solution(vals: dict[str, float], apply_autarkic: bool) -> None:
             st.session_state["cfg_nl_pv_gw"] = float(vals["nl_pv_gw"])
             st.session_state["cfg_nl_wind_offshore_gw"] = float(vals["nl_wind_offshore_gw"])
             st.session_state["cfg_nl_wind_onshore_gw"] = float(vals["nl_wind_onshore_gw"])
@@ -2003,11 +2073,17 @@ with tab_eq:
             st.session_state["cfg_grid_battery_gwh"] = float(vals["grid_battery_gwh"])
             st.session_state["cfg_electrolyzer_gw"] = float(vals["electrolyzer_gw"])
             st.session_state["cfg_scarcity_threshold_gw"] = float(vals["scarcity_threshold_gw"])
+            if apply_autarkic:
+                st.session_state["cfg_autarkic_h2"] = True
+                if "ttf_gas_eur_mwh" in vals:
+                    st.session_state["cfg_ttf_gas"] = float(np.clip(vals["ttf_gas_eur_mwh"], 15.0, 350.0))
+                st.session_state["cfg_co2_price"] = 0.0
 
         st.button(
-            "✅ Pas deze oplossing toe op het dashboard",
+            "✅ Neem alle solver-resultaten over als dashboard-parameters",
+            type="primary",
             on_click=_apply_eq_solution,
-            args=(bv,),
+            args=(bv, eq_was_autarkic),
             key="btn_apply_eq_solution",
         )
 
@@ -2021,6 +2097,8 @@ with tab_eq:
                 {"Parameter": "Batterijcapaciteit [GWh]", "Huidig": grid_battery_gwh, "Optimaal": bv["grid_battery_gwh"]},
                 {"Parameter": "Elektrolyser [GW]", "Huidig": electrolyzer_gw, "Optimaal": bv["electrolyzer_gw"]},
                 {"Parameter": "Schaarstedrempel [GW]", "Huidig": scarcity_threshold_gw, "Optimaal": bv["scarcity_threshold_gw"]},
+                {"Parameter": "Brandstofprijs [€/MWh_th]", "Huidig": ttf_gas, "Optimaal": bv.get("ttf_gas_eur_mwh", ttf_gas)},
+                {"Parameter": "CO₂-prijs [€/tCO₂]", "Huidig": co2_price, "Optimaal": bv.get("co2_eur_ton", co2_price)},
             ]
             st.markdown("##### Gevonden capaciteiten")
             st.dataframe(pd.DataFrame(cap_rows), hide_index=True, width="stretch")
