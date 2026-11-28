@@ -2265,12 +2265,28 @@ with tab_eq:
         key="eq_autarkic_h2",
         help="Dwingt af dat elektrolysers na opslagverlies minstens 100% van de H₂-centrale-vraag dekken en gebruikt eigen LCOH als brandstofprijs.",
     )
-    eq_max_evals = int(s2.slider("Max. solver-evaluaties (hoger = nauwkeuriger)", 30, 150, 75, step=5, key="eq_max_evals"))
-    eq_verify_bess = s3.checkbox(
-        "Eindverificatie met exacte 36u L-BFGS-B batterij (+4 sec)",
-        value=True,
-        key="eq_verify_bess",
+    eq_solver_quality = s2.radio(
+        "Solver-nauwkeurigheid",
+        [
+            "⚡ Snel (surrogaat + exacte check, ~15 sec)",
+            "🐢 Grondig / Exact (elke stap echte 36u batterij, ~1–2 min)",
+        ],
+        key="eq_solver_quality",
+        help="Grondig/Exact optimaliseert direct op het echte 36u L-BFGS-B batterijmodel: langzamer, maar gegarandeerd consistente verbetering.",
     )
+    eq_exact_search = eq_solver_quality.startswith("🐢")
+    eq_default_evals = 40 if eq_exact_search else 85
+    eq_max_evals = int(
+        s3.slider(
+            "Max. solver-evaluaties",
+            20,
+            150,
+            eq_default_evals,
+            step=5,
+            key="eq_max_evals",
+        )
+    )
+    eq_verify_bess = True
 
     st.markdown("**Vrije variabelen voor de solver** (niet aangevinkt = blijft op huidige sidebar-waarde):")
     v1, v2, v3, v4 = st.columns(4)
@@ -2441,6 +2457,7 @@ with tab_eq:
                     h2_storage_loss_pct=h2_storage_loss_pct / 100.0,
                     h2_export_surplus_twh=eq_h2_surplus_twh,
                     progress_cb=_on_eq_progress,
+                    exact_search=eq_exact_search,
                 )
             prog_bar.progress(1.0, text=f"Klaar in {eq_res.iterations} evaluaties.")
             st.session_state["eq_last_result"] = eq_res

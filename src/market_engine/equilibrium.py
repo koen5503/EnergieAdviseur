@@ -28,6 +28,7 @@ from src.market_engine.residual_load import (
     BessObjectiveMode,
     ResidualLoadResult,
     compute_residual_load,
+    dispatch_electrolyzers,
 )
 from src.shared.contracts import (
     DT_HOURS,
@@ -466,6 +467,73 @@ def _polish_scarcity_for_gas_breakeven(
     return round(best_s, 2), best_epex, best_econ
 
 
+def _solve_min_electrolyzer_for_autarky(
+    rl_base: ResidualLoadResult,
+    l_wtp_gw: float,
+    lcoe: LcoeParams,
+    h2_storage_loss_pct: float,
+    h2_export_surplus_twh: float,
+    bounds: tuple[float, float],
+) -> tuple[float, ResidualLoadResult]:
+    """Finds the exact minimum `electrolyzer_gw` in [lo, hi] that achieves 100% H2 autarky + surplus target.
+
+    Runs in ~2 ms by bisecting directly on `post_bess_rl` (which is independent of `electrolyzer_gw`),
+    eliminating heuristic/feasibility stalls during optimization.
+    """
+    lo, hi = bounds
+    post_bess_rl = rl_base.raw_residual_load_gw + rl_base.battery_dispatch_gw
+    retention = max(0.1, 1.0 - float(h2_storage_loss_pct))
+    target_surplus = max(0.0, float(h2_export_surplus_twh))
+
+    def _net_h2_margin(e_gw: float) -> tuple[float, np.ndarray]:
+        elec = dispatch_electrolyzers(post_bess_rl, electrolyzer_gw=e_gw, l_wtp_gw=l_wtp_gw)
+        eff_rl = post_bess_rl + elec
+        fossil_twh = float(np.sum(np.maximum(0.0, eff_rl)) * DT_HOURS / 1000.0)
+        elec_twh = float(np.sum(elec) * DT_HOURS / 1000.0)
+        h2_usable = elec_twh * lcoe.elec_eff * retention
+        h2_need = (fossil_twh / lcoe.gas_eff if lcoe.gas_eff > 1e-6 else 0.0) + target_surplus
+        return h2_usable - h2_need, elec
+
+    m_lo, elec_lo = _net_h2_margin(lo)
+    if m_lo >= 0.0:
+        best_e, best_elec = lo, elec_lo
+    else:
+        m_hi, elec_hi = _net_h2_margin(hi)
+        if m_hi < 0.0:
+            best_e, best_elec = hi, elec_hi
+        else:
+            a, b = lo, hi
+            best_e, best_elec = hi, elec_hi
+            for _ in range(18):
+                mid = 0.5 * (a + b)
+                m_mid, elec_mid = _net_h2_margin(mid)
+                if m_mid >= 0.0:
+                    b = mid
+                    best_e, best_elec = mid, elec_mid
+                else:
+                    a = mid
+
+    rl_out = ResidualLoadResult(
+        raw_residual_load_gw=rl_base.raw_residual_load_gw,
+        effective_residual_load_gw=post_bess_rl + best_elec,
+        battery_dispatch_gw=rl_base.battery_dispatch_gw,
+        battery_soc=rl_base.battery_soc,
+        pv_gen_gw=rl_base.pv_gen_gw,
+        wind_gen_gw=rl_base.wind_gen_gw,
+        de_wind_effect_gw=rl_base.de_wind_effect_gw,
+        electrolyzer_load_gw=best_elec,
+        wind_onshore_gen_gw=rl_base.wind_onshore_gen_gw,
+        wind_offshore_gen_gw=rl_base.wind_offshore_gen_gw,
+        base_load_gw=rl_base.base_load_gw,
+        industrial_load_gw=rl_base.industrial_load_gw,
+        ev_load_gw=rl_base.ev_load_gw,
+        hp_load_gw=rl_base.hp_load_gw,
+        total_load_gw=rl_base.total_load_gw,
+        nuclear_gen_gw=rl_base.nuclear_gen_gw,
+    )
+    return round(best_e, 2), rl_out
+
+
 def solve_market_equilibrium(
     weather_df: pd.DataFrame,
     base_config: MarketScenarioConfig,
@@ -484,6 +552,7 @@ def solve_market_equilibrium(
     h2_storage_loss_pct: float = 0.10,
     h2_export_surplus_twh: float = 0.0,
     progress_cb: Optional[Callable[[dict[str, object]], None]] = None,
+    exact_search: bool = False,
 ) -> EquilibriumResult:
     """Finds optimal installed capacities & scarcity threshold for the chosen market objective.
 
@@ -603,18 +672,42 @@ def solve_market_equilibrium(
 
         l_wtp = (
             solve_residual_load_for_price(electrolyzer_wtp_eur_mwh, cfg, params)
-            if elec_gw_val > 0.0
+            if (elec_gw_val > 0.0 or (autarkic_h2 and "electrolyzer_gw" in vars_to_opt))
             else None
         )
-        rl = compute_residual_load(
-            weather_df=weather_df,
-            config=cfg,
-            price_fn=None,
-            bess_mode=bess_mode,
-            electrolyzer_gw=elec_gw_val,
-            electrolyzer_l_wtp_gw=l_wtp,
-            demand_config=demand_config,
-        )
+        if exact_search and cfg.grid_battery_gwh > 0.0 and cfg.grid_battery_gw > 0.0:
+            eng_s = MarketEngine(
+                config=cfg,
+                params=params,
+                seed=42,
+                bess_mode=bess_mode,
+                electrolyzer_gw=elec_gw_val,
+                electrolyzer_wtp_eur_mwh=electrolyzer_wtp_eur_mwh,
+                demand_config=demand_config,
+            )
+            _, rl = eng_s.simulate_detailed(weather_df)
+        else:
+            rl = compute_residual_load(
+                weather_df=weather_df,
+                config=cfg,
+                price_fn=None,
+                bess_mode=bess_mode,
+                electrolyzer_gw=elec_gw_val,
+                electrolyzer_l_wtp_gw=l_wtp,
+                demand_config=demand_config,
+            )
+
+        # In autarkic mode with free electrolyzer, solve exact minimum electrolyzer_gw in ~2 ms
+        if autarkic_h2 and "electrolyzer_gw" in vars_to_opt and l_wtp is not None:
+            elec_gw_val, rl = _solve_min_electrolyzer_for_autarky(
+                rl_base=rl,
+                l_wtp_gw=l_wtp,
+                lcoe=lcoe,
+                h2_storage_loss_pct=h2_storage_loss_pct,
+                h2_export_surplus_twh=h2_export_surplus_twh,
+                bounds=default_bounds["electrolyzer_gw"],
+            )
+            vals["electrolyzer_gw"] = elec_gw_val
         epex = compute_epex_actual(rl.effective_residual_load_gw, timestamps, cfg, params=params)
         econ = evaluate_system_economics(
             epex,
@@ -831,7 +924,11 @@ def solve_market_equilibrium(
     # upper bounds are generous), Hooke-Jeeves takes disciplined local coordinate + diagonal pattern steps
     # and converges monotonically toward the true optimum regardless of how wide the bounds are.
     rem_evals = max(0, max_evals - eval_counter[0])
-    opt_vars = [v for v in vars_to_opt if v != "scarcity_threshold_gw"]
+    # Exclude scarcity_threshold_gw (solved via 1D bisection) and autarkic electrolyzer_gw (solved in 2 ms inside _eval_fast_point!)
+    opt_vars = [
+        v for v in vars_to_opt
+        if v != "scarcity_threshold_gw" and not (autarkic_h2 and v == "electrolyzer_gw")
+    ]
     if rem_evals >= 8 and opt_vars and objective != "boiteux":
         polish_scarc_p = objective != "min_system_cost"
         base_steps: dict[str, float] = {
