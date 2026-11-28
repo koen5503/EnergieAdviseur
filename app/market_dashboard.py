@@ -92,8 +92,8 @@ def _on_target_year_change() -> None:
 
 
 if "cfg_target_year" not in st.session_state:
-    st.session_state["cfg_target_year"] = 2030
-    _apply_year_defaults(2030)
+    st.session_state["cfg_target_year"] = 2050
+    _apply_year_defaults(2050)
 elif "cfg_nl_nuclear_gw" not in st.session_state:
     _apply_year_defaults(int(st.session_state["cfg_target_year"]))
 
@@ -1842,6 +1842,12 @@ with tab_lcoe:
         won_opex = st.number_input("Wind land OPEX vast [€/kW/jr]", 0.0, 200.0, 35.0, step=2.0, key="lcoe_won_opex")
         won_life = int(st.number_input("Wind land Levensduur [jr]", 10, 40, 25, step=1, key="lcoe_won_life"))
 
+        st.markdown("#### ☢️ Kerncentrale (Must-Run)")
+        nuc_capex = st.number_input("Kern CAPEX [€/kW]", 2000.0, 15000.0, 6500.0, step=250.0, key="lcoe_nuc_capex")
+        nuc_opex_fix = st.number_input("Kern OPEX vast [€/kW/jr]", 0.0, 400.0, 120.0, step=5.0, key="lcoe_nuc_opex_fix")
+        nuc_opex_var = st.number_input("Kern Brandstof + OPEX var [€/MWh]", 0.0, 50.0, 10.0, step=1.0, key="lcoe_nuc_opex_var")
+        nuc_life = int(st.number_input("Kern Levensduur [jr]", 20, 80, 50, step=5, key="lcoe_nuc_life"))
+
     with col_c:
         st.markdown("#### 🔋 Grid BESS (LCOS)")
         bess_capex_e = st.number_input("BESS CAPEX energie [€/kWh]", 50.0, 1000.0, 220.0, step=10.0, key="lcoe_bess_capex_e")
@@ -1864,6 +1870,13 @@ with tab_lcoe:
 
     # 3. Onshore Wind LCOE [EUR/MWh]
     lcoe_won_mwh = ((won_capex * _crf(wacc, won_life) + won_opex) / flh_wind_on * 1000.0) if flh_wind_on > 1.0 else None
+
+    # 3b. Nuclear LCOE [EUR/MWh]
+    lcoe_nuc_mwh = (
+        ((nuc_capex * _crf(wacc, nuc_life) + nuc_opex_fix) / flh_nuclear * 1000.0 + nuc_opex_var)
+        if flh_nuclear > 1.0
+        else None
+    )
 
     # 4. Gas CCGT LCOE [EUR/MWh] using simulated peak fossil capacity and annual fossil TWh
     gas_peak_gw = float(np.max(fossil_arr)) if len(fossil_arr) > 0 else 0.0
@@ -1909,19 +1922,20 @@ with tab_lcoe:
     # --- Top Summary KPI Cards ---
     st.markdown("---")
     st.markdown("#### 📊 Samenvatting Kostprijzen vs. Marktwaarde")
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
     m1.metric("LCOE Zon-PV", f"€ {lcoe_pv_mwh:.1f} /MWh" if lcoe_pv_mwh is not None else "—", f"€ {lcoe_pv_mwh/1000:.3f}/kWh" if lcoe_pv_mwh is not None else None, delta_color="off")
     m2.metric("LCOE Wind zee", f"€ {lcoe_woff_mwh:.1f} /MWh" if lcoe_woff_mwh is not None else "—", f"€ {lcoe_woff_mwh/1000:.3f}/kWh" if lcoe_woff_mwh is not None else None, delta_color="off")
     m3.metric("LCOE Wind land", f"€ {lcoe_won_mwh:.1f} /MWh" if lcoe_won_mwh is not None else "—", f"€ {lcoe_won_mwh/1000:.3f}/kWh" if lcoe_won_mwh is not None else None, delta_color="off")
-    m4.metric("LCOE Gascentrale", f"€ {lcoe_gas_mwh:.1f} /MWh" if lcoe_gas_mwh is not None else "—", f"FLH: {flh_gas:,.0f} u ({gas_peak_gw:.1f} GW)" if lcoe_gas_mwh is not None else None, delta_color="off")
-    m5.metric(
+    m4.metric("LCOE Kernenergie", f"€ {lcoe_nuc_mwh:.1f} /MWh" if lcoe_nuc_mwh is not None else "—", f"€ {lcoe_nuc_mwh/1000:.3f}/kWh" if lcoe_nuc_mwh is not None else None, delta_color="off")
+    m5.metric("LCOE Gascentrale", f"€ {lcoe_gas_mwh:.1f} /MWh" if lcoe_gas_mwh is not None else "—", f"FLH: {flh_gas:,.0f} u ({gas_peak_gw:.1f} GW)" if lcoe_gas_mwh is not None else None, delta_color="off")
+    m6.metric(
         "LCOS Batterij (vast)",
         f"€ {lcos_fixed_mwh:.1f} /MWh" if lcos_fixed_mwh is not None else "—",
         f"Incl. stroom: € {lcos_total_mwh:.1f}/MWh" if lcos_total_mwh is not None else None,
         delta_color="off",
         help="LCOS (vast) = CAPEX + OPEX per ontladen MWh (benodigde netto handels-spread om break-even te draaien).",
     )
-    m6.metric(
+    m7.metric(
         "LCOH Waterstof",
         f"€ {lcoh_total_kg:.2f} /kg H₂" if lcoh_total_kg is not None else "—",
         f"{h2_kton_year:.0f} kton H₂/jr (€ {lcoh_mwh_h2:.0f}/MWh_H2)" if lcoh_total_kg is not None else None,
@@ -1979,6 +1993,16 @@ with tab_lcoe:
             "Marge (Markt − Kost)": _margin_str(p_wind_on_kwh, lcoe_won_mwh),
         },
         {
+            "Component": "Kerncentrale (must-run)",
+            "Capaciteit": f"{nl_nuclear_gw:.1f} GW",
+            "Jaarvolume": f"{nuclear_twh:.1f} TWh",
+            "Vollasturen": f"{flh_nuclear:,.0f} u",
+            "Kostprijs [€/MWh]": _fmt_mwh(lcoe_nuc_mwh),
+            "Kostprijs [€/kWh]": _fmt_kwh(lcoe_nuc_mwh),
+            "Marktprijs / Spread [€/MWh]": _fmt_mwh(p_nuc_kwh * 1000.0 if p_nuc_kwh is not None else None),
+            "Marge (Markt − Kost)": _margin_str(p_nuc_kwh, lcoe_nuc_mwh),
+        },
+        {
             "Component": "Gascentrale (CCGT)",
             "Capaciteit": f"{gas_peak_gw:.1f} GW (piek)",
             "Jaarvolume": f"{fossil_twh:.1f} TWh",
@@ -2012,12 +2036,13 @@ with tab_lcoe:
     st.dataframe(pd.DataFrame(lcoe_table), hide_index=True, width="stretch")
 
     # --- Visual Bar Chart: LCOE vs Live Capture Price ---
-    comp_labels = ["Zon-PV", "Wind op zee", "Wind op land", "Gascentrale", "Grid BESS (vast vs. spread)"]
-    comp_costs = [lcoe_pv_mwh, lcoe_woff_mwh, lcoe_won_mwh, lcoe_gas_mwh, lcos_fixed_mwh]
+    comp_labels = ["Zon-PV", "Wind op zee", "Wind op land", "Kerncentrale", "Gascentrale", "Grid BESS (vast vs. spread)"]
+    comp_costs = [lcoe_pv_mwh, lcoe_woff_mwh, lcoe_won_mwh, lcoe_nuc_mwh, lcoe_gas_mwh, lcos_fixed_mwh]
     comp_revs = [
         p_pv_kwh * 1000.0 if p_pv_kwh is not None else None,
         p_wind_off_kwh * 1000.0 if p_wind_off_kwh is not None else None,
         p_wind_on_kwh * 1000.0 if p_wind_on_kwh is not None else None,
+        p_nuc_kwh * 1000.0 if p_nuc_kwh is not None else None,
         p_fossil_kwh * 1000.0 if p_fossil_kwh is not None else None,
         bess_net_spread_kwh * 1000.0 if bess_net_spread_kwh is not None else None,
     ]
@@ -2146,6 +2171,10 @@ with tab_eq:
                 elec_eff=float(st.session_state.get("lcoe_elec_eff", 65.0)) / 100.0,
                 elec_life_yr=int(st.session_state.get("lcoe_elec_life", 15)),
                 target_h2_eur_kg=float(eq_target_h2),
+                nuc_capex_eur_kw=float(st.session_state.get("lcoe_nuc_capex", 6500.0)),
+                nuc_opex_eur_kw_yr=float(st.session_state.get("lcoe_nuc_opex_fix", 120.0)),
+                nuc_opex_var_eur_mwh=float(st.session_state.get("lcoe_nuc_opex_var", 10.0)),
+                nuc_life_yr=int(st.session_state.get("lcoe_nuc_life", 50)),
             )
             eq_base_cfg = MarketScenarioConfig(
                 year=target_year,
