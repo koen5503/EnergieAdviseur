@@ -127,6 +127,11 @@ class EquilibriumResult:
     economics: SystemEconomics
     iterations: int
     converged: bool
+    start_economics: Optional[SystemEconomics] = None
+    start_score: float = 0.0
+    final_score: float = 0.0
+    autarkic_h2: bool = False
+    h2_target_surplus_twh: float = 0.0
 
 
 def _crf(wacc: float, years: int) -> float:
@@ -1117,6 +1122,70 @@ def solve_market_equilibrium(
                 h2_export_surplus_twh=h2_export_surplus_twh,
             )
 
+    # Evaluate exact baseline (starting point) for apples-to-apples comparison and strict no-regression guarantee
+    start_cfg = effective_base_cfg
+    start_params = base_params
+    start_elec_gw = float(electrolyzer_gw)
+    if verify_endogenous_bess:
+        start_engine = MarketEngine(
+            config=start_cfg,
+            params=start_params,
+            seed=42,
+            bess_mode=bess_mode,
+            electrolyzer_gw=start_elec_gw,
+            electrolyzer_wtp_eur_mwh=electrolyzer_wtp_eur_mwh,
+            demand_config=demand_config,
+        )
+        start_df, start_rl = start_engine.simulate_detailed(weather_df)
+        start_epex = start_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float)
+    else:
+        start_l_wtp = (
+            solve_residual_load_for_price(electrolyzer_wtp_eur_mwh, start_cfg, start_params)
+            if start_elec_gw > 0.0
+            else None
+        )
+        start_rl = compute_residual_load(
+            weather_df=weather_df,
+            config=start_cfg,
+            price_fn=None,
+            bess_mode=bess_mode,
+            electrolyzer_gw=start_elec_gw,
+            electrolyzer_l_wtp_gw=start_l_wtp,
+            demand_config=demand_config,
+        )
+        start_epex = compute_epex_actual(start_rl.effective_residual_load_gw, timestamps, start_cfg, params=start_params)
+
+    start_econ = evaluate_system_economics(
+        start_epex,
+        start_rl,
+        start_cfg,
+        lcoe,
+        electrolyzer_gw=start_elec_gw,
+        autarkic_h2=autarkic_h2,
+        h2_storage_loss_pct=h2_storage_loss_pct,
+        h2_export_surplus_twh=h2_export_surplus_twh,
+    )
+    start_vals_ref = {
+        "nl_pv_gw": float(start_cfg.nl_pv_gw),
+        "nl_wind_offshore_gw": float(start_cfg.effective_nl_wind_offshore_gw or 0.0),
+        "nl_wind_onshore_gw": float(start_cfg.effective_nl_wind_onshore_gw or 0.0),
+        "nl_nuclear_gw": float(start_cfg.nl_nuclear_gw),
+        "grid_battery_gw": float(start_cfg.grid_battery_gw),
+        "grid_battery_gwh": float(start_cfg.grid_battery_gwh),
+        "electrolyzer_gw": start_elec_gw,
+        "scarcity_threshold_gw": float(start_params.scarcity_threshold_gw),
+        "ttf_gas_eur_mwh": float(start_cfg.ttf_gas_eur_mwh),
+    }
+    start_score = _score_econ(start_econ, vals_ref=start_vals_ref)
+    final_score = _score_econ(final_econ, vals_ref=best_vals)
+
+    # Strict no-regression guard: never return a worse solution than the user's starting point
+    if final_score > start_score + 1e-6:
+        best_cfg = start_cfg
+        best_vals = dict(start_vals_ref)
+        final_econ = start_econ
+        final_score = start_score
+
     # Round capacities cleanly to dashboard slider steps
     rounded_vals = {
         "nl_pv_gw": round(best_vals["nl_pv_gw"] * 2.0) / 2.0,
@@ -1140,4 +1209,9 @@ def solve_market_equilibrium(
             final_econ.max_abs_margin_eur_mwh < 15.0
             and (not autarkic_h2 or final_econ.h2_coverage_pct >= 99.0)
         ),
+        start_economics=start_econ,
+        start_score=start_score,
+        final_score=final_score,
+        autarkic_h2=autarkic_h2,
+        h2_target_surplus_twh=h2_export_surplus_twh if autarkic_h2 else 0.0,
     )

@@ -2452,18 +2452,57 @@ with tab_eq:
     eq_was_autarkic = bool(st.session_state.get("eq_last_autarkic", False))
     if eq_res is not None:
         econ = eq_res.economics
+        s_econ = eq_res.start_economics
         bv = eq_res.best_values
-        st.success(
-            f"Oplossing gevonden in {eq_res.iterations} evaluaties "
-            f"(max |marge|: € {econ.max_abs_margin_eur_mwh:.1f}/MWh, kleinste marge: € {econ.min_margin_eur_mwh:+.1f}/MWh)."
+        obj_names = {
+            "boiteux": "Boiteux Marktevenwicht (alle vrije spelers marge ≈ € 0/MWh)",
+            "min_price_breakeven": "Laagste gewogen stroomprijs (onder voorwaarde: verlies = 0)",
+            "min_system_cost": "Laagste totale systeemkosten (CAPEX + OPEX + brandstof + CO₂)",
+        }
+        aut_tag = (
+            f" · Autarkisch H₂ (dekking ≥ 100%, doel-overschot ≥ {eq_res.h2_target_surplus_twh:.1f} TWh_H2)"
+            if eq_res.autarkic_h2
+            else ""
         )
+        st.info(f"🎯 **Doelstelling**: {obj_names.get(eq_res.objective, eq_res.objective)}{aut_tag}")
+
+        if s_econ is not None and eq_res.final_score >= eq_res.start_score - 1e-4:
+            st.warning(
+                f"Startpunt was al minstens even goed (doelscore {eq_res.start_score:.1f} → {eq_res.final_score:.1f}); "
+                f"huidige instellingen zijn behouden (geen verslechtering)."
+            )
+        else:
+            st.success(
+                f"Verbeterde oplossing gevonden in {eq_res.iterations} evaluaties "
+                f"(doelscore: {eq_res.start_score:.1f} → **{eq_res.final_score:.1f}**)."
+            )
 
         ek1, ek2, ek3, ek4, ek5 = st.columns(5)
-        ek1.metric("Gem. EPEX", f"€ {econ.avg_epex_eur_mwh:.1f} /MWh")
-        ek2.metric("Gewogen verbruiksprijs", f"€ {econ.weighted_load_price_eur_mwh / 1000.0:.3f} /kWh")
-        ek3.metric("Totale systeemkosten", f"€ {econ.total_system_cost_beur:.2f} mld/jr")
-        ek4.metric("Gas/H₂-piek / Schaarstedrempel", f"{econ.gas_peak_gw:.1f} / {bv['scarcity_threshold_gw']:.1f} GW")
-        ek5.metric("Max |marge|", f"€ {econ.max_abs_margin_eur_mwh:.1f} /MWh")
+        ek1.metric(
+            "Totale systeemkosten",
+            f"€ {econ.total_system_cost_beur:.2f} mld/jr",
+            f"{(econ.total_system_cost_beur - s_econ.total_system_cost_beur):+.2f} mld t.o.v. start" if s_econ is not None else None,
+            delta_color="inverse",
+        )
+        ek2.metric(
+            "Gewogen verbruiksprijs",
+            f"€ {econ.weighted_load_price_eur_mwh / 1000.0:.3f} /kWh",
+            f"{(econ.weighted_load_price_eur_mwh - s_econ.weighted_load_price_eur_mwh) / 1000.0:+.3f} t.o.v. start" if s_econ is not None else None,
+            delta_color="inverse",
+        )
+        ek3.metric(
+            "Max |marge|",
+            f"€ {econ.max_abs_margin_eur_mwh:.1f} /MWh",
+            f"Start: € {s_econ.max_abs_margin_eur_mwh:.1f} (doel ≈ 0)" if s_econ is not None else "Doel ≈ € 0/MWh",
+            delta_color="off",
+        )
+        ek4.metric(
+            "Kleinste marge",
+            f"€ {econ.min_margin_eur_mwh:+.1f} /MWh",
+            f"Start: € {s_econ.min_margin_eur_mwh:+.1f} (doel ≥ 0)" if s_econ is not None else "Doel ≥ € 0/MWh",
+            delta_color="off",
+        )
+        ek5.metric("Gas/H₂-piek / Schaarste", f"{econ.gas_peak_gw:.1f} / {bv['scarcity_threshold_gw']:.1f} GW")
 
         if eq_was_autarkic or econ.h2_produced_twh > 0.0:
             h1, h2, h3, h4, h5 = st.columns(5)
