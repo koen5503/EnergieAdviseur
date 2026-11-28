@@ -645,12 +645,13 @@ e4.metric("Productie Zon", f"{pv_twh:.1f} TWh")
 e5.metric("Kernenergie", f"{nuclear_twh:.1f} TWh", f"{flh_nuclear:,.0f} u" if nl_nuclear_gw > 0 else "0 GW", delta_color="off")
 e6.metric("Productie Fossiel", f"{fossil_twh:.1f} TWh")
 
-f1, f2, f3, f4, f5 = st.columns(5)
+f1, f2, f3, f4, f5, f6 = st.columns(6)
 f1.metric("Vollasturen Wind zee", f"{flh_wind_off:,.0f} u")
 f2.metric("Vollasturen Wind land", f"{flh_wind_on:,.0f} u")
 f3.metric("Vollasturen Zon", f"{flh_pv:,.0f} u")
-f4.metric("Vollasturen Batterij laden", f"{flh_bess_chg:,.0f} u", help=f"Totaal geladen: {bess_chg_gwh / 1000.0:.2f} TWh")
-f5.metric("Vollasturen Elektrolyser", f"{flh_elec:,.0f} u", help=f"Totale afname: {elec_gwh / 1000.0:.2f} TWh")
+f4.metric("Vollasturen Kernenergie", f"{flh_nuclear:,.0f} u")
+f5.metric("Vollasturen Batterij laden", f"{flh_bess_chg:,.0f} u", help=f"Totaal geladen: {bess_chg_gwh / 1000.0:.2f} TWh")
+f6.metric("Vollasturen Elektrolyser", f"{flh_elec:,.0f} u", help=f"Totale afname: {elec_gwh / 1000.0:.2f} TWh")
 
 # Capture Prices per Source, Net BESS Spread (incl. losses) & Electrolyzer Paid Price [EUR/kWh]
 epex_arr = epex_actual.to_numpy(dtype=float)
@@ -1098,11 +1099,12 @@ def _plot_week_market(
     )
     st.plotly_chart(fig, width="stretch", key=chart_key)
 
-    # Chart 3 & 4: Renewable split (Onshore, Offshore, Solar) + Negative Residual Load (Surplus)
+    # Chart 3 & 4: Generation split (Onshore, Offshore, Solar, Nuclear) + Negative Residual Load (Surplus)
     neg_demand_gw = np.maximum(0.0, -df_plot["effective_residual_load_gw"].to_numpy(dtype=float))
     w_on_p = df_plot["wind_onshore_gen_gw"].to_numpy(dtype=float)
     w_off_p = df_plot["wind_offshore_gen_gw"].to_numpy(dtype=float)
     pv_p = df_plot["pv_gen_gw"].to_numpy(dtype=float)
+    nuc_p = df_plot["nuclear_gen_gw"].to_numpy(dtype=float)
     de_p = df_plot["de_wind_effect_gw"].to_numpy(dtype=float)
 
     col_neg_ts, col_neg_tot = st.columns([2, 1])
@@ -1133,6 +1135,15 @@ def _plot_week_market(
                 line=dict(color="#f4b400", width=1.6),
             )
         )
+        if np.any(nuc_p > 0.0):
+            fig_neg_ts.add_trace(
+                go.Scatter(
+                    x=df_plot["timestamp"],
+                    y=nuc_p,
+                    name="Kernenergie [GW]",
+                    line=dict(color="#6a1b9a", width=1.8),
+                )
+            )
         fig_neg_ts.add_trace(
             go.Scatter(
                 x=df_plot["timestamp"],
@@ -1145,7 +1156,7 @@ def _plot_week_market(
         )
         fig_neg_ts.add_hline(y=0.0, line_dash="solid", line_color="gray", opacity=0.45)
         fig_neg_ts.update_layout(
-            title=f"{title_prefix} — Wind op zee, Wind op land, Zon & Negatieve Restvraag",
+            title=f"{title_prefix} — Wind op zee, Wind op land, Zon, Kernenergie & Negatieve Restvraag",
             yaxis_title="Vermogen (GW)",
             legend=dict(orientation="h", y=-0.24),
             hovermode="x unified",
@@ -1156,22 +1167,24 @@ def _plot_week_market(
 
     with col_neg_tot:
         # Proportional attribution of negative residual load (surplus after BESS + electrolyzer) per source
-        tot_ren = w_off_p + w_on_p + pv_p + de_p
+        tot_ren = w_off_p + w_on_p + pv_p + nuc_p + de_p
         safe_tot = np.where(tot_ren > 1e-6, tot_ren, 1.0)
         share_off = np.where(tot_ren > 1e-6, w_off_p / safe_tot, 0.0)
         share_on = np.where(tot_ren > 1e-6, w_on_p / safe_tot, 0.0)
         share_pv = np.where(tot_ren > 1e-6, pv_p / safe_tot, 0.0)
+        share_nuc = np.where(tot_ren > 1e-6, nuc_p / safe_tot, 0.0)
         share_de = np.where(tot_ren > 1e-6, de_p / safe_tot, 0.0)
 
         tot_neg_gwh = float(np.sum(neg_demand_gw) * DT_HOURS)
         neg_off_gwh = float(np.sum(neg_demand_gw * share_off) * DT_HOURS)
         neg_on_gwh = float(np.sum(neg_demand_gw * share_on) * DT_HOURS)
         neg_pv_gwh = float(np.sum(neg_demand_gw * share_pv) * DT_HOURS)
+        neg_nuc_gwh = float(np.sum(neg_demand_gw * share_nuc) * DT_HOURS)
         neg_de_gwh = float(np.sum(neg_demand_gw * share_de) * DT_HOURS)
 
-        bar_labels = ["Totaal overschot", "Wind op zee", "Wind op land", "Zon-PV", "DE-wind spillover"]
-        bar_vals = [tot_neg_gwh, neg_off_gwh, neg_on_gwh, neg_pv_gwh, neg_de_gwh]
-        bar_colors = ["#d62728", "#0077b6", "#00acc1", "#f4b400", "#7f7f7f"]
+        bar_labels = ["Totaal overschot", "Wind op zee", "Wind op land", "Zon-PV", "Kernenergie", "DE-wind spillover"]
+        bar_vals = [tot_neg_gwh, neg_off_gwh, neg_on_gwh, neg_pv_gwh, neg_nuc_gwh, neg_de_gwh]
+        bar_colors = ["#d62728", "#0077b6", "#00acc1", "#f4b400", "#6a1b9a", "#7f7f7f"]
 
         fig_neg_tot = go.Figure(
             data=go.Bar(
@@ -1581,31 +1594,35 @@ with tab_curve:
     st.markdown("#### 🔴 Overschot per Bron tijdens Negatieve Restvraag (`Effectieve Restvraag < 0`, onafhankelijk van EPEX-prijsvloer)")
     de_wind_arr = df["de_wind_effect_gw"].to_numpy(dtype=float)
     surplus_gw_arr = np.maximum(0.0, -eff_rl_arr)
-    tot_ren_arr = wind_off_arr + wind_on_arr + pv_arr + de_wind_arr
+    tot_ren_arr = wind_off_arr + wind_on_arr + pv_arr + nuc_arr + de_wind_arr
     safe_ren_arr = np.where(tot_ren_arr > 1e-6, tot_ren_arr, 1.0)
 
     surp_off_gw = np.where(surplus_mask, surplus_gw_arr * (wind_off_arr / safe_ren_arr), 0.0)
     surp_on_gw = np.where(surplus_mask, surplus_gw_arr * (wind_on_arr / safe_ren_arr), 0.0)
     surp_pv_gw = np.where(surplus_mask, surplus_gw_arr * (pv_arr / safe_ren_arr), 0.0)
+    surp_nuc_gw = np.where(surplus_mask, surplus_gw_arr * (nuc_arr / safe_ren_arr), 0.0)
     surp_de_gw = np.where(surplus_mask, surplus_gw_arr * (de_wind_arr / safe_ren_arr), 0.0)
 
     tot_surplus_twh = float(surplus_gw_arr.sum() * DT_HOURS / 1000.0)
     curt_off_twh = float(surp_off_gw.sum() * DT_HOURS / 1000.0)
     curt_on_twh = float(surp_on_gw.sum() * DT_HOURS / 1000.0)
     curt_pv_twh = float(surp_pv_gw.sum() * DT_HOURS / 1000.0)
+    curt_nuc_twh = float(surp_nuc_gw.sum() * DT_HOURS / 1000.0)
     curt_de_twh = float(surp_de_gw.sum() * DT_HOURS / 1000.0)
 
     gross_off_surp_twh = float(np.where(surplus_mask, wind_off_arr, 0.0).sum() * DT_HOURS / 1000.0)
     gross_on_surp_twh = float(np.where(surplus_mask, wind_on_arr, 0.0).sum() * DT_HOURS / 1000.0)
     gross_pv_surp_twh = float(np.where(surplus_mask, pv_arr, 0.0).sum() * DT_HOURS / 1000.0)
+    gross_nuc_surp_twh = float(np.where(surplus_mask, nuc_arr, 0.0).sum() * DT_HOURS / 1000.0)
     gross_de_surp_twh = float(np.where(surplus_mask, de_wind_arr, 0.0).sum() * DT_HOURS / 1000.0)
 
     u_off_surp = float((surplus_mask & (wind_off_arr > 0.05)).sum() * DT_HOURS)
     u_on_surp = float((surplus_mask & (wind_on_arr > 0.05)).sum() * DT_HOURS)
     u_pv_surp = float((surplus_mask & (pv_arr > 0.05)).sum() * DT_HOURS)
+    u_nuc_surp = float((surplus_mask & (nuc_arr > 0.05)).sum() * DT_HOURS)
     u_de_surp = float((surplus_mask & (de_wind_arr > 0.05)).sum() * DT_HOURS)
 
-    n1, n2, n3, n4, n5 = st.columns(5)
+    n1, n2, n3, n4, n5, n6 = st.columns(6)
     n1.metric("Uren Restvraag < 0", f"{surplus_hours:.0f} u", f"{100.0 * surplus_hours / 8760.0:.1f}% van het jaar", delta_color="off")
     n2.metric("Totaal overschot", f"{tot_surplus_twh:.1f} TWh", "Curtailment + Export", delta_color="off")
     n3.metric(
@@ -1624,6 +1641,12 @@ with tab_curve:
         "Zon-PV (overschot)",
         f"{curt_pv_twh:.1f} TWh",
         f"{(100.0 * curt_pv_twh / pv_twh):.1f}% van opwek ({u_pv_surp:.0f} u)" if pv_twh > 1e-6 else "—",
+        delta_color="off",
+    )
+    n6.metric(
+        "Kernenergie (overschot)",
+        f"{curt_nuc_twh:.1f} TWh",
+        f"{(100.0 * curt_nuc_twh / nuclear_twh):.1f}% van opwek ({u_nuc_surp:.0f} u)" if nuclear_twh > 1e-6 else "—",
         delta_color="off",
     )
 
@@ -1651,6 +1674,13 @@ with tab_curve:
             "% van jaarproductie (overschot)": f"{(100.0 * curt_pv_twh / pv_twh):.1f}%" if pv_twh > 1e-6 else "—",
         },
         {
+            "Bron": "Kernenergie (must-run)",
+            "Uren actief bij L_eff < 0 [u]": round(u_nuc_surp, 0),
+            "Bruto opwek bij L_eff < 0 [TWh]": round(gross_nuc_surp_twh, 2),
+            "Proportioneel overschot / Curtailment [TWh]": round(curt_nuc_twh, 2),
+            "% van jaarproductie (overschot)": f"{(100.0 * curt_nuc_twh / nuclear_twh):.1f}%" if nuclear_twh > 1e-6 else "—",
+        },
+        {
             "Bron": "DE-wind spillover",
             "Uren actief bij L_eff < 0 [u]": round(u_de_surp, 0),
             "Bruto opwek bij L_eff < 0 [TWh]": round(gross_de_surp_twh, 2),
@@ -1660,9 +1690,9 @@ with tab_curve:
         {
             "Bron": "Totaal systeem",
             "Uren actief bij L_eff < 0 [u]": round(surplus_hours, 0),
-            "Bruto opwek bij L_eff < 0 [TWh]": round(gross_off_surp_twh + gross_on_surp_twh + gross_pv_surp_twh + gross_de_surp_twh, 2),
+            "Bruto opwek bij L_eff < 0 [TWh]": round(gross_off_surp_twh + gross_on_surp_twh + gross_pv_surp_twh + gross_nuc_surp_twh + gross_de_surp_twh, 2),
             "Proportioneel overschot / Curtailment [TWh]": round(tot_surplus_twh, 2),
-            "% van jaarproductie (overschot)": f"{(100.0 * tot_surplus_twh / max(wind_off_twh + wind_on_twh + pv_twh + de_wind_twh, 1e-6)):.1f}%",
+            "% van jaarproductie (overschot)": f"{(100.0 * tot_surplus_twh / max(wind_off_twh + wind_on_twh + pv_twh + nuclear_twh + de_wind_twh, 1e-6)):.1f}%",
         },
     ]
     st.dataframe(pd.DataFrame(surp_table), hide_index=True, width="stretch")
@@ -1673,6 +1703,7 @@ with tab_curve:
             "wind_off_curt_gwh": surp_off_gw * DT_HOURS,
             "wind_on_curt_gwh": surp_on_gw * DT_HOURS,
             "pv_curt_gwh": surp_pv_gw * DT_HOURS,
+            "nuc_curt_gwh": surp_nuc_gw * DT_HOURS,
             "min_rl": np.where(surplus_mask, eff_rl_arr, np.nan),
         }
     )
@@ -1685,6 +1716,7 @@ with tab_curve:
             wind_off_curt_gwh=("wind_off_curt_gwh", "sum"),
             wind_on_curt_gwh=("wind_on_curt_gwh", "sum"),
             pv_curt_gwh=("pv_curt_gwh", "sum"),
+            nuc_curt_gwh=("nuc_curt_gwh", "sum"),
             min_rl=("min_rl", "min"),
         )
         .reset_index()
@@ -1714,6 +1746,15 @@ with tab_curve:
             marker_color="#f4b400",
         )
     )
+    if nuclear_twh > 1e-6:
+        fig_neg_days.add_trace(
+            go.Bar(
+                x=df_surp_daily["timestamp"],
+                y=df_surp_daily["nuc_curt_gwh"],
+                name="Kernenergie overschot [GWh/dag]",
+                marker_color="#6a1b9a",
+            )
+        )
     fig_neg_days.add_trace(
         go.Scatter(
             x=df_surp_daily["timestamp"],
@@ -1742,6 +1783,7 @@ with tab_curve:
             wind_off_twh=("wind_off_curt_gwh", lambda s: float(s.sum() / 1000.0)),
             wind_on_twh=("wind_on_curt_gwh", lambda s: float(s.sum() / 1000.0)),
             pv_twh=("pv_curt_gwh", lambda s: float(s.sum() / 1000.0)),
+            nuc_twh=("nuc_curt_gwh", lambda s: float(s.sum() / 1000.0)),
         )
     )
     fig_neg_month = go.Figure()
@@ -1769,6 +1811,15 @@ with tab_curve:
             marker_color="#f4b400",
         )
     )
+    if nuclear_twh > 1e-6:
+        fig_neg_month.add_trace(
+            go.Bar(
+                x=df_surp_monthly["month"],
+                y=df_surp_monthly["nuc_twh"],
+                name="Kernenergie overschot [TWh]",
+                marker_color="#6a1b9a",
+            )
+        )
     fig_neg_month.update_layout(
         barmode="group",
         title="Maandoverzicht: Proportioneel Overschot per Bron bij Restvraag < 0 [TWh]",
