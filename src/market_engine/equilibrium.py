@@ -80,6 +80,7 @@ class LcoeParams(BaseModel):
     nuc_opex_eur_kw_yr: float = Field(default=120.0, ge=0.0)
     nuc_opex_var_eur_mwh: float = Field(default=10.0, ge=0.0)
     nuc_life_yr: int = Field(default=50, ge=10, le=80)
+    nuc_build_years: int = Field(default=10, ge=0, le=25)
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,13 @@ def _crf(wacc: float, years: int) -> float:
     if wacc <= 1e-9:
         return 1.0 / float(years)
     return wacc * (1.0 + wacc) ** years / ((1.0 + wacc) ** years - 1.0)
+
+
+def _idc_factor(wacc: float, build_years: int) -> float:
+    """Interest During Construction (IDC) multiplier assuming uniform annual spend over `build_years`."""
+    if wacc <= 1e-9 or build_years <= 0:
+        return 1.0
+    return float(sum((1.0 + wacc) ** (k - 0.5) for k in range(1, build_years + 1)) / build_years)
 
 
 def _weighted_avg_eur_mwh(power_gw: np.ndarray, epex_eur_mwh: np.ndarray) -> Optional[float]:
@@ -248,12 +256,13 @@ def evaluate_system_economics(
         )
     )
 
-    # 3b. Nuclear baseload (must-run)
+    # 3b. Nuclear baseload (must-run), including Interest During Construction (IDC) over `nuc_build_years`
     nuc_arr = rl.nuclear_gen_gw if rl.nuclear_gen_gw is not None else np.zeros_like(pv_arr)
     if config.nl_nuclear_gw > 1e-6:
         nuc_twh = float(np.sum(nuc_arr) * DT_HOURS / 1000.0)
         nuc_flh = nuc_twh * 1000.0 / config.nl_nuclear_gw
-        nuc_fixed_eur = (lcoe.nuc_capex_eur_kw * _crf(lcoe.wacc, lcoe.nuc_life_yr) + lcoe.nuc_opex_eur_kw_yr) * (config.nl_nuclear_gw * 1e6)
+        nuc_capex_eff = lcoe.nuc_capex_eur_kw * _idc_factor(lcoe.wacc, lcoe.nuc_build_years)
+        nuc_fixed_eur = (nuc_capex_eff * _crf(lcoe.wacc, lcoe.nuc_life_yr) + lcoe.nuc_opex_eur_kw_yr) * (config.nl_nuclear_gw * 1e6)
         nuc_lcoe = ((nuc_fixed_eur / (nuc_twh * 1e6)) + lcoe.nuc_opex_var_eur_mwh) if nuc_twh > 1e-6 else None
         nuc_cap = _weighted_avg_eur_mwh(nuc_arr, epex)
         nuc_margin = (nuc_cap - nuc_lcoe) if (nuc_cap is not None and nuc_lcoe is not None) else None

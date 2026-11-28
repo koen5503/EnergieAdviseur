@@ -1843,10 +1843,30 @@ with tab_lcoe:
         won_life = int(st.number_input("Wind land Levensduur [jr]", 10, 40, 25, step=1, key="lcoe_won_life"))
 
         st.markdown("#### ☢️ Kerncentrale (Must-Run)")
-        nuc_capex = st.number_input("Kern CAPEX [€/kW]", 2000.0, 15000.0, 6500.0, step=250.0, key="lcoe_nuc_capex")
+        nuc_capex = st.number_input("Kern Overnight CAPEX [€/kW]", 2000.0, 15000.0, 6500.0, step=250.0, key="lcoe_nuc_capex")
+        nuc_build_yr = int(
+            st.number_input(
+                "Kern Bouwtijd [jr] (IDC bouwrente)",
+                0,
+                25,
+                10,
+                step=1,
+                key="lcoe_nuc_build_yr",
+                help="Bouwtijd vóór ingebruikname. Verhoogt effectieve CAPEX met bouwrente (IDC) bij de ingestelde WACC.",
+            )
+        )
         nuc_opex_fix = st.number_input("Kern OPEX vast [€/kW/jr]", 0.0, 400.0, 120.0, step=5.0, key="lcoe_nuc_opex_fix")
         nuc_opex_var = st.number_input("Kern Brandstof + OPEX var [€/MWh]", 0.0, 50.0, 10.0, step=1.0, key="lcoe_nuc_opex_var")
         nuc_life = int(st.number_input("Kern Levensduur [jr]", 20, 80, 50, step=5, key="lcoe_nuc_life"))
+        nuc_idc = (
+            float(sum((1.0 + wacc) ** (k - 0.5) for k in range(1, nuc_build_yr + 1)) / nuc_build_yr)
+            if (wacc > 1e-9 and nuc_build_yr > 0)
+            else 1.0
+        )
+        nuc_capex_eff = nuc_capex * nuc_idc
+        st.caption(
+            f"Bouwrente (IDC): **+{(nuc_idc - 1.0) * 100.0:.1f}%** → eff. CAPEX **€ {nuc_capex_eff:,.0f}/kW**"
+        )
 
     with col_c:
         st.markdown("#### 🔋 Grid BESS (LCOS)")
@@ -1871,9 +1891,9 @@ with tab_lcoe:
     # 3. Onshore Wind LCOE [EUR/MWh]
     lcoe_won_mwh = ((won_capex * _crf(wacc, won_life) + won_opex) / flh_wind_on * 1000.0) if flh_wind_on > 1.0 else None
 
-    # 3b. Nuclear LCOE [EUR/MWh]
+    # 3b. Nuclear LCOE [EUR/MWh] (including IDC bouwrente over nuc_build_yr)
     lcoe_nuc_mwh = (
-        ((nuc_capex * _crf(wacc, nuc_life) + nuc_opex_fix) / flh_nuclear * 1000.0 + nuc_opex_var)
+        ((nuc_capex_eff * _crf(wacc, nuc_life) + nuc_opex_fix) / flh_nuclear * 1000.0 + nuc_opex_var)
         if flh_nuclear > 1.0
         else None
     )
@@ -2178,6 +2198,7 @@ with tab_eq:
                 nuc_opex_eur_kw_yr=float(st.session_state.get("lcoe_nuc_opex_fix", 120.0)),
                 nuc_opex_var_eur_mwh=float(st.session_state.get("lcoe_nuc_opex_var", 10.0)),
                 nuc_life_yr=int(st.session_state.get("lcoe_nuc_life", 50)),
+                nuc_build_years=int(st.session_state.get("lcoe_nuc_build_yr", 10)),
             )
             eq_base_cfg = MarketScenarioConfig(
                 year=target_year,
