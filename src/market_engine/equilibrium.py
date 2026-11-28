@@ -680,13 +680,15 @@ def solve_market_equilibrium(
         if objective == "min_price_breakeven":
             loss_penalty = sum(max(0.0, -m) ** 2 for m in margins)
             return float(econ.weighted_load_price_eur_mwh + 5.0 * loss_penalty + autarky_penalty)
-        loss_penalty = sum(max(0.0, -m) ** 2 for m in margins)
-        return float(econ.total_system_cost_beur * 100.0 + 1.5 * loss_penalty + autarky_penalty)
+        # min_system_cost (Social Planner): pure total annual system cost [B EUR] + autarky constraint
+        return float(econ.total_system_cost_beur * 100.0 + autarky_penalty)
 
     # Phase 1: Damped Walrasian tâtonnement (economic entry/exit dynamics)
-    # Simultaneously scales every free capacity up when profitable (margin > 0) and down when losing (margin < 0),
-    # while solving scarcity_threshold_gw exactly at every step -> converges PV, Wind, BESS & Gas rapidly!
-    tat_iters = min(max(30, max_evals // 2), 50)
+    # Used for Boiteux & min_price_breakeven (warm-start onto zero-loss frontier).
+    # For min_system_cost (Social Planner), skip profit-margin tâtonnement so profitable
+    # but cost-increasing assets (e.g. high-CAPEX nuclear) are never forced upward; instead
+    # allocate the full budget to direct Powell minimization of total_system_cost_beur.
+    tat_iters = 0 if objective == "min_system_cost" else min(max(30, max_evals // 2), 50)
     vals_cur = dict(current_vals)
     best_score = float("inf")
     best_snapshot: Optional[tuple[MarketScenarioConfig, PriceModelParams, float, dict[str, float], SystemEconomics]] = None
@@ -698,6 +700,22 @@ def solve_market_equilibrium(
         "Kernenergie": ["nl_nuclear_gw"],
         "Grid BESS (Batterij)": ["grid_battery_gw", "grid_battery_gwh"],
     }
+
+    if tat_iters == 0:
+        # Evaluate current starting point (and nuclear=0 probe if nuclear is free) before Powell
+        eval_counter[0] += 1
+        cfg_0, params_0, elec_0, vals_0, _, _, econ_0 = _eval_fast_point(vals_cur, polish_scarcity=False)
+        best_score = _score_econ(econ_0, vals_ref=vals_0)
+        best_snapshot = (cfg_0, params_0, elec_0, dict(vals_0), econ_0)
+        if "nl_nuclear_gw" in vars_to_opt and vals_cur.get("nl_nuclear_gw", 0.0) > 0.0:
+            probe_no_nuc = dict(vals_cur)
+            probe_no_nuc["nl_nuclear_gw"] = 0.0
+            eval_counter[0] += 1
+            cfg_n, params_n, elec_n, vals_n, _, _, econ_n = _eval_fast_point(probe_no_nuc, polish_scarcity=False)
+            sc_n = _score_econ(econ_n, vals_ref=vals_n)
+            if sc_n < best_score:
+                best_score = sc_n
+                best_snapshot = (cfg_n, params_n, elec_n, dict(vals_n), econ_n)
 
     for step_idx in range(tat_iters):
         eval_counter[0] += 1
@@ -762,6 +780,7 @@ def solve_market_equilibrium(
     if rem_evals >= 12 and powell_vars and objective != "boiteux":
         x0_p = np.array([best_vals[v] for v in powell_vars], dtype=float)
         bnds_p = [default_bounds[v] for v in powell_vars]
+        polish_scarc_p = objective != "min_system_cost"
 
         def _powell_loss(x_vec: np.ndarray) -> float:
             eval_counter[0] += 1
@@ -769,7 +788,7 @@ def solve_market_equilibrium(
             for v, val in zip(powell_vars, x_vec):
                 lo, hi = default_bounds[v]
                 cand[v] = float(np.clip(val, lo, hi))
-            _, _, _, vals_c, _, _, ec = _eval_fast_point(cand, polish_scarcity=True)
+            _, _, _, vals_c, _, _, ec = _eval_fast_point(cand, polish_scarcity=polish_scarc_p)
             return _score_econ(ec, vals_ref=vals_c)
 
         res = minimize(
@@ -783,7 +802,7 @@ def solve_market_equilibrium(
         for v, val in zip(powell_vars, res.x):
             lo, hi = default_bounds[v]
             cand_best[v] = float(np.clip(val, lo, hi))
-        cfg_p, params_p, elec_p, vals_p, _, _, econ_p = _eval_fast_point(cand_best, polish_scarcity=True)
+        cfg_p, params_p, elec_p, vals_p, _, _, econ_p = _eval_fast_point(cand_best, polish_scarcity=polish_scarc_p)
         if _score_econ(econ_p, vals_ref=vals_p) < best_score:
             best_cfg, best_params, best_elec_gw, best_vals, prelim_econ = cfg_p, params_p, elec_p, vals_p, econ_p
 
@@ -805,7 +824,8 @@ def solve_market_equilibrium(
         best_exact_score = float("inf")
         best_exact_pack: Optional[tuple[MarketScenarioConfig, PriceModelParams, float, dict[str, float], SystemEconomics]] = None
 
-        n_exact_steps = 6
+        # For min_system_cost, do a single exact verification pass (do NOT apply profit-margin tâtonnement!)
+        n_exact_steps = 1 if objective == "min_system_cost" else 6
         for ex_idx in range(n_exact_steps):
             eval_counter[0] += 1
             upd_ex: dict[str, float] = {
