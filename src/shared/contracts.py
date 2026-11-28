@@ -193,6 +193,17 @@ class MarketScenarioConfig(BaseModel):
         description="Optional NL offshore wind capacity [GW]. If None and nl_wind_onshore_gw is None, nl_wind_gw uses combined nl_wind_cf.",
     )
     de_wind_gw: float = Field(ge=0.0, description="Installed German wind capacity influencing cross-border merit-order [GW]")
+    nl_nuclear_gw: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Installed nuclear baseload capacity in the Netherlands [GW] (default 0.0)",
+    )
+    nuclear_availability: float = Field(
+        default=0.90,
+        ge=0.0,
+        le=1.0,
+        description="Nuclear fleet availability / capacity factor in [0.0, 1.0] (default 0.90)",
+    )
     grid_battery_gwh: float = Field(ge=0.0, description="Utility-scale battery storage capacity [GWh]")
     grid_battery_gw: float = Field(ge=0.0, description="Utility-scale battery power rating [GW]")
     ttf_gas_eur_mwh: float = Field(gt=0.0, description="TTF Natural Gas commodity price [EUR/MWh_th]")
