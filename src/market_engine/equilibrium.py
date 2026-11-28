@@ -111,6 +111,9 @@ class SystemEconomics:
     h2_produced_twh: float = 0.0
     h2_usable_twh: float = 0.0
     h2_needed_twh: float = 0.0
+    h2_turbine_needed_twh: float = 0.0
+    h2_target_surplus_twh: float = 0.0
+    h2_net_surplus_twh: float = 0.0
     h2_coverage_pct: float = 0.0
     h2_fuel_price_eur_mwh: Optional[float] = None
 
@@ -154,13 +157,15 @@ def evaluate_system_economics(
     electrolyzer_gw: float = 0.0,
     autarkic_h2: bool = False,
     h2_storage_loss_pct: float = 0.10,
+    h2_export_surplus_twh: float = 0.0,
 ) -> SystemEconomics:
     """Evaluates per-player LCOE vs. capture price, margins, and total system cost.
 
     When ``autarkic_h2=True``, the dispatchable turbine burns self-produced green H2
     (zero CO2 emissions, fuel price derived from electrolyzer LCOH adjusted for
     underground storage loss ``h2_storage_loss_pct``) and H2 self-sufficiency metrics
-    are populated.
+    are populated, including an optional extra H2 surplus target ``h2_export_surplus_twh``
+    [TWh_H2/year] for industry/chemistry/export.
     """
     epex = np.asarray(epex_eur_mwh, dtype=float)
     pv_arr = rl.pv_gen_gw
@@ -182,7 +187,10 @@ def evaluate_system_economics(
     elec_twh = float(np.sum(elec_arr) * DT_HOURS / 1000.0)
     h2_produced_twh = elec_twh * lcoe.elec_eff
     h2_usable_twh = h2_produced_twh * storage_retention
-    h2_needed_twh = fossil_twh / lcoe.gas_eff if lcoe.gas_eff > 1e-6 else 0.0
+    h2_turbine_needed_twh = fossil_twh / lcoe.gas_eff if lcoe.gas_eff > 1e-6 else 0.0
+    h2_target_surplus = max(0.0, float(h2_export_surplus_twh)) if autarkic_h2 else 0.0
+    h2_needed_twh = h2_turbine_needed_twh + h2_target_surplus
+    h2_net_surplus_twh = h2_usable_twh - h2_turbine_needed_twh
     h2_coverage_pct = (100.0 * h2_usable_twh / h2_needed_twh) if h2_needed_twh > 1e-6 else 100.0
 
     elec_fixed_eur = (lcoe.elec_capex_eur_kw * _crf(lcoe.wacc, lcoe.elec_life_yr) + lcoe.elec_opex_eur_kw_yr) * (electrolyzer_gw * 1e6)
@@ -391,6 +399,9 @@ def evaluate_system_economics(
         h2_produced_twh=h2_produced_twh,
         h2_usable_twh=h2_usable_twh,
         h2_needed_twh=h2_needed_twh,
+        h2_turbine_needed_twh=h2_turbine_needed_twh,
+        h2_target_surplus_twh=h2_target_surplus,
+        h2_net_surplus_twh=h2_net_surplus_twh,
         h2_coverage_pct=h2_coverage_pct,
         h2_fuel_price_eur_mwh=h2_fuel_price_eur_mwh,
     )
@@ -406,6 +417,7 @@ def _polish_scarcity_for_gas_breakeven(
     bounds: tuple[float, float],
     autarkic_h2: bool = False,
     h2_storage_loss_pct: float = 0.10,
+    h2_export_surplus_twh: float = 0.0,
 ) -> tuple[float, np.ndarray, SystemEconomics]:
     """Fast 1D bisection on `scarcity_threshold_gw` so gas / H2 CCGT margin ≈ 0."""
     lo, hi = bounds
@@ -421,6 +433,7 @@ def _polish_scarcity_for_gas_breakeven(
             electrolyzer_gw=electrolyzer_gw,
             autarkic_h2=autarkic_h2,
             h2_storage_loss_pct=h2_storage_loss_pct,
+            h2_export_surplus_twh=h2_export_surplus_twh,
         )
         gas_p = next((pl for pl in econ.players if "centrale" in pl.name.lower()), None)
         margin = gas_p.margin_eur_mwh if (gas_p is not None and gas_p.margin_eur_mwh is not None) else 0.0
@@ -464,6 +477,7 @@ def solve_market_equilibrium(
     verify_endogenous_bess: bool = True,
     autarkic_h2: bool = False,
     h2_storage_loss_pct: float = 0.10,
+    h2_export_surplus_twh: float = 0.0,
 ) -> EquilibriumResult:
     """Finds optimal installed capacities & scarcity threshold for the chosen market objective.
 
@@ -573,6 +587,7 @@ def solve_market_equilibrium(
             electrolyzer_gw=elec_gw_val,
             autarkic_h2=autarkic_h2,
             h2_storage_loss_pct=h2_storage_loss_pct,
+            h2_export_surplus_twh=h2_export_surplus_twh,
         )
         # In autarkic mode, couple endogenous H2 LCOH (incl. storage loss) back into turbine fuel price
         if autarkic_h2 and econ.h2_fuel_price_eur_mwh is not None:
@@ -588,6 +603,7 @@ def solve_market_equilibrium(
                 electrolyzer_gw=elec_gw_val,
                 autarkic_h2=True,
                 h2_storage_loss_pct=h2_storage_loss_pct,
+                h2_export_surplus_twh=h2_export_surplus_twh,
             )
 
         # Solve scarcity_threshold_gw analytically via 1D bisection so Gas/H2 CCGT is always break-even
@@ -602,6 +618,7 @@ def solve_market_equilibrium(
                 bounds=default_bounds["scarcity_threshold_gw"],
                 autarkic_h2=autarkic_h2,
                 h2_storage_loss_pct=h2_storage_loss_pct,
+                h2_export_surplus_twh=h2_export_surplus_twh,
             )
             vals["scarcity_threshold_gw"] = s_opt
             params = params.model_copy(update={"scarcity_threshold_gw": s_opt})
@@ -825,6 +842,7 @@ def solve_market_equilibrium(
                 econ_pre = evaluate_system_economics(
                     epex_ex, rl_ex, cfg_ex, lcoe,
                     electrolyzer_gw=elec_ex, autarkic_h2=True, h2_storage_loss_pct=h2_storage_loss_pct,
+                    h2_export_surplus_twh=h2_export_surplus_twh,
                 )
                 if econ_pre.h2_fuel_price_eur_mwh is not None:
                     cfg_ex = cfg_ex.model_copy(
@@ -846,6 +864,7 @@ def solve_market_equilibrium(
                     bounds=default_bounds["scarcity_threshold_gw"],
                     autarkic_h2=autarkic_h2,
                     h2_storage_loss_pct=h2_storage_loss_pct,
+                    h2_export_surplus_twh=h2_export_surplus_twh,
                 )
                 exact_vals["scarcity_threshold_gw"] = s_ex
                 params_ex = params_ex.model_copy(update={"scarcity_threshold_gw": s_ex})
@@ -853,6 +872,7 @@ def solve_market_equilibrium(
                 econ_ex = evaluate_system_economics(
                     epex_ex, rl_ex, cfg_ex, lcoe,
                     electrolyzer_gw=elec_ex, autarkic_h2=autarkic_h2, h2_storage_loss_pct=h2_storage_loss_pct,
+                    h2_export_surplus_twh=h2_export_surplus_twh,
                 )
 
             best_cfg = cfg_ex
@@ -916,6 +936,7 @@ def solve_market_equilibrium(
             econ_pre_polish = evaluate_system_economics(
                 epex_final, rl_final, best_cfg, lcoe,
                 electrolyzer_gw=best_elec_gw, autarkic_h2=True, h2_storage_loss_pct=h2_storage_loss_pct,
+                h2_export_surplus_twh=h2_export_surplus_twh,
             )
             if econ_pre_polish.h2_fuel_price_eur_mwh is not None:
                 best_cfg = best_cfg.model_copy(
@@ -937,12 +958,14 @@ def solve_market_equilibrium(
                 bounds=default_bounds["scarcity_threshold_gw"],
                 autarkic_h2=autarkic_h2,
                 h2_storage_loss_pct=h2_storage_loss_pct,
+                h2_export_surplus_twh=h2_export_surplus_twh,
             )
             best_vals["scarcity_threshold_gw"] = polished_s
         else:
             final_econ = evaluate_system_economics(
                 epex_final, rl_final, best_cfg, lcoe,
                 electrolyzer_gw=best_elec_gw, autarkic_h2=autarkic_h2, h2_storage_loss_pct=h2_storage_loss_pct,
+                h2_export_surplus_twh=h2_export_surplus_twh,
             )
 
     # Round capacities cleanly to dashboard slider steps

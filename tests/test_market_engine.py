@@ -934,12 +934,14 @@ def test_equilibrium_solver_autarkic_h2_mode(weather_2030: pd.DataFrame) -> None
         verify_endogenous_bess=False,
         autarkic_h2=True,
         h2_storage_loss_pct=0.15,
+        h2_export_surplus_twh=10.0,
     )
 
     assert res.best_values["co2_eur_ton"] == 0.0
     assert res.economics.h2_fuel_price_eur_mwh is not None and res.economics.h2_fuel_price_eur_mwh > 30.0
     assert abs(res.economics.h2_usable_twh - res.economics.h2_produced_twh * 0.85) < 1e-6
     assert res.economics.h2_coverage_pct >= 99.0
+    assert res.economics.h2_net_surplus_twh >= 9.5
 
 
 def test_nuclear_zero_default_is_exact_no_op(weather_2030: pd.DataFrame) -> None:

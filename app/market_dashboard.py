@@ -143,6 +143,7 @@ _CFG_EXTRA_DEFAULTS: dict[str, object] = {
     "cfg_forecast_noise": 0.05,
     "cfg_autarkic_h2": False,
     "cfg_h2_storage_loss_pct": 10.0,
+    "cfg_h2_export_surplus_twh": 0.0,
 }
 for _k, _v in _CFG_EXTRA_DEFAULTS.items():
     if _k not in st.session_state:
@@ -162,6 +163,7 @@ _SCENARIO_KEYS: list[str] = [
     "cfg_electrolyzer_wtp",
     "cfg_autarkic_h2",
     "cfg_h2_storage_loss_pct",
+    "cfg_h2_export_surplus_twh",
     "cfg_extra_industrial_gw",
     "cfg_ev_fleet_twh",
     "cfg_ev_smart_share",
@@ -307,6 +309,14 @@ h2_storage_loss_pct = st.sidebar.slider(
     step=1.0,
     key="cfg_h2_storage_loss_pct",
     help="Verliespercentage bij compressie en opslag/terugwinning van waterstof in lege gasvelden of zoutcavernes.",
+)
+h2_export_surplus_twh = st.sidebar.slider(
+    "Extra H₂-overschot (industrie/chemie) [TWh_H2/jr]",
+    0.0,
+    100.0,
+    step=1.0,
+    key="cfg_h2_export_surplus_twh",
+    help="Gewenst netto waterstof-overschot bovenop het eigen verbruik van de H₂-centrales (1 TWh_H2 ≈ 30 kton H₂).",
 )
 
 st.sidebar.subheader("⚡ Elektrificatie & Vraag (2025–2050)")
@@ -743,18 +753,22 @@ if autarkic_h2:
     _ccgt_eff_live = float(st.session_state.get("lcoe_gas_eff", 58.0)) / 100.0
     _h2_prod_twh = (elec_gwh / 1000.0) * _elec_eff_live
     _h2_usable_twh = _h2_prod_twh * max(0.1, 1.0 - h2_storage_loss_pct / 100.0)
-    _h2_need_twh = fossil_twh / _ccgt_eff_live if _ccgt_eff_live > 1e-6 else 0.0
+    _h2_turb_twh = fossil_twh / _ccgt_eff_live if _ccgt_eff_live > 1e-6 else 0.0
+    _h2_need_twh = _h2_turb_twh + h2_export_surplus_twh
+    _h2_net_surplus = _h2_usable_twh - _h2_turb_twh
     _h2_cov_pct = (100.0 * _h2_usable_twh / _h2_need_twh) if _h2_need_twh > 1e-6 else 100.0
+    _surp_txt = f" + doel-overschot **{h2_export_surplus_twh:.0f} TWh_H2**" if h2_export_surplus_twh > 0.0 else ""
     if _h2_cov_pct >= 99.5:
         st.success(
-            f"🔋 **Autarkisch H₂-systeem: {_h2_cov_pct:.0f}% zelfvoorzienend** — "
+            f"🔋 **Autarkisch H₂-systeem: {_h2_cov_pct:.0f}% dekking** — "
             f"H₂ bruikbaar na {h2_storage_loss_pct:.0f}% opslagverlies: **{_h2_usable_twh:.1f} TWh_H2** "
-            f"(bruto {_h2_prod_twh:.1f} TWh_H2) vs. benodigd voor H₂-centrales: **{_h2_need_twh:.1f} TWh_H2** (CO₂ = 0)."
+            f"vs. H₂-centrales **{_h2_turb_twh:.1f} TWh_H2**{_surp_txt} "
+            f"(netto over: **{_h2_net_surplus:+.1f} TWh_H2 ≈ {_h2_net_surplus * 30.0:+.0f} kton H₂**, CO₂ = 0)."
         )
     else:
         st.warning(
             f"🔋 **Autarkisch H₂-systeem: {_h2_cov_pct:.0f}% dekking (tekort van {_h2_need_twh - _h2_usable_twh:.1f} TWh_H2)** — "
-            f"H₂ bruikbaar na {h2_storage_loss_pct:.0f}% opslagverlies: **{_h2_usable_twh:.1f} TWh_H2** vs. benodigd: **{_h2_need_twh:.1f} TWh_H2**. "
+            f"H₂ bruikbaar: **{_h2_usable_twh:.1f} TWh_H2** vs. H₂-centrales **{_h2_turb_twh:.1f} TWh_H2**{_surp_txt}. "
             f"Verhoog elektrolyser/opwek of gebruik tabblad **⚖️ Marktevenwicht Solver**."
         )
 
@@ -2143,8 +2157,20 @@ with tab_eq:
     )
     if eq_autarkic_h2:
         eq_target_h2 = 5.0
-        v4.caption("🌿 Autarkisch: H₂-prijs volgt endogeen uit eigen LCOH (geen externe doelprijs).")
+        eq_h2_surplus_twh = float(
+            v4.number_input(
+                "Gewenst H₂-overschot [TWh_H2/jr]",
+                0.0,
+                100.0,
+                float(h2_export_surplus_twh),
+                step=5.0,
+                key="eq_h2_surplus_twh",
+                help="Extra netto waterstof overhouden bovenop H₂-centrales (bijv. voor industrie/chemie; 1 TWh_H2 ≈ 30 kton H₂).",
+            )
+        )
+        v4.caption(f"≈ **{eq_h2_surplus_twh * 30.0:.0f} kton H₂/jr** over (H₂-prijs endogeen uit LCOH).")
     else:
+        eq_h2_surplus_twh = 0.0
         eq_target_h2 = v4.number_input("Externe doelprijs H₂ [€/kg]", 1.0, 15.0, 5.0, step=0.5, key="eq_target_h2")
 
     free_vars: list[str] = []
@@ -2240,9 +2266,11 @@ with tab_eq:
                     verify_endogenous_bess=eq_verify_bess,
                     autarkic_h2=eq_autarkic_h2,
                     h2_storage_loss_pct=h2_storage_loss_pct / 100.0,
+                    h2_export_surplus_twh=eq_h2_surplus_twh,
                 )
             st.session_state["eq_last_result"] = eq_res
             st.session_state["eq_last_autarkic"] = eq_autarkic_h2
+            st.session_state["eq_last_h2_surplus"] = eq_h2_surplus_twh
 
     eq_res = st.session_state.get("eq_last_result")
     eq_was_autarkic = bool(st.session_state.get("eq_last_autarkic", False))
@@ -2262,23 +2290,29 @@ with tab_eq:
         ek5.metric("Max |marge|", f"€ {econ.max_abs_margin_eur_mwh:.1f} /MWh")
 
         if eq_was_autarkic or econ.h2_produced_twh > 0.0:
-            h1, h2, h3, h4 = st.columns(4)
-            h1.metric("H₂ bruikbaar (na opslagverlies)", f"{econ.h2_usable_twh:.1f} TWh_H2", f"Bruto: {econ.h2_produced_twh:.1f} TWh_H2", delta_color="off")
-            h2.metric("H₂ benodigd (H₂-centrales)", f"{econ.h2_needed_twh:.1f} TWh_H2")
+            h1, h2, h3, h4, h5 = st.columns(5)
+            h1.metric("H₂ bruikbaar (na verlies)", f"{econ.h2_usable_twh:.1f} TWh_H2", f"Bruto: {econ.h2_produced_twh:.1f} TWh_H2", delta_color="off")
+            h2.metric("H₂ benodigd (centrales)", f"{econ.h2_turbine_needed_twh:.1f} TWh_H2", f"Totaal doel: {econ.h2_needed_twh:.1f} TWh_H2", delta_color="off")
             h3.metric(
-                "H₂-zelfvoorziening (autarkie)",
+                "Netto H₂-overschot",
+                f"{econ.h2_net_surplus_twh:+.1f} TWh_H2",
+                f"Doel: {econ.h2_target_surplus_twh:.1f} TWh (≈ {econ.h2_net_surplus_twh * 30.0:+.0f} kton)",
+                delta_color="normal" if econ.h2_net_surplus_twh >= econ.h2_target_surplus_twh - 0.5 else "inverse",
+            )
+            h4.metric(
+                "H₂-dekking (totaal doel)",
                 f"{econ.h2_coverage_pct:.0f}%",
                 "Autarkisch ✓" if econ.h2_coverage_pct >= 99.5 else "Tekort",
                 delta_color="normal" if econ.h2_coverage_pct >= 99.5 else "inverse",
             )
-            h4.metric(
+            h5.metric(
                 "Endogene H₂-brandstofprijs",
                 f"€ {bv.get('ttf_gas_eur_mwh', ttf_gas):.0f} /MWh_th",
                 f"≈ € {bv.get('ttf_gas_eur_mwh', ttf_gas) * 33.33 / 1000.0:.2f}/kg H₂ (CO₂=0)",
                 delta_color="off",
             )
 
-        def _apply_eq_solution(vals: dict[str, float], apply_autarkic: bool) -> None:
+        def _apply_eq_solution(vals: dict[str, float], apply_autarkic: bool, target_surplus: float) -> None:
             st.session_state["cfg_nl_pv_gw"] = float(vals["nl_pv_gw"])
             st.session_state["cfg_nl_wind_offshore_gw"] = float(vals["nl_wind_offshore_gw"])
             st.session_state["cfg_nl_wind_onshore_gw"] = float(vals["nl_wind_onshore_gw"])
@@ -2290,6 +2324,7 @@ with tab_eq:
             st.session_state["cfg_scarcity_threshold_gw"] = float(vals["scarcity_threshold_gw"])
             if apply_autarkic:
                 st.session_state["cfg_autarkic_h2"] = True
+                st.session_state["cfg_h2_export_surplus_twh"] = float(target_surplus)
                 if "ttf_gas_eur_mwh" in vals:
                     st.session_state["cfg_ttf_gas"] = float(np.clip(vals["ttf_gas_eur_mwh"], 15.0, 350.0))
                 st.session_state["cfg_co2_price"] = 0.0
@@ -2298,7 +2333,7 @@ with tab_eq:
             "✅ Neem alle solver-resultaten over als dashboard-parameters",
             type="primary",
             on_click=_apply_eq_solution,
-            args=(bv, eq_was_autarkic),
+            args=(bv, eq_was_autarkic, float(st.session_state.get("eq_last_h2_surplus", 0.0))),
             key="btn_apply_eq_solution",
         )
 
