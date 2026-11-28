@@ -724,8 +724,73 @@ p7.metric(
     help=f"Vollasturen elektrolyser: {flh_elec:,.0f} u ({elec_gwh / 1000.0:.2f} TWh)" if electrolyzer_gw > 0 else "Zet elektrolyser-vermogen > 0 GW.",
 )
 
-# Consumer weighted bare market prices (kale EPEX, EUR/kWh)
-c1, c2, c3, c4 = st.columns(4)
+# Live total annual system cost [B EUR/year] (matches LCOE tab & Equilibrium Solver, visible on every tab)
+def _live_crf(rate: float, years: int) -> float:
+    if years <= 0:
+        return 1.0
+    if rate <= 1e-9:
+        return 1.0 / years
+    f = (1.0 + rate) ** years
+    return (rate * f) / (f - 1.0)
+
+
+_w_live = float(st.session_state.get("lcoe_wacc", 6.0)) / 100.0
+_nuc_by_live = int(st.session_state.get("lcoe_nuc_build_yr", 10))
+_nuc_idc_live = (
+    float(sum((1.0 + _w_live) ** (k - 0.5) for k in range(1, _nuc_by_live + 1)) / _nuc_by_live)
+    if (_w_live > 1e-9 and _nuc_by_live > 0)
+    else 1.0
+)
+_cost_pv_b = (
+    (float(st.session_state.get("lcoe_pv_capex", 650.0)) * _live_crf(_w_live, int(st.session_state.get("lcoe_pv_life", 25)))
+     + float(st.session_state.get("lcoe_pv_opex", 12.0)))
+    * nl_pv_gw / 1000.0
+)
+_cost_woff_b = (
+    (float(st.session_state.get("lcoe_woff_capex", 2400.0)) * _live_crf(_w_live, int(st.session_state.get("lcoe_woff_life", 25)))
+     + float(st.session_state.get("lcoe_woff_opex", 65.0)))
+    * nl_wind_offshore_gw / 1000.0
+)
+_cost_won_b = (
+    (float(st.session_state.get("lcoe_won_capex", 1350.0)) * _live_crf(_w_live, int(st.session_state.get("lcoe_won_life", 25)))
+     + float(st.session_state.get("lcoe_won_opex", 35.0)))
+    * nl_wind_onshore_gw / 1000.0
+)
+_cost_nuc_b = (
+    (float(st.session_state.get("lcoe_nuc_capex", 6500.0)) * _nuc_idc_live * _live_crf(_w_live, int(st.session_state.get("lcoe_nuc_life", 50)))
+     + float(st.session_state.get("lcoe_nuc_opex_fix", 120.0)))
+    * nl_nuclear_gw / 1000.0
+    + nuclear_twh * float(st.session_state.get("lcoe_nuc_opex_var", 10.0)) / 1000.0
+)
+_gas_peak_live = float(np.max(fossil_arr)) if len(fossil_arr) > 0 else 0.0
+_gas_eff_live = float(st.session_state.get("lcoe_gas_eff", 50.0)) / 100.0
+_gas_var_live = float(st.session_state.get("lcoe_gas_opex_var", 4.0))
+_gas_fix_b = (
+    (float(st.session_state.get("lcoe_gas_capex", 950.0)) * _live_crf(_w_live, int(st.session_state.get("lcoe_gas_life", 25)))
+     + float(st.session_state.get("lcoe_gas_opex_fix", 25.0)))
+    * _gas_peak_live / 1000.0
+)
+_elec_fix_b = (
+    (float(st.session_state.get("lcoe_elec_capex", 1400.0)) * _live_crf(_w_live, int(st.session_state.get("lcoe_elec_life", 15)))
+     + float(st.session_state.get("lcoe_elec_opex", 40.0)))
+    * electrolyzer_gw / 1000.0
+)
+if autarkic_h2:
+    _cost_gas_elec_b = _gas_fix_b + fossil_twh * _gas_var_live / 1000.0 + _elec_fix_b
+else:
+    _gas_srmc_live = (ttf_gas / max(_gas_eff_live, 0.1)) + (0.4 * co2_price) + _gas_var_live
+    _cost_gas_elec_b = _gas_fix_b + fossil_twh * _gas_srmc_live / 1000.0
+_cost_bess_b = (
+    (float(st.session_state.get("lcoe_bess_capex_e", 220.0)) * grid_battery_gwh
+     + float(st.session_state.get("lcoe_bess_capex_p", 150.0)) * grid_battery_gw)
+    * _live_crf(_w_live, int(st.session_state.get("lcoe_bess_life", 15)))
+    + float(st.session_state.get("lcoe_bess_opex", 6.0)) * grid_battery_gw
+) / 1000.0
+total_system_cost_beur = _cost_pv_b + _cost_woff_b + _cost_won_b + _cost_nuc_b + _cost_gas_elec_b + _cost_bess_b
+sys_cost_eur_kwh = (total_system_cost_beur / total_load_twh) if total_load_twh > 1e-6 else 0.0
+
+# Consumer weighted bare market prices (kale EPEX, EUR/kWh) & Live Total System Cost
+c1, c2, c3, c4, c5 = st.columns(5)
 c1.metric(
     "🔥 Prijs Warmtepomp (kale EPEX)",
     f"€ {p_hp_kwh:.3f} /kWh" if p_hp_kwh is not None else "—",
@@ -751,6 +816,18 @@ c4.metric(
     "⚖️ Gem. EPEX (ongewogen)",
     f"€ {p_epex_avg_kwh:.3f} /kWh",
     help="Tijdsgemiddelde (ongewogen) kale EPEX-spotprijs over het hele jaar.",
+)
+c5.metric(
+    "🏛️ Totale systeemkosten",
+    f"€ {total_system_cost_beur:.2f} mld/jr",
+    f"€ {sys_cost_eur_kwh:.3f} /kWh (op {total_load_twh:.0f} TWh)",
+    delta_color="off",
+    help=(
+        f"Jaarlijkse integrale kosten (CAPEX+OPEX+brandstof+CO₂): "
+        f"Zon € {_cost_pv_b:.1f} · Wind zee € {_cost_woff_b:.1f} · Wind land € {_cost_won_b:.1f} · "
+        f"Kern € {_cost_nuc_b:.1f} · BESS € {_cost_bess_b:.1f} · "
+        f"{'H₂-centrale+Elek' if autarkic_h2 else 'Gascentrale'} € {_cost_gas_elec_b:.1f} mld/jr."
+    ),
 )
 
 if autarkic_h2:
