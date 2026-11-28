@@ -62,6 +62,7 @@ class ResidualLoadResult:
     ev_load_gw: Optional[np.ndarray] = None
     hp_load_gw: Optional[np.ndarray] = None
     total_load_gw: Optional[np.ndarray] = None
+    nuclear_gen_gw: Optional[np.ndarray] = None
 
 
 def dispatch_electrolyzers(
@@ -440,14 +441,20 @@ def compute_residual_load(
         * config.de_wind_gw,
     )
 
-    raw_renewable_gw = pv_gen_gw + wind_gen_gw + de_wind_effect_gw
+    nuclear_gen_gw = np.full(
+        len(pv_gen_gw),
+        float(config.nl_nuclear_gw * config.nuclear_availability),
+        dtype=float,
+    )
+
+    raw_non_thermal_gw = pv_gen_gw + wind_gen_gw + de_wind_effect_gw + nuclear_gen_gw
     demand_breakdown = compute_scenario_load(
         weather_df=weather_df,
         demand_config=demand_config,
-        raw_renewable_gw=raw_renewable_gw,
+        raw_renewable_gw=raw_non_thermal_gw,
     )
 
-    raw_residual_load_gw = demand_breakdown.total_load_gw - raw_renewable_gw
+    raw_residual_load_gw = demand_breakdown.total_load_gw - raw_non_thermal_gw
     battery_dispatch_gw, battery_soc = dispatch_virtual_grid_battery(
         raw_residual_load_gw,
         config,
@@ -483,4 +490,5 @@ def compute_residual_load(
         ev_load_gw=demand_breakdown.ev_load_gw,
         hp_load_gw=demand_breakdown.hp_load_gw,
         total_load_gw=demand_breakdown.total_load_gw,
+        nuclear_gen_gw=nuclear_gen_gw,
     )

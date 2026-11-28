@@ -76,6 +76,11 @@ class LcoeParams(BaseModel):
     elec_life_yr: int = Field(default=15, ge=3, le=30)
     target_h2_eur_kg: float = Field(default=5.0, gt=0.0)
 
+    nuc_capex_eur_kw: float = Field(default=6500.0, gt=0.0)
+    nuc_opex_eur_kw_yr: float = Field(default=120.0, ge=0.0)
+    nuc_opex_var_eur_mwh: float = Field(default=10.0, ge=0.0)
+    nuc_life_yr: int = Field(default=50, ge=10, le=80)
+
 
 @dataclass(frozen=True)
 class PlayerEconomics:
@@ -242,6 +247,29 @@ def evaluate_system_economics(
             annual_profit_meur=(won_margin * won_twh) if won_margin is not None else 0.0,
         )
     )
+
+    # 3b. Nuclear baseload (must-run)
+    nuc_arr = rl.nuclear_gen_gw if rl.nuclear_gen_gw is not None else np.zeros_like(pv_arr)
+    if config.nl_nuclear_gw > 1e-6:
+        nuc_twh = float(np.sum(nuc_arr) * DT_HOURS / 1000.0)
+        nuc_flh = nuc_twh * 1000.0 / config.nl_nuclear_gw
+        nuc_fixed_eur = (lcoe.nuc_capex_eur_kw * _crf(lcoe.wacc, lcoe.nuc_life_yr) + lcoe.nuc_opex_eur_kw_yr) * (config.nl_nuclear_gw * 1e6)
+        nuc_lcoe = ((nuc_fixed_eur / (nuc_twh * 1e6)) + lcoe.nuc_opex_var_eur_mwh) if nuc_twh > 1e-6 else None
+        nuc_cap = _weighted_avg_eur_mwh(nuc_arr, epex)
+        nuc_margin = (nuc_cap - nuc_lcoe) if (nuc_cap is not None and nuc_lcoe is not None) else None
+        total_cost_eur += nuc_fixed_eur + (nuc_twh * 1e6) * lcoe.nuc_opex_var_eur_mwh
+        players.append(
+            PlayerEconomics(
+                name="Kernenergie",
+                capacity_gw=config.nl_nuclear_gw,
+                energy_twh=nuc_twh,
+                flh=nuc_flh,
+                lcoe_eur_mwh=nuc_lcoe,
+                capture_eur_mwh=nuc_cap,
+                margin_eur_mwh=nuc_margin,
+                annual_profit_meur=(nuc_margin * nuc_twh) if nuc_margin is not None else 0.0,
+            )
+        )
 
     # 4. Gas / H2 CCGT (sized to simulated fossil peak)
     gas_peak_gw = float(np.max(fossil_arr)) if len(fossil_arr) > 0 else 0.0

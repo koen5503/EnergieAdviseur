@@ -203,6 +203,7 @@ class MarketEngine:
                 ev_load_gw=rl_result.ev_load_gw,
                 hp_load_gw=rl_result.hp_load_gw,
                 total_load_gw=rl_result.total_load_gw,
+                nuclear_gen_gw=rl_result.nuclear_gen_gw,
             )
             self.last_residual_load = rl_result
 

@@ -58,7 +58,16 @@ WP1 werkt strikt tegen de gedeelde contracten in `src/shared/contracts.py` (`Wea
 | `grid_battery_gw` | `GW` | $\ge 0$ | Maximaal laad-/ontlaadvermogen van de markt-batterij. |
 | `ttf_gas_eur_mwh` | `EUR/MWh_th` | $> 0$ | TTF-aardgasprijs (ankert Regime 2). |
 | `co2_eur_ton` | `EUR/tCO2` | $\ge 0$ | EU ETS $\text{CO}_2$-prijs (ankert Regime 2). |
+| `nl_nuclear_gw` | `GW` | $\ge 0$ | Opgesteld Nederlands kernenergievermogen (default `0.0`; must-run basislast). |
+| `nuclear_availability` | fractie | `[0.0, 1.0]` | Beschikbaarheid / capaciteitsfactor kernenergie (default `0.90` $\approx 7.884$ vollasturen/jr). |
 | `forecast_noise_scale` | fractie | `[0.0, 1.0]` | Relatieve schaal van Day-Ahead voorspelfouten (default `0.05`; `0.0` = perfecte forecast). |
+
+#### Must-Run Aanname Kernenergie
+Kernenergie wordt gemodelleerd als **must-run basislast** ($P_{\text{nuc}}[t] = P_{\text{nuc,inst}} \cdot \text{availability} \ge 0$) en direct afgetrokken in de ruwe restvraag:
+$$L_{\text{raw}}[t] = L_{\text{total}}[t] - \big(P_{\text{PV}}[t] + P_{\text{wind}}[t] + P_{\text{DE,eff}}[t] + P_{\text{nuc}}[t]\big)$$
+Dit veroorzaakt een klassieke markt-afweging:
+- **Winter / Dunkelflaute**: $P_{\text{nuc}}$ verlaagt de restvraag direct, waardoor extreme schaarstepieken sterk worden gedempt.
+- **Voorjaar / Zomer (mei-week)**: omdat kernenergie als must-run blijft doordraaien tijdens zonnige middaguren, neemt het aantal lage en negatieve overschot-uren ($L_{\text{eff}} < 0$) juist toe (tenzij opgevangen door BESS of elektrolysers).
 
 ### B. Tijdreeks-invoer (`WeatherDataFrame`)
 Verplichte 15-minuten kolommen: `timestamp`, `nl_load_gw`, `nl_pv_cf`, `nl_wind_cf`, `de_wind_cf` (plus `temp_out_c`, `ghi_w_m2`, `wind_speed_ms` voor schema-validatie).

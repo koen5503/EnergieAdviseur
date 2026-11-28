@@ -940,3 +940,69 @@ def test_equilibrium_solver_autarkic_h2_mode(weather_2030: pd.DataFrame) -> None
     assert res.economics.h2_fuel_price_eur_mwh is not None and res.economics.h2_fuel_price_eur_mwh > 30.0
     assert abs(res.economics.h2_usable_twh - res.economics.h2_produced_twh * 0.85) < 1e-6
     assert res.economics.h2_coverage_pct >= 99.0
+
+
+def test_nuclear_zero_default_is_exact_no_op(weather_2030: pd.DataFrame) -> None:
+    """nl_nuclear_gw=0.0 leaves MarketOutputFrame bit-for-bit identical and nuclear_gen_gw all zeros."""
+    cfg_default = _base_config(grid_battery_gwh=0.0, grid_battery_gw=0.0, forecast_noise_scale=0.0)
+    cfg_zero = _base_config(
+        nl_nuclear_gw=0.0,
+        nuclear_availability=0.90,
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+    out_def, rl_def = MarketEngine(cfg_default, seed=42).simulate_detailed(weather_2030)
+    out_zero, rl_zero = MarketEngine(cfg_zero, seed=42).simulate_detailed(weather_2030)
+
+    pd.testing.assert_frame_equal(out_def, out_zero)
+    assert rl_def.nuclear_gen_gw is not None and np.all(rl_def.nuclear_gen_gw == 0.0)
+    assert rl_zero.nuclear_gen_gw is not None and np.all(rl_zero.nuclear_gen_gw == 0.0)
+
+
+def test_nuclear_damps_dunkelflaute_and_increases_may_surplus(weather_2030: pd.DataFrame) -> None:
+    """Positive nl_nuclear_gw reduces Dunkelflaute peak EPEX and increases low/negative surplus hours in May."""
+    from src.market_engine import get_nl_year_defaults
+
+    # Verify 2025-2050 anchor defaults for nl_nuclear_gw
+    assert get_nl_year_defaults(2025)["nl_nuclear_gw"] == 0.5
+    assert get_nl_year_defaults(2030)["nl_nuclear_gw"] == 0.5
+    assert get_nl_year_defaults(2035)["nl_nuclear_gw"] == 2.0
+    assert get_nl_year_defaults(2040)["nl_nuclear_gw"] == 3.5
+    assert get_nl_year_defaults(2045)["nl_nuclear_gw"] == 5.0
+    assert get_nl_year_defaults(2050)["nl_nuclear_gw"] == 6.0
+
+    cfg_0 = _base_config(
+        nl_pv_gw=30.0,
+        nl_nuclear_gw=0.0,
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+    cfg_nuc = _base_config(
+        nl_pv_gw=30.0,
+        nl_nuclear_gw=4.0,
+        nuclear_availability=0.90,
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+
+    out_0, rl_0 = MarketEngine(cfg_0, seed=42).simulate_detailed(weather_2030)
+    out_nuc, rl_nuc = MarketEngine(cfg_nuc, seed=42).simulate_detailed(weather_2030)
+
+    assert rl_nuc.nuclear_gen_gw is not None
+    assert np.allclose(rl_nuc.nuclear_gen_gw, 4.0 * 0.90)
+    assert np.allclose(rl_nuc.raw_residual_load_gw, rl_0.raw_residual_load_gw - 3.6)
+
+    # Dunkelflaute (Jan 15-21): nuclear baseload strictly reduces scarcity peak EPEX
+    dunkel = slice(14 * 96, 21 * 96)
+    peak_0 = float(out_0[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[dunkel].max())
+    peak_nuc = float(out_nuc[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[dunkel].max())
+    assert peak_nuc < peak_0
+
+    # Sunny May week (May 8-14): must-run nuclear increases negative-price / surplus hours
+    may_slice = slice(127 * 96, 134 * 96)
+    neg_0 = int((out_0[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[may_slice] < 0.0).sum())
+    neg_nuc = int((out_nuc[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[may_slice] < 0.0).sum())
+    assert neg_nuc > neg_0
