@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 import numpy as np
 import pandas as pd
@@ -478,6 +478,7 @@ def solve_market_equilibrium(
     autarkic_h2: bool = False,
     h2_storage_loss_pct: float = 0.10,
     h2_export_surplus_twh: float = 0.0,
+    progress_cb: Optional[Callable[[dict[str, object]], None]] = None,
 ) -> EquilibriumResult:
     """Finds optimal installed capacities & scarcity threshold for the chosen market objective.
 
@@ -500,15 +501,16 @@ def solve_market_equilibrium(
     if not vars_to_opt:
         raise ValueError("At least one decision variable must be selected for optimization.")
 
+    # Generous physical bounds decoupled from dashboard slider limits
     default_bounds: dict[str, tuple[float, float]] = {
-        "nl_pv_gw": (10.0, 200.0),
-        "nl_wind_offshore_gw": (5.0, 80.0),
-        "nl_wind_onshore_gw": (2.0, 25.0),
-        "nl_nuclear_gw": (0.0, 12.0),
-        "grid_battery_gw": (0.0, 120.0),
-        "grid_battery_gwh": (0.0, 300.0),
-        "electrolyzer_gw": (5.0 if autarkic_h2 else 0.0, 100.0),
-        "scarcity_threshold_gw": (10.0, 55.0),
+        "nl_pv_gw": (5.0, 500.0),
+        "nl_wind_offshore_gw": (0.0, 200.0),
+        "nl_wind_onshore_gw": (0.0, 60.0),
+        "nl_nuclear_gw": (0.0, 30.0),
+        "grid_battery_gw": (0.0, 300.0),
+        "grid_battery_gwh": (0.0, 1200.0),
+        "electrolyzer_gw": (5.0 if autarkic_h2 else 0.0, 300.0),
+        "scarcity_threshold_gw": (5.0, 80.0),
     }
     if bounds_map:
         default_bounds.update(bounds_map)
@@ -537,6 +539,36 @@ def solve_market_equilibrium(
 
     timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
     eval_counter = [0]
+
+    def _emit_progress(phase: str, vals_now: dict[str, float], econ_now: SystemEconomics, score_now: float) -> None:
+        if progress_cb is None:
+            return
+        ctrl_m_now = [
+            pl.margin_eur_mwh
+            for pl in econ_now.players
+            if pl.margin_eur_mwh is not None
+        ]
+        progress_cb(
+            {
+                "eval": eval_counter[0],
+                "max_evals": max_evals,
+                "phase": phase,
+                "score": round(score_now, 1),
+                "max_abs_margin": round(max((abs(m) for m in ctrl_m_now), default=0.0), 1),
+                "cost_beur": round(econ_now.total_system_cost_beur, 2),
+                "price_mwh": round(econ_now.weighted_load_price_eur_mwh, 1),
+                "h2_cov_pct": round(econ_now.h2_coverage_pct, 1),
+                "h2_surplus_twh": round(econ_now.h2_net_surplus_twh, 1),
+                "nl_pv_gw": round(vals_now["nl_pv_gw"], 1),
+                "nl_wind_offshore_gw": round(vals_now["nl_wind_offshore_gw"], 1),
+                "nl_wind_onshore_gw": round(vals_now["nl_wind_onshore_gw"], 1),
+                "nl_nuclear_gw": round(vals_now["nl_nuclear_gw"], 1),
+                "grid_battery_gw": round(vals_now["grid_battery_gw"], 1),
+                "grid_battery_gwh": round(vals_now["grid_battery_gwh"], 0),
+                "electrolyzer_gw": round(vals_now["electrolyzer_gw"], 1),
+                "scarcity_threshold_gw": round(vals_now["scarcity_threshold_gw"], 1),
+            }
+        )
 
     def _eval_fast_point(
         vals_in: dict[str, float],
@@ -735,6 +767,7 @@ def solve_market_equilibrium(
         eval_counter[0] += 1
         cfg_t, params_t, elec_t, vals_t, _, _, econ_t = _eval_fast_point(vals_cur, polish_scarcity=True)
         sc = _score_econ(econ_t, vals_ref=vals_t)
+        _emit_progress(f"Fase 1: Tâtonnement ({step_idx + 1}/{tat_iters})", vals_t, econ_t, sc)
         if sc < best_score:
             best_score = sc
             best_snapshot = (cfg_t, params_t, elec_t, dict(vals_t), econ_t)
@@ -803,7 +836,10 @@ def solve_market_equilibrium(
                 lo, hi = default_bounds[v]
                 cand[v] = float(np.clip(val, lo, hi))
             _, _, _, vals_c, _, _, ec = _eval_fast_point(cand, polish_scarcity=polish_scarc_p)
-            return _score_econ(ec, vals_ref=vals_c)
+            sc_p = _score_econ(ec, vals_ref=vals_c)
+            if eval_counter[0] % 4 == 0 or sc_p < best_score:
+                _emit_progress("Fase 2: Powell", vals_c, ec, sc_p)
+            return sc_p
 
         res = minimize(
             _powell_loss,
@@ -911,6 +947,7 @@ def solve_market_equilibrium(
 
             best_cfg = cfg_ex
             sc_ex = _score_econ(econ_ex, vals_ref=exact_vals)
+            _emit_progress(f"Fase 3: Exacte 36u BESS ({ex_idx + 1}/{n_exact_steps})", exact_vals, econ_ex, sc_ex)
             if sc_ex < best_exact_score:
                 best_exact_score = sc_ex
                 best_exact_pack = (cfg_ex, params_ex, elec_ex, dict(exact_vals), econ_ex)

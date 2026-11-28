@@ -262,15 +262,19 @@ with st.sidebar.expander("💾 Scenario's opslaan / laden", expanded=False):
     else:
         st.caption("Nog geen scenario's opgeslagen (`data/saved_scenarios.json`).")
 
+def _dyn_max(key: str, base_max: float) -> float:
+    return float(max(base_max, float(st.session_state.get(key, 0.0))))
+
+
 st.sidebar.subheader("Hernieuwbare Opwek & Kernenergie")
-nl_pv_gw = st.sidebar.slider("NL Zon-PV [GW]", 5.0, 200.0, step=0.5, key="cfg_nl_pv_gw")
-nl_wind_onshore_gw = st.sidebar.slider("NL Wind op land [GW]", 0.0, 25.0, step=0.1, key="cfg_nl_wind_onshore_gw")
-nl_wind_offshore_gw = st.sidebar.slider("NL Wind op zee [GW]", 0.0, 80.0, step=0.1, key="cfg_nl_wind_offshore_gw")
+nl_pv_gw = st.sidebar.slider("NL Zon-PV [GW]", 5.0, _dyn_max("cfg_nl_pv_gw", 200.0), step=0.5, key="cfg_nl_pv_gw")
+nl_wind_onshore_gw = st.sidebar.slider("NL Wind op land [GW]", 0.0, _dyn_max("cfg_nl_wind_onshore_gw", 25.0), step=0.1, key="cfg_nl_wind_onshore_gw")
+nl_wind_offshore_gw = st.sidebar.slider("NL Wind op zee [GW]", 0.0, _dyn_max("cfg_nl_wind_offshore_gw", 80.0), step=0.1, key="cfg_nl_wind_offshore_gw")
 nl_wind_gw = nl_wind_onshore_gw + nl_wind_offshore_gw
 nl_nuclear_gw = st.sidebar.slider(
     "NL Kernenergie [GW]",
     0.0,
-    12.0,
+    _dyn_max("cfg_nl_nuclear_gw", 12.0),
     step=0.1,
     key="cfg_nl_nuclear_gw",
     help="Must-run basislast kernenergie (beschikbaarheid 90% ≈ 7.884 vollasturen/jr).",
@@ -278,8 +282,8 @@ nl_nuclear_gw = st.sidebar.slider(
 de_wind_gw = st.sidebar.slider("DE Wind (interconnectie) [GW]", 20.0, 160.0, step=5.0, key="cfg_de_wind_gw")
 
 st.sidebar.subheader("Virtuele Markt-Batterij (Grid BESS)")
-grid_battery_gwh = st.sidebar.slider("Batterijcapaciteit [GWh]", 0.0, 300.0, step=0.5, key="cfg_grid_battery_gwh")
-grid_battery_gw = st.sidebar.slider("Batterijvermogen [GW]", 0.0, 150.0, step=0.5, key="cfg_grid_battery_gw")
+grid_battery_gwh = st.sidebar.slider("Batterijcapaciteit [GWh]", 0.0, _dyn_max("cfg_grid_battery_gwh", 300.0), step=0.5, key="cfg_grid_battery_gwh")
+grid_battery_gw = st.sidebar.slider("Batterijvermogen [GW]", 0.0, _dyn_max("cfg_grid_battery_gw", 150.0), step=0.5, key="cfg_grid_battery_gw")
 bess_mode_label = st.sidebar.radio(
     "BESS Optimalisatiedoel (36u rolling, L-BFGS-B)",
     _BESS_MODE_OPTIONS,
@@ -292,7 +296,7 @@ bess_mode_label = st.sidebar.radio(
 bess_mode = "commercial" if bess_mode_label.startswith("Optie 1") else "welfare"
 
 st.sidebar.subheader("💧 Elektrolysers & H₂-opslag")
-electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, 100.0, step=0.1, key="cfg_electrolyzer_gw")
+electrolyzer_gw = st.sidebar.slider("Elektrolyser-vermogen [GW]", 0.0, _dyn_max("cfg_electrolyzer_gw", 250.0), step=0.5, key="cfg_electrolyzer_gw")
 electrolyzer_wtp = st.sidebar.slider("Willingness-to-Pay (WTP) [EUR/MWh]", 0.0, 80.0, step=5.0, key="cfg_electrolyzer_wtp")
 autarkic_h2 = st.sidebar.checkbox(
     "🔋 Autarkisch H₂-systeem (eigen H₂ i.p.v. TTF gas)",
@@ -374,8 +378,8 @@ if autarkic_h2:
     st.sidebar.caption("🌿 Autarkische H₂-modus actief: CO₂-kosten centrale = **€ 0 /tCO₂**.")
 scarcity_threshold_gw = st.sidebar.slider(
     "Schaarstedrempel [GW]",
-    10.0,
-    55.0,
+    5.0,
+    _dyn_max("cfg_scarcity_threshold_gw", 55.0),
     step=0.5,
     key="cfg_scarcity_threshold_gw",
     help="Effectieve restvraag waarbij schaarsteprijsvorming inzet (schaalt mee met jaarlijkse vraag/opwekcapaciteit).",
@@ -2301,6 +2305,47 @@ with tab_eq:
             eq_params = PriceModelParams.model_validate_json(active_params_json)
             weather_eq = load_cached_weather(target_year)
 
+            prog_bar = st.progress(0.0, text="Start optimalisatie...")
+            prog_status = st.empty()
+            prog_table = st.empty()
+            iter_log: list[dict[str, object]] = []
+
+            def _on_eq_progress(info: dict[str, object]) -> None:
+                ev = int(info["eval"])
+                mx = max(1, int(info["max_evals"]))
+                frac = min(0.98, ev / float(mx + 6))
+                prog_bar.progress(
+                    frac,
+                    text=(
+                        f"{info['phase']} | eval {ev} | score={info['score']} | "
+                        f"kosten=€ {info['cost_beur']} mld | max |marge|=€ {info['max_abs_margin']}/MWh | "
+                        f"H₂-dekking={info['h2_cov_pct']}%"
+                    ),
+                )
+                prog_status.caption(
+                    f"Actueel: PV **{info['nl_pv_gw']} GW** · Wind zee **{info['nl_wind_offshore_gw']} GW** · "
+                    f"Wind land **{info['nl_wind_onshore_gw']} GW** · Kern **{info['nl_nuclear_gw']} GW** · "
+                    f"BESS **{info['grid_battery_gw']} GW / {info['grid_battery_gwh']:.0f} GWh** · "
+                    f"Elek **{info['electrolyzer_gw']} GW** · Schaarste **{info['scarcity_threshold_gw']} GW**"
+                )
+                iter_log.append(
+                    {
+                        "Eval": ev,
+                        "Fase": info["phase"],
+                        "PV [GW]": info["nl_pv_gw"],
+                        "Wind zee [GW]": info["nl_wind_offshore_gw"],
+                        "Kern [GW]": info["nl_nuclear_gw"],
+                        "BESS [GW]": info["grid_battery_gw"],
+                        "Elek [GW]": info["electrolyzer_gw"],
+                        "Schaarste [GW]": info["scarcity_threshold_gw"],
+                        "Kosten [mld €]": info["cost_beur"],
+                        "Max |marge| [€/MWh]": info["max_abs_margin"],
+                        "H₂-dekking [%]": info["h2_cov_pct"],
+                        "Doelscore": info["score"],
+                    }
+                )
+                prog_table.dataframe(pd.DataFrame(iter_log[-10:]), hide_index=True, width="stretch")
+
             with st.spinner("Optimaliseren van marktevenwicht over 35.040 kwartieren..."):
                 eq_res = solve_market_equilibrium(
                     weather_df=weather_eq,
@@ -2318,10 +2363,13 @@ with tab_eq:
                     autarkic_h2=eq_autarkic_h2,
                     h2_storage_loss_pct=h2_storage_loss_pct / 100.0,
                     h2_export_surplus_twh=eq_h2_surplus_twh,
+                    progress_cb=_on_eq_progress,
                 )
+            prog_bar.progress(1.0, text=f"Klaar in {eq_res.iterations} evaluaties.")
             st.session_state["eq_last_result"] = eq_res
             st.session_state["eq_last_autarkic"] = eq_autarkic_h2
             st.session_state["eq_last_h2_surplus"] = eq_h2_surplus_twh
+            st.session_state["eq_last_iter_log"] = iter_log
 
     eq_res = st.session_state.get("eq_last_result")
     eq_was_autarkic = bool(st.session_state.get("eq_last_autarkic", False))
