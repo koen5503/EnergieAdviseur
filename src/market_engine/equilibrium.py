@@ -514,6 +514,11 @@ def solve_market_equilibrium(
         "grid_battery_gwh": float(effective_base_cfg.grid_battery_gwh),
         "electrolyzer_gw": float(max(electrolyzer_gw, 10.0) if autarkic_h2 else electrolyzer_gw),
         "scarcity_threshold_gw": float(base_params.scarcity_threshold_gw),
+        "ttf_gas_eur_mwh": float(
+            max(effective_base_cfg.ttf_gas_eur_mwh, 150.0)
+            if autarkic_h2
+            else effective_base_cfg.ttf_gas_eur_mwh
+        ),
     }
 
     timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
@@ -538,6 +543,7 @@ def solve_market_equilibrium(
         }
         if autarkic_h2:
             upd["co2_eur_ton"] = 0.0
+            upd["ttf_gas_eur_mwh"] = float(np.clip(vals.get("ttf_gas_eur_mwh", 160.0), 30.0, 350.0))
         cfg = effective_base_cfg.model_copy(update=upd)
         params = base_params.model_copy(
             update={"scarcity_threshold_gw": vals["scarcity_threshold_gw"]}
@@ -570,12 +576,9 @@ def solve_market_equilibrium(
         )
         # In autarkic mode, couple endogenous H2 LCOH (incl. storage loss) back into turbine fuel price
         if autarkic_h2 and econ.h2_fuel_price_eur_mwh is not None:
-            cfg = cfg.model_copy(
-                update={
-                    "ttf_gas_eur_mwh": float(np.clip(econ.h2_fuel_price_eur_mwh, 30.0, 350.0)),
-                    "co2_eur_ton": 0.0,
-                }
-            )
+            new_fuel = float(np.clip(econ.h2_fuel_price_eur_mwh, 30.0, 350.0))
+            vals["ttf_gas_eur_mwh"] = new_fuel
+            cfg = cfg.model_copy(update={"ttf_gas_eur_mwh": new_fuel, "co2_eur_ton": 0.0})
             epex = compute_epex_actual(rl.effective_residual_load_gw, timestamps, cfg, params=params)
             econ = evaluate_system_economics(
                 epex,
