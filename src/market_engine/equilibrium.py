@@ -821,40 +821,99 @@ def solve_market_equilibrium(
     assert best_snapshot is not None
     best_cfg, best_params, best_elec_gw, best_vals, prelim_econ = best_snapshot
 
-    # Phase 2: Powell refinement for min_price_breakeven / min_system_cost (tâtonnement already nails pure Boiteux)
+    # Phase 2: Adaptive Hooke-Jeeves pattern search for min_price_breakeven / min_system_cost
+    # Unlike scipy's bounded Powell (which brackets across the full [lo, hi] box and jumps wildly when
+    # upper bounds are generous), Hooke-Jeeves takes disciplined local coordinate + diagonal pattern steps
+    # and converges monotonically toward the true optimum regardless of how wide the bounds are.
     rem_evals = max(0, max_evals - eval_counter[0])
-    powell_vars = [v for v in vars_to_opt if v != "scarcity_threshold_gw"]
-    if rem_evals >= 12 and powell_vars and objective != "boiteux":
-        x0_p = np.array([best_vals[v] for v in powell_vars], dtype=float)
-        bnds_p = [default_bounds[v] for v in powell_vars]
+    opt_vars = [v for v in vars_to_opt if v != "scarcity_threshold_gw"]
+    if rem_evals >= 8 and opt_vars and objective != "boiteux":
         polish_scarc_p = objective != "min_system_cost"
+        base_steps: dict[str, float] = {
+            "nl_pv_gw": max(15.0, 0.20 * max(best_vals["nl_pv_gw"], 20.0)),
+            "nl_wind_offshore_gw": max(8.0, 0.20 * max(best_vals["nl_wind_offshore_gw"], 15.0)),
+            "nl_wind_onshore_gw": max(2.5, 0.25 * max(best_vals["nl_wind_onshore_gw"], 4.0)),
+            "nl_nuclear_gw": 2.0,
+            "grid_battery_gw": max(6.0, 0.25 * max(best_vals["grid_battery_gw"], 10.0)),
+            "grid_battery_gwh": max(24.0, 0.25 * max(best_vals["grid_battery_gwh"], 40.0)),
+            "electrolyzer_gw": max(8.0, 0.25 * max(best_vals["electrolyzer_gw"], 15.0)),
+        }
+        steps = {v: base_steps.get(v, 5.0) for v in opt_vars}
+        hj_round = 0
 
-        def _powell_loss(x_vec: np.ndarray) -> float:
-            eval_counter[0] += 1
-            cand = dict(best_vals)
-            for v, val in zip(powell_vars, x_vec):
+        while eval_counter[0] < max_evals:
+            hj_round += 1
+            round_start_vals = dict(best_vals)
+            improved_in_round = False
+
+            for v in opt_vars:
+                if eval_counter[0] >= max_evals:
+                    break
                 lo, hi = default_bounds[v]
-                cand[v] = float(np.clip(val, lo, hi))
-            _, _, _, vals_c, _, _, ec = _eval_fast_point(cand, polish_scarcity=polish_scarc_p)
-            sc_p = _score_econ(ec, vals_ref=vals_c)
-            if eval_counter[0] % 4 == 0 or sc_p < best_score:
-                _emit_progress("Fase 2: Powell", vals_c, ec, sc_p)
-            return sc_p
+                step_v = steps[v]
+                if step_v < 0.25:
+                    continue
 
-        res = minimize(
-            _powell_loss,
-            x0=x0_p,
-            method="Powell",
-            bounds=bnds_p,
-            options={"maxfev": rem_evals, "xtol": 0.5, "ftol": 0.5},
-        )
-        cand_best = dict(best_vals)
-        for v, val in zip(powell_vars, res.x):
-            lo, hi = default_bounds[v]
-            cand_best[v] = float(np.clip(val, lo, hi))
-        cfg_p, params_p, elec_p, vals_p, _, _, econ_p = _eval_fast_point(cand_best, polish_scarcity=polish_scarc_p)
-        if _score_econ(econ_p, vals_ref=vals_p) < best_score:
-            best_cfg, best_params, best_elec_gw, best_vals, prelim_econ = cfg_p, params_p, elec_p, vals_p, econ_p
+                # Try +step then -step (order reversed if already at hi)
+                dirs = (-1.0, 1.0) if best_vals[v] >= hi - 1e-6 else (1.0, -1.0)
+                for d_sign in dirs:
+                    if eval_counter[0] >= max_evals:
+                        break
+                    cand_v = float(np.clip(best_vals[v] + d_sign * step_v, lo, hi))
+                    if abs(cand_v - best_vals[v]) < 1e-6:
+                        continue
+                    cand = dict(best_vals)
+                    cand[v] = cand_v
+                    eval_counter[0] += 1
+                    cfg_c, params_c, elec_c, vals_c, _, _, econ_c = _eval_fast_point(
+                        cand, polish_scarcity=polish_scarc_p
+                    )
+                    sc_c = _score_econ(econ_c, vals_ref=vals_c)
+                    if sc_c < best_score - 1e-4:
+                        best_score = sc_c
+                        best_cfg, best_params, best_elec_gw, best_vals, prelim_econ = (
+                            cfg_c,
+                            params_c,
+                            elec_c,
+                            dict(vals_c),
+                            econ_c,
+                        )
+                        improved_in_round = True
+                        _emit_progress(f"Fase 2: Optimalisatie (r{hj_round})", best_vals, prelim_econ, best_score)
+                        break
+
+            # Hooke-Jeeves diagonal pattern acceleration along the combined improvement direction
+            if improved_in_round and eval_counter[0] < max_evals:
+                cand_pat = dict(best_vals)
+                moved = False
+                for v in opt_vars:
+                    delta = best_vals[v] - round_start_vals[v]
+                    if abs(delta) > 1e-6:
+                        lo, hi = default_bounds[v]
+                        cand_pat[v] = float(np.clip(best_vals[v] + delta, lo, hi))
+                        moved = True
+                if moved:
+                    eval_counter[0] += 1
+                    cfg_p, params_p, elec_p, vals_p, _, _, econ_p = _eval_fast_point(
+                        cand_pat, polish_scarcity=polish_scarc_p
+                    )
+                    sc_p = _score_econ(econ_p, vals_ref=vals_p)
+                    if sc_p < best_score - 1e-4:
+                        best_score = sc_p
+                        best_cfg, best_params, best_elec_gw, best_vals, prelim_econ = (
+                            cfg_p,
+                            params_p,
+                            elec_p,
+                            dict(vals_p),
+                            econ_p,
+                        )
+                        _emit_progress(f"Fase 2: Versnelling (r{hj_round})", best_vals, prelim_econ, best_score)
+            else:
+                # No coordinate improved -> halve step sizes to zoom in smoothly
+                for v in opt_vars:
+                    steps[v] *= 0.5
+                if max(steps.values(), default=0.0) < 0.5:
+                    break
 
     # Final exact verification & polishing pass with full MarketEngine (endogenous 36h L-BFGS-B BESS).
     # Because the fast heuristic BESS underestimates true 36h arbitrage spread, we run a short
