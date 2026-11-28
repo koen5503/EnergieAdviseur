@@ -674,13 +674,14 @@ def solve_market_equilibrium(
         autarky_penalty = 0.0
         if autarkic_h2:
             h2_deficit = max(0.0, econ.h2_needed_twh - econ.h2_usable_twh)
-            autarky_penalty = 200.0 * (h2_deficit ** 2) + 50.0 * h2_deficit
+            # Dominant penalty so autarky (>=100% H2 coverage incl. surplus target) is never traded away for CAPEX
+            autarky_penalty = 2000.0 * (h2_deficit ** 2) + 500.0 * h2_deficit
         if objective == "boiteux":
             return float(sum(m * m for m in margins) + autarky_penalty)
         if objective == "min_price_breakeven":
             loss_penalty = sum(max(0.0, -m) ** 2 for m in margins)
             return float(econ.weighted_load_price_eur_mwh + 5.0 * loss_penalty + autarky_penalty)
-        # min_system_cost (Social Planner): pure total annual system cost [B EUR] + autarky constraint
+        # min_system_cost (Social Planner): pure total annual system cost [B EUR] + strict autarky constraint
         return float(econ.total_system_cost_beur * 100.0 + autarky_penalty)
 
     # Phase 1: Damped Walrasian tâtonnement (economic entry/exit dynamics)
@@ -702,7 +703,20 @@ def solve_market_equilibrium(
     }
 
     if tat_iters == 0:
-        # Evaluate current starting point (and nuclear=0 probe if nuclear is free) before Powell
+        # Feasibility warm-start for autarkic H2 in min_system_cost: scale electrolyzer_gw first so Powell starts feasible
+        if autarkic_h2 and "electrolyzer_gw" in vars_to_opt:
+            lo_e, hi_e = default_bounds["electrolyzer_gw"]
+            for _ in range(4):
+                eval_counter[0] += 1
+                _, _, _, vals_w, _, _, econ_w = _eval_fast_point(vals_cur, polish_scarcity=False)
+                if econ_w.h2_coverage_pct >= 100.0:
+                    vals_cur = dict(vals_w)
+                    break
+                ratio = econ_w.h2_needed_twh / max(econ_w.h2_usable_twh, 1e-3)
+                vals_cur["electrolyzer_gw"] = float(
+                    np.clip(max(vals_cur["electrolyzer_gw"], 5.0) * (1.05 * ratio) ** 0.75, lo_e, hi_e)
+                )
+        # Evaluate feasible starting point (and nuclear=0 probe if nuclear is free) before Powell
         eval_counter[0] += 1
         cfg_0, params_0, elec_0, vals_0, _, _, econ_0 = _eval_fast_point(vals_cur, polish_scarcity=False)
         best_score = _score_econ(econ_0, vals_ref=vals_0)
@@ -824,8 +838,8 @@ def solve_market_equilibrium(
         best_exact_score = float("inf")
         best_exact_pack: Optional[tuple[MarketScenarioConfig, PriceModelParams, float, dict[str, float], SystemEconomics]] = None
 
-        # For min_system_cost, do a single exact verification pass (do NOT apply profit-margin tâtonnement!)
-        n_exact_steps = 1 if objective == "min_system_cost" else 6
+        # For min_system_cost: do 1 exact pass (or up to 4 autarky-only H2 feasibility passes if autarkic_h2)
+        n_exact_steps = (4 if autarkic_h2 else 1) if objective == "min_system_cost" else 6
         for ex_idx in range(n_exact_steps):
             eval_counter[0] += 1
             upd_ex: dict[str, float] = {
@@ -903,6 +917,25 @@ def solve_market_equilibrium(
 
             ctrl_ex = _controlled_margins(econ_ex, vals_ref=exact_vals)
             max_ctrl_ex = max((abs(m) for m in ctrl_ex), default=0.0)
+            if objective == "min_system_cost":
+                if not autarkic_h2 or econ_ex.h2_coverage_pct >= 99.5 or ex_idx == n_exact_steps - 1:
+                    break
+                # Exact BESS absorbed more midday surplus -> top up electrolyzer (and PV/Wind if electrolyzer maxed)
+                next_ex = dict(exact_vals)
+                ratio = econ_ex.h2_needed_twh / max(econ_ex.h2_usable_twh, 1e-3)
+                if "electrolyzer_gw" in vars_to_opt:
+                    lo_e, hi_e = default_bounds["electrolyzer_gw"]
+                    next_ex["electrolyzer_gw"] = float(
+                        np.clip(max(next_ex["electrolyzer_gw"], 5.0) * (1.03 * ratio) ** 0.85, lo_e, hi_e)
+                    )
+                if next_ex["electrolyzer_gw"] >= default_bounds["electrolyzer_gw"][1] - 0.5 or ratio > 1.15:
+                    for v_ren in ("nl_pv_gw", "nl_wind_offshore_gw"):
+                        if v_ren in vars_to_opt:
+                            lo_r, hi_r = default_bounds[v_ren]
+                            next_ex[v_ren] = float(np.clip(next_ex[v_ren] * min(1.25, ratio ** 0.35), lo_r, hi_r))
+                exact_vals = next_ex
+                continue
+
             if max_ctrl_ex < 4.0 and (not autarkic_h2 or econ_ex.h2_coverage_pct >= 99.5):
                 break
             if ex_idx == n_exact_steps - 1:
