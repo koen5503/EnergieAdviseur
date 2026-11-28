@@ -180,7 +180,13 @@ def test_market_scenario_config_validation() -> None:
         forecast_noise_scale=0.05,
     )
     assert cfg.nl_pv_gw == 25.0
+    assert cfg.nl_nuclear_gw == 0.0
+    assert cfg.nuclear_availability == 0.90
     assert not hasattr(cfg, "main_fuse_kw")
+
+    nuc_cfg = cfg.model_copy(update={"nl_nuclear_gw": 3.5, "nuclear_availability": 0.88})
+    assert nuc_cfg.nl_nuclear_gw == 3.5
+    assert nuc_cfg.nuclear_availability == 0.88
 
     # Negative values must be rejected
     with pytest.raises(ValidationError):
