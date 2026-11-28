@@ -2111,9 +2111,10 @@ with tab_eq:
     opt_pv = v1.checkbox("NL Zon-PV [GW]", value=True, key="eq_opt_pv")
     opt_woff = v1.checkbox("NL Wind op zee [GW]", value=True, key="eq_opt_woff")
     opt_won = v2.checkbox("NL Wind op land [GW]", value=True, key="eq_opt_won")
-    opt_bess_gw = v2.checkbox("Batterijvermogen [GW]", value=True, key="eq_opt_bess_gw")
+    opt_nuc = v2.checkbox("NL Kernenergie [GW]", value=True, key="eq_opt_nuc")
+    opt_bess_gw = v3.checkbox("Batterijvermogen [GW]", value=True, key="eq_opt_bess_gw")
     opt_bess_gwh = v3.checkbox("Batterijcapaciteit [GWh]", value=True, key="eq_opt_bess_gwh")
-    opt_scarc = v3.checkbox("Schaarstedrempel [GW]", value=True, key="eq_opt_scarc")
+    opt_scarc = v4.checkbox("Schaarstedrempel [GW]", value=True, key="eq_opt_scarc")
     opt_elec = v4.checkbox(
         "Elektrolyser [GW]",
         value=True if eq_autarkic_h2 else False,
@@ -2133,6 +2134,8 @@ with tab_eq:
         free_vars.append("nl_wind_offshore_gw")
     if opt_won:
         free_vars.append("nl_wind_onshore_gw")
+    if opt_nuc:
+        free_vars.append("nl_nuclear_gw")
     if opt_bess_gw:
         free_vars.append("grid_battery_gw")
     if opt_bess_gwh:
@@ -2258,6 +2261,8 @@ with tab_eq:
             st.session_state["cfg_nl_pv_gw"] = float(vals["nl_pv_gw"])
             st.session_state["cfg_nl_wind_offshore_gw"] = float(vals["nl_wind_offshore_gw"])
             st.session_state["cfg_nl_wind_onshore_gw"] = float(vals["nl_wind_onshore_gw"])
+            if "nl_nuclear_gw" in vals:
+                st.session_state["cfg_nl_nuclear_gw"] = float(vals["nl_nuclear_gw"])
             st.session_state["cfg_grid_battery_gw"] = float(vals["grid_battery_gw"])
             st.session_state["cfg_grid_battery_gwh"] = float(vals["grid_battery_gwh"])
             st.session_state["cfg_electrolyzer_gw"] = float(vals["electrolyzer_gw"])
@@ -2282,6 +2287,7 @@ with tab_eq:
                 {"Parameter": "NL Zon-PV [GW]", "Huidig": nl_pv_gw, "Optimaal": bv["nl_pv_gw"]},
                 {"Parameter": "NL Wind op zee [GW]", "Huidig": nl_wind_offshore_gw, "Optimaal": bv["nl_wind_offshore_gw"]},
                 {"Parameter": "NL Wind op land [GW]", "Huidig": nl_wind_onshore_gw, "Optimaal": bv["nl_wind_onshore_gw"]},
+                {"Parameter": "NL Kernenergie [GW]", "Huidig": nl_nuclear_gw, "Optimaal": bv.get("nl_nuclear_gw", nl_nuclear_gw)},
                 {"Parameter": "Batterijvermogen [GW]", "Huidig": grid_battery_gw, "Optimaal": bv["grid_battery_gw"]},
                 {"Parameter": "Batterijcapaciteit [GWh]", "Huidig": grid_battery_gwh, "Optimaal": bv["grid_battery_gwh"]},
                 {"Parameter": "Elektrolyser [GW]", "Huidig": electrolyzer_gw, "Optimaal": bv["electrolyzer_gw"]},

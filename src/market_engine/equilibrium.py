@@ -481,6 +481,7 @@ def solve_market_equilibrium(
         "nl_pv_gw": (10.0, 200.0),
         "nl_wind_offshore_gw": (5.0, 80.0),
         "nl_wind_onshore_gw": (2.0, 25.0),
+        "nl_nuclear_gw": (0.0, 12.0),
         "grid_battery_gw": (0.0, 120.0),
         "grid_battery_gwh": (0.0, 300.0),
         "electrolyzer_gw": (5.0 if autarkic_h2 else 0.0, 100.0),
@@ -499,6 +500,7 @@ def solve_market_equilibrium(
         "nl_pv_gw": float(effective_base_cfg.nl_pv_gw),
         "nl_wind_offshore_gw": float(effective_base_cfg.effective_nl_wind_offshore_gw or 0.0),
         "nl_wind_onshore_gw": float(effective_base_cfg.effective_nl_wind_onshore_gw or 0.0),
+        "nl_nuclear_gw": float(effective_base_cfg.nl_nuclear_gw),
         "grid_battery_gw": float(effective_base_cfg.grid_battery_gw),
         "grid_battery_gwh": float(effective_base_cfg.grid_battery_gwh),
         "electrolyzer_gw": float(max(electrolyzer_gw, 10.0) if autarkic_h2 else electrolyzer_gw),
@@ -521,6 +523,7 @@ def solve_market_equilibrium(
             "nl_wind_onshore_gw": vals["nl_wind_onshore_gw"],
             "nl_wind_offshore_gw": vals["nl_wind_offshore_gw"],
             "nl_wind_gw": vals["nl_wind_onshore_gw"] + vals["nl_wind_offshore_gw"],
+            "nl_nuclear_gw": vals["nl_nuclear_gw"],
             "grid_battery_gw": vals["grid_battery_gw"],
             "grid_battery_gwh": vals["grid_battery_gwh"],
         }
@@ -601,6 +604,8 @@ def solve_market_equilibrium(
         controlled_player_prefixes.append("Wind op zee")
     if "nl_wind_onshore_gw" in vars_to_opt:
         controlled_player_prefixes.append("Wind op land")
+    if "nl_nuclear_gw" in vars_to_opt:
+        controlled_player_prefixes.append("Kernenergie")
     if "grid_battery_gw" in vars_to_opt or "grid_battery_gwh" in vars_to_opt:
         controlled_player_prefixes.append("Grid BESS")
     if "scarcity_threshold_gw" in vars_to_opt:
@@ -629,6 +634,8 @@ def solve_market_equilibrium(
                 if pl.name == "Wind op zee" and vals_ref.get("nl_wind_offshore_gw", 0.0) <= default_bounds["nl_wind_offshore_gw"][0] + 0.1:
                     continue
                 if pl.name == "Wind op land" and vals_ref.get("nl_wind_onshore_gw", 0.0) <= default_bounds["nl_wind_onshore_gw"][0] + 0.1:
+                    continue
+                if pl.name == "Kernenergie" and vals_ref.get("nl_nuclear_gw", 0.0) <= default_bounds["nl_nuclear_gw"][0] + 0.1:
                     continue
             out.append(pl.margin_eur_mwh)
         return out
@@ -659,6 +666,7 @@ def solve_market_equilibrium(
         "Zon-PV": ["nl_pv_gw"],
         "Wind op zee": ["nl_wind_offshore_gw"],
         "Wind op land": ["nl_wind_onshore_gw"],
+        "Kernenergie": ["nl_nuclear_gw"],
         "Grid BESS (Batterij)": ["grid_battery_gw", "grid_battery_gwh"],
     }
 
@@ -696,6 +704,8 @@ def solve_market_equilibrium(
                     if vname == "grid_battery_gw" and pl.margin_eur_mwh < 0.0 and new_v < 0.5:
                         new_v = 0.0
                     if vname == "grid_battery_gwh" and pl.margin_eur_mwh < 0.0 and new_v < 1.0:
+                        new_v = 0.0
+                    if vname == "nl_nuclear_gw" and pl.margin_eur_mwh < 0.0 and new_v < 0.3:
                         new_v = 0.0
                     next_vals[vname] = new_v
 
@@ -774,6 +784,7 @@ def solve_market_equilibrium(
                 "nl_wind_onshore_gw": exact_vals["nl_wind_onshore_gw"],
                 "nl_wind_offshore_gw": exact_vals["nl_wind_offshore_gw"],
                 "nl_wind_gw": exact_vals["nl_wind_onshore_gw"] + exact_vals["nl_wind_offshore_gw"],
+                "nl_nuclear_gw": exact_vals["nl_nuclear_gw"],
                 "grid_battery_gw": exact_vals["grid_battery_gw"],
                 "grid_battery_gwh": exact_vals["grid_battery_gwh"],
             }
@@ -860,6 +871,8 @@ def solve_market_equilibrium(
                             new_v = 0.0
                         if vname == "grid_battery_gwh" and pl.margin_eur_mwh < -15.0 and new_v < 8.0:
                             new_v = 0.0
+                        if vname == "nl_nuclear_gw" and pl.margin_eur_mwh < -5.0 and new_v < 0.3:
+                            new_v = 0.0
                         next_ex[vname] = new_v
             if "electrolyzer_gw" in vars_to_opt and autarkic_h2 and econ_ex.h2_needed_twh > 1e-6:
                 lo_e, hi_e = default_bounds["electrolyzer_gw"]
@@ -925,6 +938,7 @@ def solve_market_equilibrium(
         "nl_pv_gw": round(best_vals["nl_pv_gw"] * 2.0) / 2.0,
         "nl_wind_offshore_gw": round(best_vals["nl_wind_offshore_gw"], 1),
         "nl_wind_onshore_gw": round(best_vals["nl_wind_onshore_gw"], 1),
+        "nl_nuclear_gw": round(best_vals["nl_nuclear_gw"], 1),
         "grid_battery_gw": round(best_vals["grid_battery_gw"] * 2.0) / 2.0,
         "grid_battery_gwh": round(best_vals["grid_battery_gwh"] * 2.0) / 2.0,
         "electrolyzer_gw": round(best_vals["electrolyzer_gw"], 1),
