@@ -84,7 +84,8 @@ Het uitvoercontract richting WP2/WP3/WP4 (`MarketOutputFrame` met 35.040 kwartie
   - `da_availability_factor` (default `0.70`, bandbreedte `0.65–0.75`): aandeel van het geïnstalleerde batterijvermogen beschikbaar voor Day-Ahead arbitrage (overige capaciteit gereserveerd voor FCR/aFRR/Intraday).
   - **Rolling-horizon dispatch** (`24–36` uur venster met instelbare voorspelfout ~12% en RTE-/slijtagedrempel) in plaats van jaarlijkse *perfect foresight*.
 
-### 3.5 2050-Anker op Autarkische Nederlandse Waterstof (~€ 4,00/kg)
+### 3.5 2050-Anker op Autarkische Nederlandse Waterstof (~€ 4,00/kg) & 2025-Kalibratie
+- **2025 2-knoops kalibratie (standaard voor WP4 & eindconsolidatie)**: WP1 levert de op 2025 (34.728 kwartieren, NL–DE koppeling + dagelijkse TTF; RMSE € 31,10/MWh, MAE € 21,71/MWh) gekalibreerde S-curve parameters in `data/calibrated_params.json`, te laden via `src.market_engine.load_calibrated_params(year=scenario_config.year)` (schaalt automatisch `scarcity_threshold_gw` en `price_floor_eur_mwh` met `get_nl_year_defaults(year)` en valt geruisloos terug op `PriceModelParams()`).
 - Bij een autarkische waterstofprijs van **`€ 4,00/kg`** (`120 EUR/MWh_th` LHV) geldt als 2050 referentie-/validatie-anker:
   - Elektrolyser-betalingsbereidheid (prijsvloer): **`€ 40–50/MWh`**.
   - $\text{H}_2$-CCGT schaarsteprijs tijdens een *Dunkelflaute*: **`€ 320–420/MWh`** (brandstofkosten ~$120/0.60 = 200\text{ EUR/MWh}$ + schaarste-opslag).

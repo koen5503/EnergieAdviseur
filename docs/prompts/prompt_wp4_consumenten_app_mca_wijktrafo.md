@@ -13,6 +13,7 @@ Je bent de **WP4-engineer** voor het TU/e Sustainable Energy Technology (SET) Sy
   - Behoud `FinancialAnalytics` (`src/analytics/financial.py`) en `DistrictTransformerAnalytics` (`src/analytics/transformer.py`) als backwards-compatible facades/exports naast `tariffs.py`, `mca.py` en `grid_impact.py`, zodat `tests/test_shared.py` groen blijft.
   - Ondersteun in de OpEx-berekening ook optioneel gas-/bijstookverbruik via `HouseState.backup_heat_kw` (voor hybride warmtepompen met `HouseConfig.hp_type == 'hybrid'`) en rapporteer `HouseState.fuse_clamped`-gebeurtenissen in de netimpact/MCA.
   - WP1's eigen kalibratie-dashboard is geïsoleerd in `app/market_dashboard.py`, dus je hebt volledige vrijheid in `app/dashboard.py` zonder merge-conflicten.
+  - **WP1-kalibratie bij integratie (`INTERFACE_REQUEST.md`)**: gebruik bij het instantiëren van `MarketEngine` in `app/dashboard.py` (zodra WP1 is samengevoegd, met try/except fallback op stub) standaard de 2025 2-knoops gekalibreerde parameters via `MarketEngine(config=scenario_config, params=load_calibrated_params(year=scenario_config.year))`.
 
 ## Doel
 Bouw de financiële/MCA-analyse-engine en wijktrafo-simulatie in `src/analytics/`, én de interactieve Streamlit consumenten-applicatie in `app/dashboard.py`.
