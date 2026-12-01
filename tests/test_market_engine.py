@@ -1302,3 +1302,21 @@ def test_calibrator_uses_two_node_nl_de_coupling_when_de_columns_present(tmp_pat
     assert res.used_time_varying_ttf is True
     assert res.rmse_eur_mwh < res.initial_rmse_eur_mwh
     assert res.rmse_eur_mwh < 2.0
+
+
+def test_load_calibrated_params_loads_2025_json_and_scales_by_year() -> None:
+    """load_calibrated_params reads data/calibrated_params.json and scales scarcity/floor for target year."""
+    from src.market_engine import load_calibrated_params
+
+    p_raw = load_calibrated_params()
+    assert abs(p_raw.scarcity_scale_eur_mwh - 97.1207) < 0.05
+    assert abs(p_raw.gas_mid_gw - 5.0449) < 0.05
+
+    p_2050 = load_calibrated_params(year=2050)
+    assert p_2050.scarcity_threshold_gw == 37.0
+    assert p_2050.price_floor_eur_mwh == 0.0
+    assert abs(p_2050.scarcity_scale_eur_mwh - p_raw.scarcity_scale_eur_mwh) < 1e-9
+
+    # Missing file falls back cleanly to default PriceModelParams()
+    p_fallback = load_calibrated_params(path="/nonexistent/calibrated_params.json")
+    assert p_fallback == PriceModelParams()

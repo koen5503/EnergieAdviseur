@@ -1,0 +1,32 @@
+{
+  "params": {
+    "surplus_base_eur_mwh": 0.003609839380145448,
+    "surplus_deep_eur_mwh": 66.32947800639565,
+    "surplus_curtail_gw": 2.189781408927634,
+    "surplus_steepness": 0.7,
+    "surplus_transition_gw": 1.0,
+    "surplus_duration_factor": 0.08,
+    "price_floor_eur_mwh": -150.0,
+    "gas_efficiency_factor": 2.0,
+    "co2_intensity_t_mwh": 0.4,
+    "gas_mid_gw": 5.044919069704438,
+    "merit_slope_eur_mwh_gw": 1.495169629109143,
+    "scarcity_threshold_gw": 12.905740846700937,
+    "scarcity_scale_eur_mwh": 97.12074435889822,
+    "scarcity_exp_rate": 0.36936373960095886,
+    "price_cap_eur_mwh": 3000.0,
+    "ramp_penalty_eur_mwh_per_gwh": 2.6398514491694742e-08,
+    "evening_ramp_multiplier": 1.6,
+    "forecast_ar1_phi": 0.9
+  },
+  "meta": {
+    "success": true,
+    "n_samples": 34728,
+    "initial_rmse": 33.69533618647779,
+    "final_rmse": 31.10002907478709,
+    "mae": 21.70827955858505,
+    "message": "`xtol` termination condition is satisfied.",
+    "used_time_varying_ttf": true,
+    "used_two_node_coupling": true
+  }
+}

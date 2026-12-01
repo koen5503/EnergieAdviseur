@@ -48,12 +48,14 @@ from src.market_engine.equilibrium import (
 )
 from src.market_engine.price_model import (
     CFD_CURTAIL_PRICE_EUR_MWH,
+    DEFAULT_CALIBRATED_PARAMS_PATH,
     LEGACY_SDE_FLOOR_EUR_MWH,
     PriceModelParams,
     apply_res_cfd_bidding,
     base_scurve_price_scalar,
     compute_epex_actual,
     generate_epex_forecast,
+    load_calibrated_params,
     solve_residual_load_for_price,
 )
 from src.market_engine.residual_load import (

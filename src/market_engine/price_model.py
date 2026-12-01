@@ -11,7 +11,9 @@ Regimes:
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Optional, Union
 
 import numpy as np
@@ -145,6 +147,45 @@ class PriceModelParams(BaseModel):
         lt=1.0,
         description="AR(1) persistence parameter for quarter-hourly Day-Ahead forecast errors",
     )
+
+
+DEFAULT_CALIBRATED_PARAMS_PATH: Path = (
+    Path(__file__).resolve().parents[2] / "data" / "calibrated_params.json"
+)
+
+
+def load_calibrated_params(
+    year: Optional[int] = None,
+    path: Optional[Union[str, Path]] = None,
+) -> PriceModelParams:
+    """Loads persisted 2-node calibrated ``PriceModelParams`` from ``data/calibrated_params.json``.
+
+    Falls back cleanly to ``PriceModelParams()`` if the file does not exist or cannot be parsed.
+    When ``year`` is provided (e.g. ``2030``, ``2032``, ``2050``), automatically scales
+    ``scarcity_threshold_gw`` and ``price_floor_eur_mwh`` via ``get_nl_year_defaults(year)``
+    while keeping the calibrated 2025 S-curve shape parameters intact.
+    """
+    target_path = Path(path) if path is not None else DEFAULT_CALIBRATED_PARAMS_PATH
+    params = PriceModelParams()
+    if target_path.is_file():
+        try:
+            payload = json.loads(target_path.read_text(encoding="utf-8"))
+            raw = payload["params"] if isinstance(payload, dict) and "params" in payload else payload
+            params = PriceModelParams.model_validate(raw)
+        except Exception:
+            params = PriceModelParams()
+
+    if year is not None:
+        from src.market_engine.demand_model import get_nl_year_defaults
+
+        yr_defaults = get_nl_year_defaults(int(year))
+        params = params.model_copy(
+            update={
+                "scarcity_threshold_gw": float(yr_defaults["scarcity_threshold_gw"]),
+                "price_floor_eur_mwh": float(yr_defaults["price_floor_eur_mwh"]),
+            }
+        )
+    return params
 
 
 def _consecutive_surplus_hours(effective_residual_load_gw: np.ndarray) -> np.ndarray:
