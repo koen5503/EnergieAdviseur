@@ -30,9 +30,10 @@ De simulator koppelt een **toekomstig Nederlands elektriciteitsmarktmodel (2025â
 
 ---
 
-## 3. Workspace-Indeling & Regels
+## 3. Workspace-Indeling, Documentatie & Regels
 
-Zie [`AGENTS.md`](AGENTS.md) voor alle bindende tekenconventies, eenheden, de strikte isolatieregel voor `src/shared/` (`INTERFACE_REQUEST.md`-proces) en de verplichte *Plan-First* werkwijze per werkpakket.
+- Zie [`docs/README.md`](docs/README.md) voor het volledige documentatie-overzicht (architectuur, projectvoorstel, referenties en werkpakket-prompts).
+- Zie [`AGENTS.md`](AGENTS.md) voor alle bindende tekenconventies, eenheden, de strikte isolatieregel voor `src/shared/` (`INTERFACE_REQUEST.md`-proces) en de verplichte *Plan-First* werkwijze per werkpakket.
 
 ## 4. Installatie & Gebruik
 
