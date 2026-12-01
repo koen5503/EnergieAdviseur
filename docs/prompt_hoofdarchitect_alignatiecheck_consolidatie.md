@@ -45,8 +45,10 @@ Zodra de werkpakketten WP2, WP3 en WP4 gereed en groen getest zijn in hun eigen 
 - Zorg dat alle benodigde dependencies van alle modules in `pyproject.toml` zijn opgenomen.
 
 ### 2. Samenvoegen van de 4 Werkpakketten
-- Breng `src/market_engine/`, `src/house_twin/`, `src/ems_controller/`, `src/analytics/`, `app/dashboard.py`, `app/market_dashboard.py` en alle bijbehorende testbestanden samen in één geconsolideerde hoofdrepository.
-- Vervang eventuele mock-data of tijdelijke stubs in WP3 en WP4 door de echte implementaties uit WP1 (`MarketEngine`, `DemandScenarioConfig`, `get_nl_year_defaults`) en WP2 (`HouseTwin` / `HouseDigitalTwin`).
+- Breng `src/market_engine/`, `data/calibrated_params.json`, `src/house_twin/`, `src/ems_controller/`, `src/analytics/`, `app/dashboard.py`, `app/market_dashboard.py` en alle bijbehorende testbestanden samen in één geconsolideerde hoofdrepository.
+- Vervang eventuele mock-data of tijdelijke stubs in WP3 en WP4 door de echte implementaties uit WP1 (`MarketEngine`, `load_calibrated_params`, `DemandScenarioConfig`, `get_nl_year_defaults`) en WP2 (`HouseTwin` / `HouseDigitalTwin`).
+- Zorg dat WP4 (`app/dashboard.py`), centrale presets en `tests/test_integration.py` standaard de op 2025 gekalibreerde 2-knoops parameters gebruiken via:
+  `MarketEngine(config=scenario_config, params=load_calibrated_params(year=scenario_config.year))` (conform `/Users/koen/sip-wp1/INTERFACE_REQUEST.md`).
 - Controleer alle imports, `__init__.py`-exports en verifieer dat zowel `app/dashboard.py` als `app/market_dashboard.py` zonder import- of runtimefouten starten.
 
 ### 3. End-to-End Integratietest (`tests/test_integration.py`)
