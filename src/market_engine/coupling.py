@@ -135,6 +135,7 @@ def compute_nl_base_price_vec(
     nl_params: PriceModelParams = PriceModelParams(),
     nl_res_gen_gw: Optional[np.ndarray] = None,
     l_cfd_nl_gw: Optional[float] = None,
+    ttf_gas_series_eur_mwh: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Vectorized monotonic NL base S-curve price [EUR/MWh] (with two-layer CfD bidding)."""
     l_in = np.asarray(rl_nl_gw, dtype=float)
@@ -149,8 +150,13 @@ def compute_nl_base_price_vec(
     else:
         l_eff = l_in
 
+    ttf_vals = (
+        np.asarray(ttf_gas_series_eur_mwh, dtype=float)
+        if ttf_gas_series_eur_mwh is not None
+        else config.ttf_gas_eur_mwh
+    )
     p_gas = (
-        nl_params.gas_efficiency_factor * config.ttf_gas_eur_mwh
+        nl_params.gas_efficiency_factor * ttf_vals
         + nl_params.co2_intensity_t_mwh * config.co2_eur_ton
     )
 
@@ -197,6 +203,7 @@ def compute_de_base_price_vec(
     de_res_gen_gw: Optional[np.ndarray] = None,
     l_cfd_de_gw: Optional[float] = None,
     price_floor_override: Optional[float] = None,
+    ttf_gas_series_eur_mwh: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Vectorized monotonic German (DE_LU) S-curve price [EUR/MWh].
 
@@ -220,8 +227,13 @@ def compute_de_base_price_vec(
     else:
         l_eff = l_in
 
+    ttf_vals = (
+        np.asarray(ttf_gas_series_eur_mwh, dtype=float)
+        if ttf_gas_series_eur_mwh is not None
+        else config.ttf_gas_eur_mwh
+    )
     p_gas = (
-        de_params.gas_efficiency_factor * config.ttf_gas_eur_mwh
+        de_params.gas_efficiency_factor * ttf_vals
         + de_params.co2_intensity_t_mwh * config.co2_eur_ton
     )
 
@@ -271,6 +283,7 @@ def solve_nl_de_coupling(
     nl_res_gen_gw: Optional[np.ndarray] = None,
     de_res_gen_gw: Optional[np.ndarray] = None,
     n_iter: int = 14,
+    ttf_gas_series_eur_mwh: Optional[np.ndarray] = None,
 ) -> CouplingResult:
     """Solves vectorized 2-node NL-DE market coupling via parallel bisection (~14 iterations).
 
@@ -299,8 +312,12 @@ def solve_nl_de_coupling(
 
     if n == 0 or ntc <= 0.0:
         flow = np.zeros(n, dtype=float)
-        p_nl = compute_nl_base_price_vec(rl_nl, config, nl_params, nl_res_gen_gw, l_cfd_nl)
-        p_de = compute_de_base_price_vec(rl_de, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur)
+        p_nl = compute_nl_base_price_vec(
+            rl_nl, config, nl_params, nl_res_gen_gw, l_cfd_nl, ttf_gas_series_eur_mwh
+        )
+        p_de = compute_de_base_price_vec(
+            rl_de, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur, ttf_gas_series_eur_mwh
+        )
         return CouplingResult(
             nl_de_flow_gw=flow,
             nl_coupled_rl_gw=rl_nl.copy(),
@@ -310,28 +327,44 @@ def solve_nl_de_coupling(
             congested_mask=np.zeros(n, dtype=bool),
         )
 
-    p_nl_init = compute_nl_base_price_vec(rl_nl, config, nl_params, nl_res_gen_gw, l_cfd_nl)
-    p_de_init = compute_de_base_price_vec(rl_de, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur)
+    p_nl_init = compute_nl_base_price_vec(
+        rl_nl, config, nl_params, nl_res_gen_gw, l_cfd_nl, ttf_gas_series_eur_mwh
+    )
+    p_de_init = compute_de_base_price_vec(
+        rl_de, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur, ttf_gas_series_eur_mwh
+    )
 
     # Direction of flow: export (F > 0) when DE is more expensive than NL, import (F < 0) otherwise
     lo = np.where(p_de_init >= p_nl_init, 0.0, -ntc)
     hi = np.where(p_de_init > p_nl_init, ntc, 0.0)
 
     # Check boundary congestion first so congested hours converge immediately to +-ntc
-    p_nl_at_hi = compute_nl_base_price_vec(rl_nl + hi, config, nl_params, nl_res_gen_gw, l_cfd_nl)
-    p_de_at_hi = compute_de_base_price_vec(rl_de - hi, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur)
+    p_nl_at_hi = compute_nl_base_price_vec(
+        rl_nl + hi, config, nl_params, nl_res_gen_gw, l_cfd_nl, ttf_gas_series_eur_mwh
+    )
+    p_de_at_hi = compute_de_base_price_vec(
+        rl_de - hi, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur, ttf_gas_series_eur_mwh
+    )
     export_congested = (p_de_init > p_nl_init) & (p_de_at_hi >= p_nl_at_hi)
     lo = np.where(export_congested, ntc, lo)
 
-    p_nl_at_lo = compute_nl_base_price_vec(rl_nl + lo, config, nl_params, nl_res_gen_gw, l_cfd_nl)
-    p_de_at_lo = compute_de_base_price_vec(rl_de - lo, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur)
+    p_nl_at_lo = compute_nl_base_price_vec(
+        rl_nl + lo, config, nl_params, nl_res_gen_gw, l_cfd_nl, ttf_gas_series_eur_mwh
+    )
+    p_de_at_lo = compute_de_base_price_vec(
+        rl_de - lo, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur, ttf_gas_series_eur_mwh
+    )
     import_congested = (p_de_init < p_nl_init) & (p_nl_at_lo >= p_de_at_lo)
     hi = np.where(import_congested, -ntc, hi)
 
     for _ in range(int(n_iter)):
         mid = 0.5 * (lo + hi)
-        p_nl_m = compute_nl_base_price_vec(rl_nl + mid, config, nl_params, nl_res_gen_gw, l_cfd_nl)
-        p_de_m = compute_de_base_price_vec(rl_de - mid, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur)
+        p_nl_m = compute_nl_base_price_vec(
+            rl_nl + mid, config, nl_params, nl_res_gen_gw, l_cfd_nl, ttf_gas_series_eur_mwh
+        )
+        p_de_m = compute_de_base_price_vec(
+            rl_de - mid, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur, ttf_gas_series_eur_mwh
+        )
         need_more_export = p_nl_m < p_de_m
         lo = np.where(need_more_export, mid, lo)
         hi = np.where(need_more_export, hi, mid)
@@ -339,8 +372,12 @@ def solve_nl_de_coupling(
     flow = np.clip(0.5 * (lo + hi), -ntc, ntc)
     nl_coupled = rl_nl + flow
     de_coupled = rl_de - flow
-    p_nl_final = compute_nl_base_price_vec(nl_coupled, config, nl_params, nl_res_gen_gw, l_cfd_nl)
-    p_de_final = compute_de_base_price_vec(de_coupled, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur)
+    p_nl_final = compute_nl_base_price_vec(
+        nl_coupled, config, nl_params, nl_res_gen_gw, l_cfd_nl, ttf_gas_series_eur_mwh
+    )
+    p_de_final = compute_de_base_price_vec(
+        de_coupled, config, de_params, de_res_gen_gw, l_cfd_de, floor_eur, ttf_gas_series_eur_mwh
+    )
     congested = export_congested | import_congested | (np.abs(flow) >= ntc - 1e-3)
 
     return CouplingResult(

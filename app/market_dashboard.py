@@ -36,11 +36,14 @@ from src.market_engine import (
     PriceModelParams,
     calibrate_price_model,
     compute_epex_actual,
+    enrich_csv_with_de_lu,
+    extract_calibration_dataset,
     gather_and_groom_calibration_data,
     get_nl_year_defaults,
+    predict_calibration_epex,
     solve_market_equilibrium,
 )
-from src.market_engine.calibrator import _FIT_SPEC, _extract_calibration_series
+from src.market_engine.calibrator import _FIT_SPEC
 from src.market_engine.data_gatherer import load_local_env
 from src.shared.contracts import (
     DT_HOURS,
@@ -2728,22 +2731,20 @@ with tab_calibrate:
             nl_pv_gw=nl_pv_gw,
             nl_wind_gw=nl_wind_gw,
             de_wind_gw=de_wind_gw,
+            de_new_gas_gw=0.0,
+            nl_de_ntc_gw=float(nl_de_ntc_gw),
             grid_battery_gwh=0.0,
             grid_battery_gw=0.0,
             ttf_gas_eur_mwh=float(hist_ttf),
             co2_eur_ton=float(hist_co2),
             forecast_noise_scale=0.0,
         )
-        with st.spinner("Bezig met fitten van 9 S-curve parameters (scipy.optimize.least_squares)..."):
+        with st.spinner("Bezig met fitten van 9 S-curve parameters (incl. 2-knoops NL–DE koppeling indien aanwezig)..."):
             cal_result = calibrate_price_model(csv_path, hist_config)
             raw_df = pd.read_csv(csv_path)
-            ts_idx, rl_arr, hist_prices, ttf_arr = _extract_calibration_series(raw_df, hist_config)
-            pred_default = compute_epex_actual(
-                rl_arr, ts_idx, hist_config, PriceModelParams(), ttf_gas_series_eur_mwh=ttf_arr
-            )
-            pred_fitted = compute_epex_actual(
-                rl_arr, ts_idx, hist_config, cal_result.params, ttf_gas_series_eur_mwh=ttf_arr
-            )
+            cal_ds = extract_calibration_dataset(raw_df, hist_config)
+            pred_default, _ = predict_calibration_epex(cal_ds, hist_config, PriceModelParams())
+            pred_fitted, flow_fitted = predict_calibration_epex(cal_ds, hist_config, cal_result.params)
 
         params_json = cal_result.params.model_dump_json()
         meta_dict = {
@@ -2754,20 +2755,22 @@ with tab_calibrate:
             "mae": cal_result.mae_eur_mwh,
             "message": cal_result.message,
             "used_time_varying_ttf": cal_result.used_time_varying_ttf,
+            "used_two_node_coupling": cal_result.used_two_node_coupling,
         }
         _save_calibration(params_json, meta_dict)
 
         st.session_state["calibrated_params_json"] = params_json
         st.session_state["calibration_meta"] = meta_dict
-        st.session_state["calibration_plot_df"] = pd.DataFrame(
-            {
-                "timestamp": ts_idx,
-                "residual_load_gw": np.round(rl_arr, 3),
-                "epex_historical_eur_mwh": np.round(hist_prices, 2),
-                "epex_default_eur_mwh": np.round(pred_default, 2),
-                "epex_fitted_eur_mwh": np.round(pred_fitted, 2),
-            }
-        )
+        plot_dict = {
+            "timestamp": cal_ds.timestamps,
+            "residual_load_gw": np.round(cal_ds.rl_arr, 3),
+            "epex_historical_eur_mwh": np.round(cal_ds.price_arr, 2),
+            "epex_default_eur_mwh": np.round(pred_default, 2),
+            "epex_fitted_eur_mwh": np.round(pred_fitted, 2),
+        }
+        if flow_fitted is not None:
+            plot_dict["nl_de_flow_gw"] = np.round(flow_fitted, 3)
+        st.session_state["calibration_plot_df"] = pd.DataFrame(plot_dict)
         st.session_state["use_calibrated"] = True
         st.rerun()
 
@@ -2781,7 +2784,7 @@ with tab_calibrate:
         d1, d2, d3, d4 = st.columns([1, 1, 1, 1])
         gather_start = d1.date_input("Startdatum (UTC)", value=date(2024, 5, 1))
         gather_end = d2.date_input("Einddatum (UTC, exclusief)", value=date(2024, 6, 1))
-        include_de = d3.checkbox("Incl. DE-LU Wind (ENTSO-E)", value=True)
+        include_de = d3.checkbox("Incl. DE_LU Load/PV/Wind (2-knoops NL–DE)", value=True)
         include_ttf = d4.checkbox("Incl. dagelijkse TTF (TTF=F)", value=True)
 
         k_col1, k_col2 = st.columns(2)
@@ -2855,18 +2858,49 @@ with tab_calibrate:
         )
 
         uploaded = st.file_uploader("Upload ENTSO-E / gegroomde CSV", type=["csv"])
-        if uploaded is not None and st.button("🚀 Kalibreer S-curve parameters", type="primary"):
-            tmp_path: Optional[Path] = None
-            try:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp:
-                    tmp.write(uploaded.getvalue())
-                    tmp_path = Path(tmp.name)
-                _run_calibration_on_csv(tmp_path)
-            except Exception as exc:
-                st.error(f"Kalibratie mislukt: {exc}")
-            finally:
-                if tmp_path is not None and tmp_path.exists():
-                    tmp_path.unlink()
+        if uploaded is not None:
+            b_cal, b_enr = st.columns(2)
+            if b_cal.button("🚀 Kalibreer S-curve parameters", type="primary"):
+                tmp_path: Optional[Path] = None
+                try:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp:
+                        tmp.write(uploaded.getvalue())
+                        tmp_path = Path(tmp.name)
+                    _run_calibration_on_csv(tmp_path)
+                except Exception as exc:
+                    st.error(f"Kalibratie mislukt: {exc}")
+                finally:
+                    if tmp_path is not None and tmp_path.exists():
+                        tmp_path.unlink()
+
+            if b_enr.button("🇩🇪 Verrijk CSV met DE_LU (ENTSO-E) & kalibreer 2-knoops"):
+                entsoe_key_env = os.environ.get("ENTSOE_API_KEY", "").strip()
+                if not entsoe_key_env:
+                    st.error("ENTSOE_API_KEY ontbreekt in .env / environment.")
+                else:
+                    status_enr = st.empty()
+                    tmp_path = None
+                    try:
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp:
+                            tmp.write(uploaded.getvalue())
+                            tmp_path = Path(tmp.name)
+                        out_enriched = Path(_REPO_ROOT) / "data" / f"de_lu_{uploaded.name}"
+                        out_enriched.parent.mkdir(parents=True, exist_ok=True)
+                        enrich_csv_with_de_lu(
+                            tmp_path,
+                            output_csv=out_enriched,
+                            entsoe_api_key=entsoe_key_env,
+                            progress_callback=lambda msg: status_enr.info(msg),
+                        )
+                        status_enr.empty()
+                        st.session_state["last_groomed_csv"] = str(out_enriched)
+                        _run_calibration_on_csv(out_enriched)
+                    except Exception as exc:
+                        status_enr.empty()
+                        st.error(f"DE_LU verrijking mislukt: {exc}")
+                    finally:
+                        if tmp_path is not None and tmp_path.exists():
+                            tmp_path.unlink()
 
     if st.session_state["calibration_meta"] is not None and st.session_state["calibrated_params_json"] is not None:
         meta = st.session_state["calibration_meta"]
@@ -2878,10 +2912,15 @@ with tab_calibrate:
             if meta.get("used_time_varying_ttf")
             else f"met **constante TTF = € {hist_ttf:.0f}/MWh**"
         )
+        de_note = (
+            " + **2-knoops NL–DE koppeling (incl. export)**"
+            if meta.get("used_two_node_coupling")
+            else " *(1-knoops NL — CSV bevat nog geen `de_load_gw`/`de_residual_load_gw`)*"
+        )
         if meta["success"]:
-            st.success(f"Kalibratie geslaagd op {meta['n_samples']:,} datapunten ({ttf_note})! ({meta['message']})")
+            st.success(f"Kalibratie geslaagd op {meta['n_samples']:,} datapunten ({ttf_note}{de_note})! ({meta['message']})")
         else:
-            st.warning(f"Kalibratie afgerond ({ttf_note}) zonder volledige convergentie ({meta['message']}).")
+            st.warning(f"Kalibratie afgerond ({ttf_note}{de_note}) zonder volledige convergentie ({meta['message']}).")
 
         m1, m2, m3 = st.columns(3)
         m1.metric("Start-RMSE", f"€ {meta['initial_rmse']:.2f} /MWh")

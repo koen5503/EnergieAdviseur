@@ -738,6 +738,10 @@ def groom_calibration_dataset(
     end: Union[str, datetime, pd.Timestamp],
     de_wind_gw: Optional[pd.Series] = None,
     ttf_gas_eur_mwh: Optional[pd.Series] = None,
+    de_load_gw: Optional[pd.Series] = None,
+    de_pv_gw: Optional[pd.Series] = None,
+    de_wind_onshore_gw: Optional[pd.Series] = None,
+    de_wind_offshore_gw: Optional[pd.Series] = None,
     timezone_name: str = DEFAULT_TIMEZONE,
 ) -> tuple[pd.DataFrame, DataQualityReport]:
     """Aligns, cleans, and grooms NED.nl + ENTSO-E + TTF series into a 15-min calibration DataFrame.
@@ -783,6 +787,27 @@ def groom_calibration_dataset(
     else:
         ttf_15 = None
 
+    de_two_node_included = de_load_gw is not None and not de_load_gw.empty
+    if de_two_node_included:
+        de_load_15 = _to_15min_series(de_load_gw, target_utc, method="time", max_gap_steps=4)
+        de_pv_15 = (
+            _to_15min_series(de_pv_gw, target_utc, method="time", max_gap_steps=4).clip(lower=0.0).fillna(0.0)
+            if de_pv_gw is not None and not de_pv_gw.empty
+            else pd.Series(0.0, index=target_utc, dtype=float)
+        )
+        de_won_15 = (
+            _to_15min_series(de_wind_onshore_gw, target_utc, method="time", max_gap_steps=4).clip(lower=0.0).fillna(0.0)
+            if de_wind_onshore_gw is not None and not de_wind_onshore_gw.empty
+            else pd.Series(0.0, index=target_utc, dtype=float)
+        )
+        de_woff_15 = (
+            _to_15min_series(de_wind_offshore_gw, target_utc, method="time", max_gap_steps=4).clip(lower=0.0).fillna(0.0)
+            if de_wind_offshore_gw is not None and not de_wind_offshore_gw.empty
+            else pd.Series(0.0, index=target_utc, dtype=float)
+        )
+    else:
+        de_load_15 = de_pv_15 = de_won_15 = de_woff_15 = None
+
     data_dict = {
         "timestamp": target_utc.tz_convert(timezone_name),
         "nl_load_gw": load_15.to_numpy(dtype=float),
@@ -793,6 +818,11 @@ def groom_calibration_dataset(
     }
     if ttf_15 is not None:
         data_dict["ttf_gas_eur_mwh"] = ttf_15.to_numpy(dtype=float)
+    if de_two_node_included and de_load_15 is not None:
+        data_dict["de_load_gw"] = de_load_15.to_numpy(dtype=float)
+        data_dict["de_pv_gw"] = de_pv_15.to_numpy(dtype=float)
+        data_dict["de_wind_onshore_gw"] = de_won_15.to_numpy(dtype=float)
+        data_dict["de_wind_offshore_gw"] = de_woff_15.to_numpy(dtype=float)
 
     df = pd.DataFrame(data_dict)
 
@@ -800,10 +830,14 @@ def groom_calibration_dataset(
     num_cols = ["nl_load_gw", "pv_gen_gw", "wind_gen_gw", "de_wind_effect_gw", "epex_actual_eur_mwh"]
     if ttf_included:
         num_cols.append("ttf_gas_eur_mwh")
+    if de_two_node_included:
+        num_cols.extend(["de_load_gw", "de_pv_gw", "de_wind_onshore_gw", "de_wind_offshore_gw"])
     finite_mask = np.isfinite(df[num_cols]).all(axis=1)
     valid_mask = finite_mask & (df["nl_load_gw"] > 0.0)
     if ttf_included:
         valid_mask = valid_mask & (df["ttf_gas_eur_mwh"] > 0.0)
+    if de_two_node_included:
+        valid_mask = valid_mask & (df["de_load_gw"] > 0.0)
     df = df.loc[valid_mask].reset_index(drop=True)
 
     if df.empty:
@@ -812,10 +846,17 @@ def groom_calibration_dataset(
     df["residual_load_gw"] = df["nl_load_gw"] - (
         df["pv_gen_gw"] + df["wind_gen_gw"] + df["de_wind_effect_gw"]
     )
+    if de_two_node_included:
+        df["de_residual_load_gw"] = df["de_load_gw"] - (
+            df["de_pv_gw"] + df["de_wind_onshore_gw"] + df["de_wind_offshore_gw"]
+        )
 
     # Round cleanly for CSV readability
     for col in ("nl_load_gw", "pv_gen_gw", "wind_gen_gw", "de_wind_effect_gw", "residual_load_gw"):
         df[col] = df[col].round(4)
+    if de_two_node_included:
+        for col in ("de_load_gw", "de_pv_gw", "de_wind_onshore_gw", "de_wind_offshore_gw", "de_residual_load_gw"):
+            df[col] = df[col].round(4)
     df["epex_actual_eur_mwh"] = df["epex_actual_eur_mwh"].round(2)
     if ttf_included:
         df["ttf_gas_eur_mwh"] = df["ttf_gas_eur_mwh"].round(2)
@@ -831,6 +872,10 @@ def groom_calibration_dataset(
     ]
     if ttf_included:
         ordered_cols.append("ttf_gas_eur_mwh")
+    if de_two_node_included:
+        ordered_cols.extend(
+            ["de_load_gw", "de_pv_gw", "de_wind_onshore_gw", "de_wind_offshore_gw", "de_residual_load_gw"]
+        )
     df = df[ordered_cols]
 
     valid_quarters = len(df)
@@ -880,6 +925,63 @@ def enrich_csv_with_ttf(
     return df
 
 
+def enrich_csv_with_de_lu(
+    csv_path: Union[str, Path],
+    output_csv: Optional[Union[str, Path]] = None,
+    entsoe_api_key: Optional[str] = None,
+    entsoe_client: Optional[EntsoeClient] = None,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> pd.DataFrame:
+    """Enriches an existing calibration CSV with German (DE_LU) load, PV, wind & residual load [GW].
+
+    Enables 2-node NL-DE market coupling (including NL -> DE export) directly during calibration
+    without re-fetching NED.nl or Dutch ENTSO-E data.
+    """
+    path = Path(csv_path)
+    df = pd.read_csv(path)
+    ts_utc = pd.DatetimeIndex(pd.to_datetime(df["timestamp"], utc=True))
+    start_utc = ts_utc.min()
+    end_utc = ts_utc.max() + pd.Timedelta(minutes=15)
+
+    client = entsoe_client or EntsoeClient(api_key=entsoe_api_key)
+    if progress_callback:
+        progress_callback("ENTSO-E: ophalen DE_LU Actual Total Load (A65)...")
+    de_load = client.fetch_de_actual_load_gw(start_utc, end_utc)
+    if progress_callback:
+        progress_callback("ENTSO-E: ophalen DE_LU Solar / Wind Onshore / Wind Offshore (A75)...")
+    de_gen = client.fetch_de_generation_by_type_gw(start_utc, end_utc, include_nuclear=False)
+
+    de_load_15 = _to_15min_series(de_load, ts_utc, method="time", max_gap_steps=8).ffill().bfill()
+    de_pv_15 = (
+        _to_15min_series(de_gen["de_pv_gw"], ts_utc, method="time", max_gap_steps=8).clip(lower=0.0).fillna(0.0)
+        if "de_pv_gw" in de_gen.columns
+        else pd.Series(0.0, index=ts_utc, dtype=float)
+    )
+    de_won_15 = (
+        _to_15min_series(de_gen["de_wind_onshore_gw"], ts_utc, method="time", max_gap_steps=8).clip(lower=0.0).fillna(0.0)
+        if "de_wind_onshore_gw" in de_gen.columns
+        else pd.Series(0.0, index=ts_utc, dtype=float)
+    )
+    de_woff_15 = (
+        _to_15min_series(de_gen["de_wind_offshore_gw"], ts_utc, method="time", max_gap_steps=8).clip(lower=0.0).fillna(0.0)
+        if "de_wind_offshore_gw" in de_gen.columns
+        else pd.Series(0.0, index=ts_utc, dtype=float)
+    )
+
+    df["de_load_gw"] = np.round(de_load_15.to_numpy(dtype=float), 4)
+    df["de_pv_gw"] = np.round(de_pv_15.to_numpy(dtype=float), 4)
+    df["de_wind_onshore_gw"] = np.round(de_won_15.to_numpy(dtype=float), 4)
+    df["de_wind_offshore_gw"] = np.round(de_woff_15.to_numpy(dtype=float), 4)
+    df["de_residual_load_gw"] = np.round(
+        df["de_load_gw"] - (df["de_pv_gw"] + df["de_wind_onshore_gw"] + df["de_wind_offshore_gw"]),
+        4,
+    )
+
+    out_path = Path(output_csv) if output_csv is not None else path
+    df.to_csv(out_path, index=False)
+    return df
+
+
 def gather_and_groom_calibration_data(
     start: Union[str, datetime, pd.Timestamp],
     end: Union[str, datetime, pd.Timestamp],
@@ -905,13 +1007,24 @@ def gather_and_groom_calibration_data(
     nl_load = entsoe.fetch_nl_actual_load_gw(start, end)
 
     de_wind: Optional[pd.Series] = None
+    de_load: Optional[pd.Series] = None
+    de_pv: Optional[pd.Series] = None
+    de_won: Optional[pd.Series] = None
+    de_woff: Optional[pd.Series] = None
     if include_de_wind:
         if progress_callback:
-            progress_callback("ENTSO-E: ophalen DE-LU Wind opwek (A75 B18/B19)...")
+            progress_callback("ENTSO-E: ophalen DE_LU Load (A65) + Solar/Wind (A75 B16/B18/B19)...")
         try:
-            de_wind = entsoe.fetch_de_wind_gw(start, end)
+            de_gen = entsoe.fetch_de_generation_by_type_gw(start, end, include_nuclear=False)
+            if not de_gen.empty:
+                de_pv = de_gen["de_pv_gw"]
+                de_won = de_gen["de_wind_onshore_gw"]
+                de_woff = de_gen["de_wind_offshore_gw"]
+                de_wind = (de_won + de_woff).rename("de_wind_gw")
+            de_load = entsoe.fetch_de_actual_load_gw(start, end)
         except DataGatherError:
             de_wind = None
+            de_load = None
 
     ttf_series: Optional[pd.Series] = None
     if include_ttf:
@@ -933,6 +1046,10 @@ def gather_and_groom_calibration_data(
         end=end,
         de_wind_gw=de_wind,
         ttf_gas_eur_mwh=ttf_series,
+        de_load_gw=de_load,
+        de_pv_gw=de_pv,
+        de_wind_onshore_gw=de_won,
+        de_wind_offshore_gw=de_woff,
     )
 
     if output_csv is not None:

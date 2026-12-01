@@ -1239,3 +1239,66 @@ def test_de_lu_profile_normalization_and_local_cache(tmp_path) -> None:
     )
     assert len(loaded) == 96
     assert "de_load_gw" in loaded.columns and "de_pv_cf" in loaded.columns
+
+
+def test_calibrator_uses_two_node_nl_de_coupling_when_de_columns_present(tmp_path) -> None:
+    """calibrate_price_model activates 2-node NL-DE coupling (with export & time-varying TTF) when DE_LU columns exist."""
+    from src.market_engine import (
+        DePriceModelParams,
+        calibrate_price_model,
+        extract_calibration_dataset,
+        predict_calibration_epex,
+    )
+
+    n = 192  # 2 days at 15-min
+    ts = pd.date_range("2026-11-15 00:00", periods=n, freq="15min", tz="Europe/Amsterdam")
+    nl_load = np.full(n, 12.0)
+    pv = np.zeros(n)
+    wind = np.linspace(1.0, 14.0, n)
+    de_load = np.linspace(55.0, 78.0, n)
+    de_won = np.linspace(25.0, 2.0, n)
+    ttf = np.linspace(45.0, 90.0, n)
+
+    cfg = _base_config(
+        year=2026,
+        de_new_gas_gw=0.0,
+        nl_de_ntc_gw=4.5,
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+    true_params = PriceModelParams(
+        gas_mid_gw=3.0,
+        merit_slope_eur_mwh_gw=2.5,
+        scarcity_threshold_gw=13.0,
+        scarcity_scale_eur_mwh=40.0,
+    )
+
+    base_df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "nl_load_gw": nl_load,
+            "pv_gen_gw": pv,
+            "wind_gen_gw": wind,
+            "de_load_gw": de_load,
+            "de_pv_gw": np.zeros(n),
+            "de_wind_onshore_gw": de_won,
+            "de_wind_offshore_gw": np.zeros(n),
+            "de_residual_load_gw": de_load - de_won,
+            "ttf_gas_eur_mwh": ttf,
+            "epex_actual_eur_mwh": np.zeros(n),
+        }
+    )
+    ds_true = extract_calibration_dataset(base_df, cfg)
+    true_epex, true_flow = predict_calibration_epex(ds_true, cfg, true_params, DePriceModelParams())
+    assert true_flow is not None and float(true_flow.max()) > 3.0  # strong NL -> DE export
+
+    base_df["epex_actual_eur_mwh"] = np.round(true_epex, 2)
+    csv_path = tmp_path / "cal_two_node_2026.csv"
+    base_df.to_csv(csv_path, index=False)
+
+    res = calibrate_price_model(csv_path, cfg)
+    assert res.used_two_node_coupling is True
+    assert res.used_time_varying_ttf is True
+    assert res.rmse_eur_mwh < res.initial_rmse_eur_mwh
+    assert res.rmse_eur_mwh < 2.0
