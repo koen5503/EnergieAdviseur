@@ -20,8 +20,8 @@ De simulator koppelt een **toekomstig Nederlands elektriciteitsmarktmodel (2025�
 
 ## 2. Gedeelde Data-Contracten (`src/shared/contracts.py`)
 
-- **`WeatherDataFrame`**: `timestamp`, `temp_out_c`, `ghi_w_m2`, `wind_speed_ms`, `nl_load_gw`, `nl_pv_cf`, `nl_wind_cf`, `de_wind_cf`, plus optioneel `nl_wind_onshore_cf` en `nl_wind_offshore_cf`.
-- **`MarketScenarioConfig`**: `year` (`2020–2050`), `nl_pv_gw`, `nl_wind_gw`, optioneel `nl_wind_onshore_gw` / `nl_wind_offshore_gw`, `de_wind_gw`, `nl_nuclear_gw`, `nuclear_availability`, `grid_battery_gwh`, `grid_battery_gw`, `ttf_gas_eur_mwh`, `co2_eur_ton`, `forecast_noise_scale`.
+- **`WeatherDataFrame`**: `timestamp`, `temp_out_c`, `ghi_w_m2`, `wind_speed_ms`, `nl_load_gw`, `nl_pv_cf`, `nl_wind_cf`, `de_wind_cf`, plus optioneel `nl_wind_onshore_cf`, `nl_wind_offshore_cf`, `de_load_gw`, `de_pv_cf`, `de_wind_onshore_cf` en `de_wind_offshore_cf`.
+- **`MarketScenarioConfig`**: `year` (`2020–2050`), `nl_pv_gw`, `nl_wind_gw`, optioneel `nl_wind_onshore_gw` / `nl_wind_offshore_gw`, `de_wind_gw`, optioneel `de_pv_gw` / `de_wind_onshore_gw` / `de_wind_offshore_gw`, `de_new_gas_gw` (`+11.0 GW` vanaf 2031), `nl_de_ntc_gw` (`4.5 GW`), `share_financial_cfd`, `da_availability_factor`, `nl_nuclear_gw`, `nuclear_availability`, `grid_battery_gwh`, `grid_battery_gw`, `ttf_gas_eur_mwh`, `co2_eur_ton`, `forecast_noise_scale`.
 - **`MarketOutputFrame`**: `timestamp`, `residual_load_gw`, `epex_actual_eur_mwh`, `epex_forecast_eur_mwh`.
 - **`HouseConfig`**: 2R2C-parameters, `hp_max_th_kw`, `hp_type` (`all_electric` | `hybrid`), `supply_temp_c`, `pv_kwp`, `pv_orientation` (`south` | `east_west`), batterij, EV en `main_fuse_kw` (`17.25 kW`).
 - **`ControlAction`**: `hp_el_kw`, `battery_charge_kw` (`+` laden, `-` ontladen), `ev_charge_kw`, `pv_curtail_kw`.

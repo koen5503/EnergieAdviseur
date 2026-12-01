@@ -39,7 +39,11 @@ class WeatherColumns:
     NL_WIND_CF: Final[str] = "nl_wind_cf"
     NL_WIND_ONSHORE_CF: Final[str] = "nl_wind_onshore_cf"
     NL_WIND_OFFSHORE_CF: Final[str] = "nl_wind_offshore_cf"
+    DE_LOAD_GW: Final[str] = "de_load_gw"
+    DE_PV_CF: Final[str] = "de_pv_cf"
     DE_WIND_CF: Final[str] = "de_wind_cf"
+    DE_WIND_ONSHORE_CF: Final[str] = "de_wind_onshore_cf"
+    DE_WIND_OFFSHORE_CF: Final[str] = "de_wind_offshore_cf"
 
     REQUIRED_COLUMNS: Final[list[str]] = [
         TIMESTAMP,
@@ -52,9 +56,17 @@ class WeatherColumns:
         DE_WIND_CF,
     ]
 
-    OPTIONAL_COLUMNS: Final[list[str]] = [
+    OPTIONAL_CF_COLUMNS: Final[list[str]] = [
         NL_WIND_ONSHORE_CF,
         NL_WIND_OFFSHORE_CF,
+        DE_PV_CF,
+        DE_WIND_ONSHORE_CF,
+        DE_WIND_OFFSHORE_CF,
+    ]
+
+    OPTIONAL_COLUMNS: Final[list[str]] = [
+        DE_LOAD_GW,
+        *OPTIONAL_CF_COLUMNS,
     ]
 
 
@@ -77,6 +89,18 @@ class WeatherRecord(BaseModel):
         default=None, ge=0.0, le=1.0, description="Dutch North Sea offshore wind capacity factor in [0, 1]"
     )
     de_wind_cf: float = Field(ge=0.0, le=1.0, description="German wind capacity factor in [0, 1]")
+    de_load_gw: Optional[float] = Field(
+        default=None, gt=0.0, le=150.0, description="Total German (DE_LU) electricity demand in [GW]"
+    )
+    de_pv_cf: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0, description="German (DE_LU) solar PV capacity factor in [0, 1]"
+    )
+    de_wind_onshore_cf: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0, description="German onshore wind capacity factor in [0, 1]"
+    )
+    de_wind_offshore_cf: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0, description="German offshore wind capacity factor in [0, 1]"
+    )
 
 
 def validate_weather_dataframe(
@@ -151,7 +175,10 @@ def validate_weather_dataframe(
         raise ValueError("Wind speed cannot be negative")
     if (df[WeatherColumns.NL_LOAD_GW] <= 0.0).any():
         raise ValueError("National load must be strictly positive")
-    cf_cols = [WeatherColumns.NL_PV_CF, WeatherColumns.NL_WIND_CF, WeatherColumns.DE_WIND_CF] + present_optional
+    if WeatherColumns.DE_LOAD_GW in df.columns and (df[WeatherColumns.DE_LOAD_GW] <= 0.0).any():
+        raise ValueError("German load (de_load_gw) must be strictly positive")
+    present_opt_cf = [c for c in WeatherColumns.OPTIONAL_CF_COLUMNS if c in df.columns]
+    cf_cols = [WeatherColumns.NL_PV_CF, WeatherColumns.NL_WIND_CF, WeatherColumns.DE_WIND_CF] + present_opt_cf
     for cf_col in cf_cols:
         if (df[cf_col] < -1e-6).any() or (df[cf_col] > 1.0 + 1e-6).any():
             raise ValueError(f"Capacity factor column '{cf_col}' must be bounded in [0.0, 1.0]")
@@ -192,7 +219,44 @@ class MarketScenarioConfig(BaseModel):
         ge=0.0,
         description="Optional NL offshore wind capacity [GW]. If None and nl_wind_onshore_gw is None, nl_wind_gw uses combined nl_wind_cf.",
     )
-    de_wind_gw: float = Field(ge=0.0, description="Installed German wind capacity influencing cross-border merit-order [GW]")
+    de_wind_gw: float = Field(ge=0.0, description="Total installed German wind capacity influencing cross-border merit-order [GW]")
+    de_pv_gw: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Optional German (DE_LU) solar PV capacity [GW] for 2-node NL-DE market coupling",
+    )
+    de_wind_onshore_gw: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Optional German onshore wind capacity [GW] for 2-node NL-DE market coupling",
+    )
+    de_wind_offshore_gw: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Optional German offshore wind capacity [GW] for 2-node NL-DE market coupling",
+    )
+    de_new_gas_gw: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="New dispatchable German gas capacity (StromVKG auctions, +11.0 GW from 2031+) [GW]",
+    )
+    nl_de_ntc_gw: float = Field(
+        default=4.5,
+        ge=0.0,
+        description="NL-DE cross-border Net Transfer Capacity (NTC) [GW] (default 4.5 GW)",
+    )
+    share_financial_cfd: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Share of RES under Financial CfDs (bids down to +2 EUR/MWh) vs legacy SDE++/EEG (down to -35 EUR/MWh)",
+    )
+    da_availability_factor: float = Field(
+        default=0.70,
+        gt=0.0,
+        le=1.0,
+        description="Fraction of utility BESS capacity available for Day-Ahead arbitrage after FCR/aFRR/Intraday reservation",
+    )
     nl_nuclear_gw: float = Field(
         default=0.0,
         ge=0.0,
