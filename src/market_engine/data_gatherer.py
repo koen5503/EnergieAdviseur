@@ -416,6 +416,86 @@ class EntsoeClient:
         combined = pd.concat(wind_series, axis=1, sort=True).fillna(0.0).sum(axis=1)
         return combined.rename("de_wind_gw")
 
+    def fetch_de_actual_load_gw(
+        self,
+        start: Union[str, datetime, pd.Timestamp],
+        end: Union[str, datetime, pd.Timestamp],
+    ) -> pd.Series:
+        """Fetches German (DE_LU) Actual Total Load [GW] at 15-minute resolution (UTC index)."""
+        params = {
+            "documentType": "A65",
+            "processType": "A16",
+            "outBiddingZone_Domain": ENTSOE_DE_LU_DOMAIN,
+        }
+        df = self._fetch_paginated(params, start, end, value_tag="quantity", column_name="de_load_mw")
+        if df.empty:
+            return pd.Series(dtype=float, name="de_load_gw")
+        return (df.iloc[:, 0] / 1000.0).rename("de_load_gw")
+
+    def fetch_de_generation_by_type_gw(
+        self,
+        start: Union[str, datetime, pd.Timestamp],
+        end: Union[str, datetime, pd.Timestamp],
+        include_nuclear: bool = False,
+    ) -> pd.DataFrame:
+        """Fetches German (DE_LU) generation by PSR type [GW] (UTC index).
+
+        PSR types:
+        - ``B16``: Solar (``de_pv_gw``)
+        - ``B19``: Wind Onshore (``de_wind_onshore_gw``)
+        - ``B18``: Wind Offshore (``de_wind_offshore_gw``)
+        - ``B14``: Nuclear (``de_nuclear_gw``, optional; empty/missing from 2024+ handled as 0.0)
+        """
+        psr_map: list[tuple[str, str]] = [
+            ("B16", "de_pv_gw"),
+            ("B19", "de_wind_onshore_gw"),
+            ("B18", "de_wind_offshore_gw"),
+        ]
+        if include_nuclear:
+            psr_map.append(("B14", "de_nuclear_gw"))
+
+        series_dict: dict[str, pd.Series] = {}
+        for psr_type, col_name in psr_map:
+            params = {
+                "documentType": "A75",
+                "processType": "A16",
+                "in_Domain": ENTSOE_DE_LU_DOMAIN,
+                "psrType": psr_type,
+            }
+            try:
+                df = self._fetch_paginated(
+                    params,
+                    start,
+                    end,
+                    value_tag="quantity",
+                    column_name=col_name,
+                    required_ts_tag="inBiddingZone_Domain.mRID",
+                    agg_func="sum",
+                )
+            except DataGatherError:
+                if psr_type == "B14":
+                    # Germany shut down its last nuclear plants in April 2023 -> gracefully zero
+                    df = pd.DataFrame()
+                else:
+                    raise
+            if not df.empty:
+                series_dict[col_name] = (df.sum(axis=1) / 1000.0).rename(col_name)
+            else:
+                series_dict[col_name] = pd.Series(dtype=float, name=col_name)
+
+        non_empty = [s for s in series_dict.values() if not s.empty]
+        if not non_empty:
+            cols = [c for _, c in psr_map]
+            return pd.DataFrame(columns=cols)
+
+        out = pd.concat(non_empty, axis=1, sort=True)
+        for _, col_name in psr_map:
+            if col_name not in out.columns:
+                out[col_name] = 0.0
+            else:
+                out[col_name] = out[col_name].fillna(0.0).clip(lower=0.0)
+        return out[[c for _, c in psr_map]]
+
     def _fetch_paginated(
         self,
         base_params: dict[str, str],
@@ -851,6 +931,149 @@ def gather_and_groom_calibration_data(
         groomed_df.to_csv(out_path, index=False)
 
     return groomed_df, report
+
+
+def normalize_de_profiles_to_cf(
+    de_load_gw: pd.Series,
+    de_gen_df: pd.DataFrame,
+    start: Union[str, datetime, pd.Timestamp],
+    end: Union[str, datetime, pd.Timestamp],
+    installed_pv_gw: Optional[float] = None,
+    installed_wind_onshore_gw: Optional[float] = None,
+    installed_wind_offshore_gw: Optional[float] = None,
+    tz: str = DEFAULT_TIMEZONE,
+) -> pd.DataFrame:
+    """Aligns German (DE_LU) load & generation onto a 15-min grid and normalizes CF in [0, 1].
+
+    Parameters
+    ----------
+    de_load_gw : pd.Series
+        German Actual Total Load in [GW] (UTC or tz-aware DatetimeIndex).
+    de_gen_df : pd.DataFrame
+        DataFrame containing ``de_pv_gw``, ``de_wind_onshore_gw``, ``de_wind_offshore_gw``
+        (and optionally ``de_nuclear_gw``) in [GW].
+    start, end : datetime-like
+        Time range (start inclusive, end exclusive) for the 15-minute target grid.
+    installed_pv_gw, installed_wind_onshore_gw, installed_wind_offshore_gw : Optional[float]
+        Optional known installed capacities [GW] for CF normalization; when omitted, uses the
+        robust 99.9th percentile (or max) of the observed series so CF stays cleanly in [0, 1].
+    """
+    start_utc = _to_utc_timestamp(start)
+    end_utc = _to_utc_timestamp(end)
+    grid_utc = pd.date_range(start=start_utc, end=end_utc, freq="15min", inclusive="left", tz="UTC")
+
+    def _align(series: Optional[pd.Series], fill_zero: bool = False) -> np.ndarray:
+        if series is None or series.empty:
+            return np.zeros(len(grid_utc), dtype=float)
+        s = series.copy()
+        if s.index.tz is None:
+            s.index = s.index.tz_localize("UTC")
+        else:
+            s.index = s.index.tz_convert("UTC")
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        aligned = s.reindex(grid_utc.union(s.index)).interpolate(method="time", limit=8).reindex(grid_utc)
+        if fill_zero:
+            aligned = aligned.fillna(0.0)
+        else:
+            aligned = aligned.ffill().bfill()
+        return np.clip(aligned.to_numpy(dtype=float), 0.0, None)
+
+    def _to_cf(gen_gw: np.ndarray, cap_gw: Optional[float]) -> np.ndarray:
+        if cap_gw is not None and cap_gw > 0.0:
+            denom = float(cap_gw)
+        else:
+            p999 = float(np.percentile(gen_gw, 99.9)) if len(gen_gw) > 0 else 0.0
+            denom = max(p999, float(np.max(gen_gw)) if len(gen_gw) > 0 else 0.0)
+        if denom <= 1e-9:
+            return np.zeros_like(gen_gw, dtype=float)
+        return np.clip(gen_gw / denom, 0.0, 1.0)
+
+    load_arr = np.maximum(0.1, _align(de_load_gw, fill_zero=False))
+    pv_arr = _align(de_gen_df["de_pv_gw"] if "de_pv_gw" in de_gen_df.columns else None, fill_zero=True)
+    won_arr = _align(
+        de_gen_df["de_wind_onshore_gw"] if "de_wind_onshore_gw" in de_gen_df.columns else None,
+        fill_zero=True,
+    )
+    woff_arr = _align(
+        de_gen_df["de_wind_offshore_gw"] if "de_wind_offshore_gw" in de_gen_df.columns else None,
+        fill_zero=True,
+    )
+
+    de_pv_cf = _to_cf(pv_arr, installed_pv_gw)
+    de_won_cf = _to_cf(won_arr, installed_wind_onshore_gw)
+    de_woff_cf = _to_cf(woff_arr, installed_wind_offshore_gw)
+    de_wind_cf = np.clip(0.85 * de_won_cf + 0.15 * de_woff_cf, 0.0, 1.0)
+
+    out_dict: dict[str, object] = {
+        "timestamp": grid_utc.tz_convert(tz),
+        "de_load_gw": np.round(load_arr, 3),
+        "de_pv_cf": np.round(de_pv_cf, 4),
+        "de_wind_onshore_cf": np.round(de_won_cf, 4),
+        "de_wind_offshore_cf": np.round(de_woff_cf, 4),
+        "de_wind_cf": np.round(de_wind_cf, 4),
+    }
+    if "de_nuclear_gw" in de_gen_df.columns:
+        nuc_arr = _align(de_gen_df["de_nuclear_gw"], fill_zero=True)
+        out_dict["de_nuclear_gw"] = np.round(nuc_arr, 3)
+
+    return pd.DataFrame(out_dict)
+
+
+def gather_de_lu_profiles(
+    start: Union[str, datetime, pd.Timestamp],
+    end: Union[str, datetime, pd.Timestamp],
+    cache_path: Optional[Union[str, Path]] = None,
+    entsoe_api_key: Optional[str] = None,
+    entsoe_client: Optional[EntsoeClient] = None,
+    include_nuclear: bool = False,
+    installed_pv_gw: Optional[float] = None,
+    installed_wind_onshore_gw: Optional[float] = None,
+    installed_wind_offshore_gw: Optional[float] = None,
+    force_refresh: bool = False,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> pd.DataFrame:
+    """Fetches (or loads from local CSV/Parquet cache) normalized 15-min DE_LU profiles.
+
+    Never executes live ENTSO-E API requests when ``cache_path`` already exists and
+    ``force_refresh`` is False.
+    """
+    cache_file = Path(cache_path) if cache_path is not None else None
+    if cache_file is not None and cache_file.is_file() and not force_refresh:
+        if cache_file.suffix.lower() == ".parquet":
+            cached = pd.read_parquet(cache_file)
+        else:
+            cached = pd.read_csv(cache_file)
+        if "timestamp" in cached.columns:
+            cached["timestamp"] = pd.to_datetime(cached["timestamp"], utc=True).dt.tz_convert(DEFAULT_TIMEZONE)
+        return cached
+
+    client = entsoe_client or EntsoeClient(api_key=entsoe_api_key)
+    if progress_callback:
+        progress_callback("ENTSO-E: ophalen DE_LU Actual Total Load (A65)...")
+    de_load = client.fetch_de_actual_load_gw(start, end)
+
+    if progress_callback:
+        progress_callback("ENTSO-E: ophalen DE_LU Solar / Wind Onshore / Wind Offshore (A75)...")
+    de_gen = client.fetch_de_generation_by_type_gw(start, end, include_nuclear=include_nuclear)
+
+    df = normalize_de_profiles_to_cf(
+        de_load_gw=de_load,
+        de_gen_df=de_gen,
+        start=start,
+        end=end,
+        installed_pv_gw=installed_pv_gw,
+        installed_wind_onshore_gw=installed_wind_onshore_gw,
+        installed_wind_offshore_gw=installed_wind_offshore_gw,
+    )
+
+    if cache_file is not None:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        if cache_file.suffix.lower() == ".parquet":
+            df.to_parquet(cache_file, index=False)
+        else:
+            df.to_csv(cache_file, index=False)
+
+    return df
 
 
 def _cli() -> None:

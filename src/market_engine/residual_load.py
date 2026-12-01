@@ -63,6 +63,128 @@ class ResidualLoadResult:
     hp_load_gw: Optional[np.ndarray] = None
     total_load_gw: Optional[np.ndarray] = None
     nuclear_gen_gw: Optional[np.ndarray] = None
+    de_residual_load_gw: Optional[np.ndarray] = None
+    de_res_gen_gw: Optional[np.ndarray] = None
+    nl_de_flow_gw: Optional[np.ndarray] = None
+    de_epex_eur_mwh: Optional[np.ndarray] = None
+
+
+def is_two_node_de_active(
+    weather_df: pd.DataFrame,
+    config: MarketScenarioConfig,
+) -> bool:
+    """Returns True when 2-node NL-DE coupling is configured and DE_LU load is available."""
+    has_de_caps = (
+        config.de_pv_gw is not None
+        or config.de_wind_onshore_gw is not None
+        or config.de_wind_offshore_gw is not None
+    )
+    return bool(has_de_caps and WeatherColumns.DE_LOAD_GW in weather_df.columns)
+
+
+def compute_de_residual_load(
+    weather_df: pd.DataFrame,
+    config: MarketScenarioConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Computes German (DE_LU) residual load ``RL_DE`` and total DE RES generation [GW].
+
+    ``RL_DE,t = L_DE,t - (P_PV,DE,t + P_WindOn,DE,t + P_WindOff,DE,t)``
+    """
+    de_load_gw = weather_df[WeatherColumns.DE_LOAD_GW].to_numpy(dtype=float)
+
+    de_pv_cap = float(config.de_pv_gw or 0.0)
+    if de_pv_cap > 0.0 and WeatherColumns.DE_PV_CF in weather_df.columns:
+        de_pv_gen = weather_df[WeatherColumns.DE_PV_CF].to_numpy(dtype=float) * de_pv_cap
+    else:
+        de_pv_gen = np.zeros_like(de_load_gw, dtype=float)
+
+    de_won_cap = float(config.de_wind_onshore_gw or 0.0)
+    if de_won_cap > 0.0:
+        won_col = (
+            WeatherColumns.DE_WIND_ONSHORE_CF
+            if WeatherColumns.DE_WIND_ONSHORE_CF in weather_df.columns
+            else WeatherColumns.DE_WIND_CF
+        )
+        de_won_gen = weather_df[won_col].to_numpy(dtype=float) * de_won_cap
+    else:
+        de_won_gen = np.zeros_like(de_load_gw, dtype=float)
+
+    de_woff_cap = float(config.de_wind_offshore_gw or 0.0)
+    if de_woff_cap > 0.0:
+        woff_col = (
+            WeatherColumns.DE_WIND_OFFSHORE_CF
+            if WeatherColumns.DE_WIND_OFFSHORE_CF in weather_df.columns
+            else WeatherColumns.DE_WIND_CF
+        )
+        de_woff_gen = weather_df[woff_col].to_numpy(dtype=float) * de_woff_cap
+    else:
+        de_woff_gen = np.zeros_like(de_load_gw, dtype=float)
+
+    de_res_gen_gw = de_pv_gen + de_won_gen + de_woff_gen
+    rl_de_gw = de_load_gw - de_res_gen_gw
+    return rl_de_gw, de_res_gen_gw
+
+
+def compute_nuclear_generation(
+    n_steps: int,
+    timestamps: Optional[pd.DatetimeIndex],
+    nl_nuclear_gw: float,
+    nuclear_availability: float,
+    maintenance_weeks: float = 0.0,
+    maintenance_start_week: int = 18,
+    enable_modulation: bool = False,
+    pre_nuclear_rl_gw: Optional[np.ndarray] = None,
+    modulation_threshold_gw: float = -1.0,
+    modulation_min_hours: float = 6.0,
+    modulation_min_load_frac: float = 0.50,
+) -> np.ndarray:
+    """Computes Dutch nuclear generation [GW] with optional refueling outage & must-run modulation.
+
+    - **Maintenance outage** (``maintenance_weeks`` in e.g. 4–6 weeks, spring/autumn):
+      Zeroes nuclear output during the planned outage window and scales in-service availability
+      up to ``min(1.0, nuclear_availability / (1 - outage_frac))`` so the annual mean matches
+      ``nuclear_availability`` without double-counting.
+    - **Must-run modulation** (``enable_modulation=True``):
+      Modulates nuclear output down to ``modulation_min_load_frac`` (default 50%) only after
+      strictly more than ``modulation_min_hours`` (default 6 h) consecutive hours of deep
+      negative residual load (``RL < modulation_threshold_gw``).
+    """
+    if n_steps == 0 or nl_nuclear_gw <= 0.0 or nuclear_availability <= 0.0:
+        return np.zeros(n_steps, dtype=float)
+
+    if maintenance_weeks > 0.0 and timestamps is not None and len(timestamps) == n_steps:
+        doy = np.asarray(timestamps.day_of_year, dtype=int)
+        start_day = max(1, (int(maintenance_start_week) - 1) * 7 + 1)
+        outage_days = max(1, int(round(float(maintenance_weeks) * 7.0)))
+        end_day = start_day + outage_days - 1
+        if end_day <= 366:
+            outage_mask = (doy >= start_day) & (doy <= end_day)
+        else:
+            outage_mask = (doy >= start_day) | (doy <= (end_day - 365))
+        outage_frac = float(np.mean(outage_mask))
+        if outage_frac < 1.0:
+            running_avail = min(1.0, float(nuclear_availability) / (1.0 - outage_frac))
+        else:
+            running_avail = 0.0
+        nuc = np.where(outage_mask, 0.0, float(nl_nuclear_gw) * running_avail)
+    else:
+        nuc = np.full(n_steps, float(nl_nuclear_gw * nuclear_availability), dtype=float)
+
+    if enable_modulation and pre_nuclear_rl_gw is not None and len(pre_nuclear_rl_gw) == n_steps:
+        rl_with_nuc = np.asarray(pre_nuclear_rl_gw, dtype=float) - nuc
+        min_quarters = int(round(float(modulation_min_hours) * STEPS_PER_HOUR))
+        streak = 0
+        mod_mask = np.zeros(n_steps, dtype=bool)
+        for t in range(n_steps):
+            if rl_with_nuc[t] < modulation_threshold_gw:
+                streak += 1
+                if streak > min_quarters:
+                    mod_mask[t] = True
+            else:
+                streak = 0
+        nuc = np.where(mod_mask, nuc * float(modulation_min_load_frac), nuc)
+
+    return nuc
 
 
 def dispatch_electrolyzers(
@@ -229,32 +351,27 @@ def optimize_bess_rolling_horizon(
     initial_soc: float = GRID_BATTERY_DEFAULT_INITIAL_SOC,
     roundtrip_eff: float = GRID_BATTERY_ROUNDTRIP_EFF,
     c_deg_eur_mwh: float = GRID_BATTERY_DEFAULT_DEG_COST_EUR_MWH,
+    bess_forecast_error_std: float = 0.0,
+    seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Endogenous Price-Maker BESS optimizer on a rolling 36h horizon (commits first 24h).
 
-    At each day:
-    1. Aggregates the next ``horizon_hours`` (default 36h) of raw residual load to hourly blocks.
-    2. Solves the endogenous Price-Maker problem with ``scipy.optimize.minimize`` (L-BFGS-B),
-       directly evaluating ``P(RL_raw + p_net)`` using the caller's existing ``price_fn``.
-    3. Commits the first ``commit_hours`` (default 24h) onto the 15-minute grid and passes the
-       exact ending SoC to the next day.
-
-    Guarantees:
-    - ``P_laad[t] * P_ontlaad[t] == 0`` for all ``t`` (single net power variable).
-    - ``0.0 <= battery_soc[t] <= 1.0`` and ``|battery_dispatch_gw[t]| <= grid_battery_gw``.
-    - No discharging during surplus / negative-price hours (``L_raw <= 0``).
-    - No annual perfect foresight (strictly 36h rolling horizon).
+    Applies ``config.da_availability_factor`` (default 0.70) to available Day-Ahead power
+    and energy capacity (reserving the remainder for FCR/aFRR/Intraday). Optionally adds
+    rolling-horizon forecast noise (``bess_forecast_error_std``, e.g. 0.12 for 12%).
     """
     raw = np.asarray(raw_residual_load_gw, dtype=float)
     n = len(raw)
-    if n == 0 or config.grid_battery_gwh <= 0.0 or config.grid_battery_gw <= 0.0:
+    da_factor = float(getattr(config, "da_availability_factor", 1.0))
+    e_max_gwh = float(config.grid_battery_gwh) * da_factor
+    p_max_gw = float(config.grid_battery_gw) * da_factor
+    if n == 0 or e_max_gwh <= 0.0 or p_max_gw <= 0.0:
         return np.zeros(n, dtype=float), np.zeros(n, dtype=float)
 
-    e_max_gwh = float(config.grid_battery_gwh)
-    p_max_gw = float(config.grid_battery_gw)
     eta = math.sqrt(float(roundtrip_eff))
     eta_c = eta
     eta_d = eta
+    rng = np.random.default_rng(seed) if bess_forecast_error_std > 0.0 else None
 
     dispatch = np.zeros(n, dtype=float)
     soc_trace = np.zeros(n, dtype=float)
@@ -288,9 +405,14 @@ def optimize_bess_rolling_horizon(
 
         n_h_eff = len(range(*win_slice_h.indices(n)))
         l_raw_h_eff = l_raw_h[:n_h_eff]
+        if rng is not None and bess_forecast_error_std > 0.0:
+            noise_scale = float(bess_forecast_error_std) * np.maximum(1.0, np.abs(l_raw_h_eff))
+            l_plan_h = l_raw_h_eff + rng.normal(0.0, noise_scale)
+        else:
+            l_plan_h = l_raw_h_eff
 
         p_net_h = _solve_window_endogenous(
-            l_raw_h=l_raw_h_eff,
+            l_raw_h=l_plan_h,
             price_fn_h=_price_fn_hourly,
             e_init_gwh=e_curr,
             e_max_gwh=e_max_gwh,
@@ -336,17 +458,22 @@ def dispatch_virtual_grid_battery(
     initial_soc: float = GRID_BATTERY_DEFAULT_INITIAL_SOC,
     roundtrip_eff: float = GRID_BATTERY_ROUNDTRIP_EFF,
     c_deg_eur_mwh: float = GRID_BATTERY_DEFAULT_DEG_COST_EUR_MWH,
+    bess_forecast_error_std: float = 0.0,
+    seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Dispatches the utility-scale grid battery.
+    """Dispatches the utility-scale grid battery (scaled by ``da_availability_factor``).
 
     When ``price_fn`` is provided (the standard MarketEngine pipeline), runs the endogenous
-    Price-Maker 48h rolling-horizon optimizer (`optimize_bess_rolling_horizon`).
-    When ``price_fn`` is omitted, falls back to a causal 24h quantile heuristic on residual load.
+    Price-Maker 36h rolling-horizon optimizer (`optimize_bess_rolling_horizon`).
+    When ``price_fn`` is omitted, falls back to a fast causal 24h quantile heuristic.
     """
     raw = np.asarray(raw_residual_load_gw, dtype=float)
     n = len(raw)
+    da_factor = float(getattr(config, "da_availability_factor", 1.0))
+    e_max_gwh = float(config.grid_battery_gwh) * da_factor
+    p_max_gw = float(config.grid_battery_gw) * da_factor
 
-    if n == 0 or config.grid_battery_gwh <= 0.0 or config.grid_battery_gw <= 0.0:
+    if n == 0 or e_max_gwh <= 0.0 or p_max_gw <= 0.0:
         return np.zeros(n, dtype=float), np.zeros(n, dtype=float)
 
     if price_fn is not None:
@@ -358,11 +485,11 @@ def dispatch_virtual_grid_battery(
             initial_soc=initial_soc,
             roundtrip_eff=roundtrip_eff,
             c_deg_eur_mwh=c_deg_eur_mwh,
+            bess_forecast_error_std=bess_forecast_error_std,
+            seed=seed,
         )
 
-    # Backwards-compatible fallback when called standalone without a price function
-    e_max_gwh = float(config.grid_battery_gwh)
-    p_max_gw = float(config.grid_battery_gw)
+    # Fast causal heuristic fallback (scaled by da_availability_factor)
     eta = math.sqrt(float(roundtrip_eff))
     soc = float(np.clip(initial_soc, 0.0, 1.0))
 
@@ -405,18 +532,21 @@ def compute_residual_load(
     electrolyzer_gw: float = 0.0,
     electrolyzer_l_wtp_gw: Optional[float] = None,
     demand_config: Optional[DemandScenarioConfig] = None,
+    nuclear_maintenance_weeks: float = 0.0,
+    nuclear_maintenance_start_week: int = 18,
+    nuclear_modulation: bool = False,
+    bess_forecast_error_std: float = 0.0,
+    seed: int = 42,
 ) -> ResidualLoadResult:
     """Computes Dutch raw and BESS + electrolyzer adjusted effective residual load.
 
-    Dispatch order:
-    1. Scenario demand ``L_total = L_base + L_ind + L_hp + L_ev`` (smart EV shifts daily toward
-       lowest preliminary residual load).
-    2. Raw residual load ``L_raw = L_total - (PV + Wind + DE_wind_eff)``.
-    3. Virtual grid BESS (36h rolling endogenous Price-Maker): ``L_post_bess = L_raw + P_bat``.
-    4. Unidirectional electrolyzers (Power-to-H2): ``P_elec = clip(L_wtp - L_post_bess, 0, P_elec_max)``
-       so ``L_eff = L_raw + P_bat + P_elec``.
+    When 2-node NL-DE coupling is active (any of ``de_pv_gw``, ``de_wind_onshore_gw``,
+    ``de_wind_offshore_gw`` is set and ``de_load_gw`` is present in ``weather_df``),
+    computes ``de_residual_load_gw`` explicitly and sets legacy ``de_wind_effect_gw`` to 0.0
+    so the cross-border flow ``nl_de_flow_gw`` is solved endogenously in ``coupling.py``.
     """
     pv_gen_gw = weather_df[WeatherColumns.NL_PV_CF].to_numpy(dtype=float) * config.nl_pv_gw
+    timestamps = pd.DatetimeIndex(weather_df[WeatherColumns.TIMESTAMP])
 
     # Use explicit onshore/offshore wind split when configured and available in weather_df
     eff_onshore_gw = config.effective_nl_wind_onshore_gw
@@ -434,32 +564,64 @@ def compute_residual_load(
         wind_onshore_gen_gw = None
         wind_offshore_gen_gw = None
 
-    de_wind_effect_gw = np.minimum(
-        DE_INTERCONNECTOR_CAP_GW,
-        DE_WIND_SPILLOVER_WEIGHT
-        * weather_df[WeatherColumns.DE_WIND_CF].to_numpy(dtype=float)
-        * config.de_wind_gw,
+    two_node = is_two_node_de_active(weather_df, config)
+    if two_node:
+        de_residual_load_gw, de_res_gen_gw = compute_de_residual_load(weather_df, config)
+        de_wind_effect_gw = np.zeros(len(pv_gen_gw), dtype=float)
+    else:
+        de_residual_load_gw = None
+        de_res_gen_gw = None
+        de_wind_effect_gw = np.minimum(
+            float(config.nl_de_ntc_gw),
+            DE_WIND_SPILLOVER_WEIGHT
+            * weather_df[WeatherColumns.DE_WIND_CF].to_numpy(dtype=float)
+            * config.de_wind_gw,
+        )
+
+    # First-pass nuclear generation (with optional planned outage) for scenario load calculation
+    nuclear_base_gw = compute_nuclear_generation(
+        n_steps=len(pv_gen_gw),
+        timestamps=timestamps,
+        nl_nuclear_gw=config.nl_nuclear_gw,
+        nuclear_availability=config.nuclear_availability,
+        maintenance_weeks=nuclear_maintenance_weeks,
+        maintenance_start_week=nuclear_maintenance_start_week,
+        enable_modulation=False,
     )
 
-    nuclear_gen_gw = np.full(
-        len(pv_gen_gw),
-        float(config.nl_nuclear_gw * config.nuclear_availability),
-        dtype=float,
-    )
-
-    raw_non_thermal_gw = pv_gen_gw + wind_gen_gw + de_wind_effect_gw + nuclear_gen_gw
+    prelim_non_thermal_gw = pv_gen_gw + wind_gen_gw + de_wind_effect_gw + nuclear_base_gw
     demand_breakdown = compute_scenario_load(
         weather_df=weather_df,
         demand_config=demand_config,
-        raw_renewable_gw=raw_non_thermal_gw,
+        raw_renewable_gw=prelim_non_thermal_gw,
     )
 
+    if nuclear_modulation and config.nl_nuclear_gw > 0.0:
+        pre_nuclear_rl_gw = demand_breakdown.total_load_gw - (
+            pv_gen_gw + wind_gen_gw + de_wind_effect_gw
+        )
+        nuclear_gen_gw = compute_nuclear_generation(
+            n_steps=len(pv_gen_gw),
+            timestamps=timestamps,
+            nl_nuclear_gw=config.nl_nuclear_gw,
+            nuclear_availability=config.nuclear_availability,
+            maintenance_weeks=nuclear_maintenance_weeks,
+            maintenance_start_week=nuclear_maintenance_start_week,
+            enable_modulation=True,
+            pre_nuclear_rl_gw=pre_nuclear_rl_gw,
+        )
+    else:
+        nuclear_gen_gw = nuclear_base_gw
+
+    raw_non_thermal_gw = pv_gen_gw + wind_gen_gw + de_wind_effect_gw + nuclear_gen_gw
     raw_residual_load_gw = demand_breakdown.total_load_gw - raw_non_thermal_gw
     battery_dispatch_gw, battery_soc = dispatch_virtual_grid_battery(
         raw_residual_load_gw,
         config,
         price_fn=price_fn,
         mode=bess_mode,
+        bess_forecast_error_std=bess_forecast_error_std,
+        seed=seed,
     )
     post_bess_rl_gw = raw_residual_load_gw + battery_dispatch_gw
 
@@ -491,4 +653,6 @@ def compute_residual_load(
         hp_load_gw=demand_breakdown.hp_load_gw,
         total_load_gw=demand_breakdown.total_load_gw,
         nuclear_gen_gw=nuclear_gen_gw,
+        de_residual_load_gw=de_residual_load_gw,
+        de_res_gen_gw=de_res_gen_gw,
     )

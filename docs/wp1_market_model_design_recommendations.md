@@ -3,8 +3,8 @@
 **Repository:** `/Users/koen/sip-wp1`  
 **Branch:** `feat/wp1-market`  
 **Status:** **Ontwerp- & Roadmap-document (Fase 2)** — beschrijft voorgestelde uitbreidingen bovenop de huidige implementatie. Voor de *actuele* implementatie zie [`wp1_model_description.md`](wp1_model_description.md) en [`wp1_technical_reference.md`](wp1_technical_reference.md).
-  - *Reeds geïmplementeerd*: bouwrente/IDC voor kernenergie (`nuc_build_years`), 2025–2050 `price_floor_eur_mwh` traject (`-150 → 0 €/MWh`), autarkische $\text{H}_2$-koppeling voor elektrolysers, en de tweedelige solver (`⚡ Snel` vs. `🐢 Grondig / Exact`).
-  - *Nog gepland (Fase 2)*: regelbare modulatie voor kernenergie, verhoging BESS-degradatie naar € 15–25/MWh, getrapte VOLL tot € 4.000/MWh, expliciete CfD- & CRM-verrekeningslaag, MGA near-optimal modus en PDC-kwantielvalidatie in `calibrated_params.json`.
+  - *Reeds geïmplementeerd*: 2-knoops NL–DE marktkoppeling (`coupling.py`) + Duitse capaciteitsmarkt (`+11.0 GW` vanaf 2031), twee-lagen RES-biedgedrag (Financial CfD `+2 €/MWh` vs. SDE++ `-35 €/MWh`), kernenergie onderhoudsstop & >6u modulatie, `da_availability_factor = 0.70` voor BESS, bouwrente/IDC voor kernenergie (`nuc_build_years`), 2025–2050 `price_floor_eur_mwh` traject, autarkische $\text{H}_2$-koppeling (~€ 4,00/kg in 2050), en de tweedelige solver (`⚡ Snel` vs. `🐢 Grondig / Exact`).
+  - *Nog gepland (Fase 2)*: continue economische modulatie voor kernenergie op $c_{\text{kern}} = €\,10/\text{MWh}$, verhoging BESS-degradatie naar € 15–25/MWh, getrapte VOLL tot € 4.000/MWh, expliciete buitenmarktse CfD- & CRM-verrekeningslaag, MGA near-optimal modus en PDC-kwantielvalidatie in `calibrated_params.json`.
 **Tijdsresolutie:** 15-minuten kwartierbasis ($N = 35.040$ stappen/jaar, `Europe/Amsterdam`)  
 **Doel:** Het overbruggen van de kloof tussen technische *least-cost* systeemoptimalisatie (*Social Planner*) en realistische financiële marktwerking (*Missing Money*, *capability-based* CfD's, CRM *de-rating factors* en near-optimal MGA-analyse).
 

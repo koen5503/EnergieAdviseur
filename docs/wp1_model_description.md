@@ -50,19 +50,29 @@ Lineaire interpolatie tussen ijkjaren (2025, 2030, 2035, 2040, 2050) geeft consi
 
 ---
 
-## 3. Aanbod & Ruwe Restvraag (`residual_load.py`)
+## 3. Aanbod, Ruwe Restvraag & 2-Knoops NL–DE Marktkoppeling (`residual_load.py`, `coupling.py`)
 
-De ruwe restvraag vóór batterij- en elektrolyserinzet is:
+### A. Nederlandse & Duitse Ruwe Restvraag
+- **Nederland**:
+  $$L_{\text{raw,NL}}(t) = L_{\text{total,NL}}(t) - \Big(P_{\text{PV,NL}}(t) + P_{\text{wind,NL}}(t) + P_{\text{nuc}}(t)\Big)$$
+  *(In legacy 1-knoops fallback zonder `de_pv_gw`/`de_wind_*_gw` wordt het begrensde Duitse wind-spillovereffect $\min(P_{\text{NTC}}, 0{,}08 \cdot P_{\text{DE}} \cdot \text{CF}_{\text{DE}})$ afgetrokken.)*
+- **Duitsland (`DE_LU`, 2-knoops modus)**:
+  $$RL_{\text{DE}}(t) = L_{\text{DE}}(t) - \Big(P_{\text{PV,DE}}(t) + P_{\text{WindOn,DE}}(t) + P_{\text{WindOff,DE}}(t)\Big)$$
+- **Kernenergie (`compute_nuclear_generation`)**:
+  - Standaard *must-run* basislast $P_{\text{nuc}} = P_{\text{nuc,inst}} \cdot \text{availability}$ (`0.90`).
+  - Optionele planbare onderhoudsstop (`nuclear_maintenance_weeks`, 4–6 weken in voor-/najaar) zonder dubbeltelling met `nuclear_availability`.
+  - Optionele *must-run* modulatie (`nuclear_modulation=True`): regelt terug naar `50%` pas na `> 6` opeenvolgende uren diep negatieve restvraag.
 
-$$L_{\text{raw}}(t) = L_{\text{total}}(t) - \Big(P_{\text{PV}}(t) + P_{\text{wind,NL}}(t) + P_{\text{DE,eff}}(t) + P_{\text{nuc}}(t)\Big)$$
+### B. Gevectoriseerde 2-Knoops NL–DE Marktkoppeling & Duitse Capaciteitsmarkt (`coupling.py`)
+- **Duitse S-curve & StromVKG capaciteitsmarkt**: Eigen monotone S-curve $P_{\text{DE}}(RL_{\text{DE}})$ op Duitse schaal (`GW`, zelfde TTF/$\text{CO}_2$-anker), waarvan het schaarste-knikpunt met `de_new_gas_gw` naar rechts schuift (`0.0 GW` voor `year < 2031`, stapsgewijs **`+11.0 GW`** vanaf `year >= 2031`).
+- **Interconnector-bisectie (`solve_nl_de_coupling`)**: Lost per kwartier in ~14 gevectoriseerde bisectie-iteraties (`< 10 ms` voor 35.040 stappen) de grensstroom $F_t \in [-P_{\text{NTC}}, +P_{\text{NTC}}]$ op (**$F_t > 0$ = export NL $\to$ DE**, **$F_t < 0$ = import DE $\to$ NL**):
+  - *Niet-congestie* ($|F_t| < P_{\text{NTC}}$): prijsconvergentie $P_{\text{NL}}(RL_{\text{NL}, t} + F_t) = P_{\text{DE}}(RL_{\text{DE}, t} - F_t)$.
+  - *Congestie* ($|F_t| = P_{\text{NTC}}$): $F_t = \text{sign}(P_{\text{DE,init}} - P_{\text{NL,init}}) \cdot P_{\text{NTC}}$.
 
-- **Zon-PV**: $P_{\text{PV}}(t) = P_{\text{PV,inst}} \cdot \text{CF}_{\text{PV}}(t)$.
-- **Wind NL**: Ondersteunt zowel gecombineerd (`nl_wind_gw * nl_wind_cf`) als expliciet gesplitst **Wind op Land** (`nl_wind_onshore_gw * nl_wind_onshore_cf`) en **Wind op Zee** (`nl_wind_offshore_gw * nl_wind_offshore_cf`).
-- **Duitse wind-interconnectie**: Lineair koppelingsgewicht met harde importgrens:
-  $$P_{\text{DE,eff}}(t) = \min\!\big(4{,}5\text{ GW},\; 0{,}08 \cdot P_{\text{DE,inst}} \cdot \text{CF}_{\text{DE}}(t)\big)$$
-- **Kernenergie (must-run basislast)**:
-  $$P_{\text{nuc}}(t) = P_{\text{nuc,inst}} \cdot \text{availability} \qquad (\text{default } \text{availability} = 0{,}90 \approx 7.884\text{ FLH/jr})$$
-  Kernenergie verlaagt in de winter/Dunkelflaute direct de schaarstepieken, maar vergroot tijdens zonnige voorjaarsmiddagen het overschot als er weinig opslag of elektrolyse is.
+### C. Twee-lagen RES-biedgedrag (Financial CfD vs. Legacy SDE++/EEG)
+Via `share_financial_cfd` ($\in [0, 1]$) in zowel NL als DE:
+- Fractie `share_financial_cfd` (Financial CfD's) schakelt af zodra de spotprijs onder **`+2,0 EUR/MWh`** zakt.
+- Legacy-fractie `1 - share_financial_cfd` (SDE++/EEG) biedt door tot **`-35,0 EUR/MWh`**.
 
 ---
 

@@ -1,6 +1,13 @@
 """WP1: Future Dutch Electricity Market Model (EPEX Day-Ahead, Merit Order, Residual Load)."""
 
 from src.market_engine.calibrator import CalibrationResult, calibrate_price_model
+from src.market_engine.coupling import (
+    CouplingResult,
+    DePriceModelParams,
+    compute_de_base_price_vec,
+    compute_nl_base_price_vec,
+    solve_nl_de_coupling,
+)
 from src.market_engine.data_gatherer import (
     DataGatherError,
     DataQualityReport,
@@ -9,7 +16,9 @@ from src.market_engine.data_gatherer import (
     TtfClient,
     enrich_csv_with_ttf,
     gather_and_groom_calibration_data,
+    gather_de_lu_profiles,
     groom_calibration_dataset,
+    normalize_de_profiles_to_cf,
 )
 from src.market_engine.demand_model import (
     NL_PROJECTION_ANCHORS,
@@ -31,7 +40,10 @@ from src.market_engine.equilibrium import (
     solve_market_equilibrium,
 )
 from src.market_engine.price_model import (
+    CFD_CURTAIL_PRICE_EUR_MWH,
+    LEGACY_SDE_FLOOR_EUR_MWH,
     PriceModelParams,
+    apply_res_cfd_bidding,
     base_scurve_price_scalar,
     compute_epex_actual,
     generate_epex_forecast,
@@ -40,9 +52,12 @@ from src.market_engine.price_model import (
 from src.market_engine.residual_load import (
     BessObjectiveMode,
     ResidualLoadResult,
+    compute_de_residual_load,
+    compute_nuclear_generation,
     compute_residual_load,
     dispatch_electrolyzers,
     dispatch_virtual_grid_battery,
+    is_two_node_de_active,
     optimize_bess_rolling_horizon,
 )
 

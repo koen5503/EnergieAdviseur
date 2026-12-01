@@ -1008,3 +1008,234 @@ def test_nuclear_damps_dunkelflaute_and_increases_may_surplus(weather_2030: pd.D
     neg_0 = int((out_0[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[may_slice] < 0.0).sum())
     neg_nuc = int((out_nuc[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[may_slice] < 0.0).sum())
     assert neg_nuc > neg_0
+
+
+# ---------------------------------------------------------------------------
+# WP1 NL-DE 2-Node Coupling, DE Capacity Market (2031+), CfD vs SDE++,
+# Nuclear Controls, BESS DA Factor & DE_LU ENTSO-E Caching Regression Tests
+# ---------------------------------------------------------------------------
+def test_de_price_suction_effect_raises_nl_epex_via_export(weather_2030: pd.DataFrame) -> None:
+    """Test 1 (2026/2030): When RL_NL <= 0 and RL_DE >> 0, NL EPEX rises significantly via export F_t > 0."""
+    from src.market_engine import get_nl_year_defaults
+
+    d2030 = get_nl_year_defaults(2030)
+    # Create a controlled 2-day window: NL has moderate wind surplus (RL_NL <= 0, ~ -2 to -4 GW),
+    # while DE has wind calm & high load (RL_DE >> 0) so export F_t > 0 pulls NL out of surplus!
+    sub = weather_2030.iloc[: 2 * 96].copy().reset_index(drop=True)
+    sub[WeatherColumns.NL_PV_CF] = 0.0
+    sub[WeatherColumns.NL_WIND_ONSHORE_CF] = 0.50
+    sub[WeatherColumns.NL_WIND_OFFSHORE_CF] = 0.55
+    sub[WeatherColumns.NL_WIND_CF] = 0.53
+    sub[WeatherColumns.DE_LOAD_GW] = 78.0
+    sub[WeatherColumns.DE_PV_CF] = 0.0
+    sub[WeatherColumns.DE_WIND_ONSHORE_CF] = 0.02
+    sub[WeatherColumns.DE_WIND_OFFSHORE_CF] = 0.02
+    sub[WeatherColumns.DE_WIND_CF] = 0.02
+
+    cfg_uncoupled = _base_config(
+        year=2030,
+        nl_pv_gw=d2030["nl_pv_gw"],
+        nl_wind_gw=d2030["nl_wind_onshore_gw"] + d2030["nl_wind_offshore_gw"],
+        nl_wind_onshore_gw=d2030["nl_wind_onshore_gw"],
+        nl_wind_offshore_gw=d2030["nl_wind_offshore_gw"],
+        de_pv_gw=d2030["de_pv_gw"],
+        de_wind_onshore_gw=d2030["de_wind_onshore_gw"],
+        de_wind_offshore_gw=d2030["de_wind_offshore_gw"],
+        de_new_gas_gw=0.0,
+        nl_de_ntc_gw=0.0,
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+    cfg_coupled = cfg_uncoupled.model_copy(update={"nl_de_ntc_gw": 4.5})
+
+    out_unc, rl_unc = MarketEngine(cfg_uncoupled).simulate_detailed(sub)
+    out_cpl, rl_cpl = MarketEngine(cfg_coupled).simulate_detailed(sub)
+
+    assert rl_cpl.nl_de_flow_gw is not None
+    assert float(rl_cpl.nl_de_flow_gw.mean()) > 3.5  # strong export NL -> DE over NTC
+    assert np.all(rl_cpl.nl_de_flow_gw <= 4.5 + 1e-9)
+    assert float(out_cpl[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].mean()) > (
+        float(out_unc[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].mean()) + 15.0
+    )
+
+
+def test_de_2031_capacity_market_step_damps_winter_evening_peaks(weather_2030: pd.DataFrame) -> None:
+    """Test 2: Identical weather profile -> 2032 (de_new_gas_gw=11.0) has lower winter evening peaks than 2030 (0.0)."""
+    from src.market_engine import get_nl_year_defaults
+
+    # Verify strict step change in 2031 (no linear smearing between 2030 and 2031)
+    assert get_nl_year_defaults(2030)["de_new_gas_gw"] == 0.0
+    assert get_nl_year_defaults(2031)["de_new_gas_gw"] == 11.0
+    assert get_nl_year_defaults(2032)["de_new_gas_gw"] == 11.0
+
+    # Take the January Dunkelflaute week (days 14..21)
+    winter = weather_2030.iloc[14 * 96 : 21 * 96].copy().reset_index(drop=True)
+    # Give NL moderate load/wind so NL–DE coupling transmits German winter scarcity
+    base_kwargs = dict(
+        nl_pv_gw=38.0,
+        nl_wind_gw=28.5,
+        nl_wind_onshore_gw=7.5,
+        nl_wind_offshore_gw=21.0,
+        de_pv_gw=190.0,
+        de_wind_onshore_gw=95.0,
+        de_wind_offshore_gw=20.0,
+        nl_de_ntc_gw=4.5,
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        forecast_noise_scale=0.0,
+    )
+    cfg_2030 = _base_config(year=2030, de_new_gas_gw=0.0, **base_kwargs)
+    cfg_2032 = _base_config(year=2032, de_new_gas_gw=11.0, **base_kwargs)
+
+    out_2030, rl_2030 = MarketEngine(cfg_2030).simulate_detailed(winter)
+    out_2032, rl_2032 = MarketEngine(cfg_2032).simulate_detailed(winter)
+
+    hours = pd.DatetimeIndex(winter[WeatherColumns.TIMESTAMP]).hour.to_numpy()
+    evening = (hours >= 17) & (hours <= 20)
+
+    assert rl_2030.de_epex_eur_mwh is not None and rl_2032.de_epex_eur_mwh is not None
+    # German winter evening peaks drop significantly with +11 GW new gas capacity
+    assert float(rl_2032.de_epex_eur_mwh[evening].mean()) < float(rl_2030.de_epex_eur_mwh[evening].mean()) - 30.0
+    # And NL winter evening prices are demonstrably lower via reduced German price suction
+    assert float(out_2032[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy()[evening].mean()) < float(
+        out_2030[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy()[evening].mean()
+    )
+
+
+def test_financial_cfd_reduces_deep_negative_price_quarters(weather_2030: pd.DataFrame) -> None:
+    """Test 3: Clean scenario (BESS=0, elec=0): share_financial_cfd 0.0 -> 0.8 cuts quarters < -10 EUR/MWh by > 60%."""
+    cfg_sde = _base_config(
+        year=2030,
+        nl_pv_gw=38.0,
+        nl_wind_gw=28.5,
+        nl_wind_onshore_gw=7.5,
+        nl_wind_offshore_gw=21.0,
+        grid_battery_gwh=0.0,
+        grid_battery_gw=0.0,
+        share_financial_cfd=0.0,
+        forecast_noise_scale=0.0,
+    )
+    cfg_cfd = cfg_sde.model_copy(update={"share_financial_cfd": 0.8})
+
+    out_sde = MarketEngine(cfg_sde, electrolyzer_gw=0.0).simulate(weather_2030)
+    out_cfd = MarketEngine(cfg_cfd, electrolyzer_gw=0.0).simulate(weather_2030)
+
+    neg_sde = int((out_sde[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] < -10.0).sum())
+    neg_cfd = int((out_cfd[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] < -10.0).sum())
+
+    assert neg_sde > 500
+    reduction = (neg_sde - neg_cfd) / float(neg_sde)
+    assert reduction > 0.60
+
+
+def test_nuclear_maintenance_outage_and_modulation(weather_2030: pd.DataFrame) -> None:
+    """Test 4: Maintenance outage avoids double-counting availability, and >6h deep surplus modulates nuclear to 50%."""
+    from src.market_engine import compute_nuclear_generation
+
+    ts = pd.DatetimeIndex(weather_2030[WeatherColumns.TIMESTAMP])
+    n = len(ts)
+
+    # 5-week spring outage with nuclear_availability=0.90 -> annual mean stays ~0.90 * 4.0 = 3.6 GW
+    nuc_outage = compute_nuclear_generation(
+        n_steps=n,
+        timestamps=ts,
+        nl_nuclear_gw=4.0,
+        nuclear_availability=0.90,
+        maintenance_weeks=5.0,
+        maintenance_start_week=18,
+        enable_modulation=False,
+    )
+    assert int((nuc_outage == 0.0).sum()) >= 4 * 7 * 96
+    assert abs(float(nuc_outage.mean()) - 3.6) < 0.05
+
+    # Must-run modulation: 10 consecutive hours (40 quarters) of deep surplus -> first 24 quarters stay 100%,
+    # quarters 25..40 modulate down to 50%
+    pre_rl = np.full(60, 5.0, dtype=float)
+    pre_rl[5:45] = -5.0  # 40 quarters (10 hours) deep negative RL
+    nuc_mod = compute_nuclear_generation(
+        n_steps=60,
+        timestamps=ts[:60],
+        nl_nuclear_gw=4.0,
+        nuclear_availability=0.90,
+        maintenance_weeks=0.0,
+        enable_modulation=True,
+        pre_nuclear_rl_gw=pre_rl,
+    )
+    assert np.allclose(nuc_mod[5:29], 3.6)     # first 6 hours (24 quarters): still full must-run
+    assert np.allclose(nuc_mod[29:45], 1.8)    # > 6 consecutive hours: modulated to 50%
+    assert np.allclose(nuc_mod[45:], 3.6)      # returns to 100% once surplus ends
+
+
+def test_two_node_coupling_performance_and_contract(weather_2030: pd.DataFrame) -> None:
+    """Test 5: Vectorized 2-node coupling + fast annual simulation (35,040 quarters) runs in < 0.5 s."""
+    import time
+    from src.market_engine import get_nl_year_defaults
+
+    d2030 = get_nl_year_defaults(2030)
+    cfg = _base_config(
+        year=2030,
+        nl_pv_gw=d2030["nl_pv_gw"],
+        nl_wind_gw=d2030["nl_wind_onshore_gw"] + d2030["nl_wind_offshore_gw"],
+        nl_wind_onshore_gw=d2030["nl_wind_onshore_gw"],
+        nl_wind_offshore_gw=d2030["nl_wind_offshore_gw"],
+        de_pv_gw=d2030["de_pv_gw"],
+        de_wind_onshore_gw=d2030["de_wind_onshore_gw"],
+        de_wind_offshore_gw=d2030["de_wind_offshore_gw"],
+        de_new_gas_gw=d2030["de_new_gas_gw"],
+        nl_de_ntc_gw=d2030["nl_de_ntc_gw"],
+        share_financial_cfd=d2030["share_financial_cfd"],
+        da_availability_factor=d2030["da_availability_factor"],
+        grid_battery_gw=d2030["grid_battery_gw"],
+        grid_battery_gwh=d2030["grid_battery_gwh"],
+        forecast_noise_scale=0.05,
+    )
+
+    engine = MarketEngine(cfg, use_fast_bess=True, electrolyzer_gw=d2030["electrolyzer_gw"])
+    t0 = time.perf_counter()
+    out_df, rl = engine.simulate_detailed(weather_2030)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5, f"2-node fast annual simulation took {elapsed:.3f}s (limit < 0.5s)"
+    assert len(out_df) == 35040
+    assert not out_df.isna().any().any()
+    assert np.isfinite(out_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH]).all()
+    assert rl.nl_de_flow_gw is not None
+    assert float(np.max(np.abs(rl.nl_de_flow_gw))) <= cfg.nl_de_ntc_gw + 1e-9
+    # DA availability factor (0.70) bounds BESS dispatch
+    assert float(np.max(np.abs(rl.battery_dispatch_gw))) <= cfg.grid_battery_gw * cfg.da_availability_factor + 1e-6
+
+
+def test_de_lu_profile_normalization_and_local_cache(tmp_path) -> None:
+    """Test 6: normalize_de_profiles_to_cf & gather_de_lu_profiles work offline via cache and zero missing nuclear."""
+    from src.market_engine import gather_de_lu_profiles, normalize_de_profiles_to_cf
+
+    idx = pd.date_range("2025-01-01 00:00", periods=96, freq="15min", tz="UTC")
+    de_load = pd.Series(np.linspace(50.0, 70.0, 96), index=idx, name="de_load_gw")
+    de_gen = pd.DataFrame(
+        {
+            "de_pv_gw": np.linspace(0.0, 40.0, 96),
+            "de_wind_onshore_gw": np.linspace(5.0, 35.0, 96),
+            "de_wind_offshore_gw": np.linspace(1.0, 7.0, 96),
+            "de_nuclear_gw": np.zeros(96),
+        },
+        index=idx,
+    )
+    norm = normalize_de_profiles_to_cf(de_load, de_gen, start=idx[0], end=idx[-1] + pd.Timedelta(minutes=15))
+    assert len(norm) == 96
+    for col in ("de_pv_cf", "de_wind_onshore_cf", "de_wind_offshore_cf", "de_wind_cf"):
+        assert float(norm[col].min()) >= 0.0
+        assert float(norm[col].max()) <= 1.0
+    assert float(norm["de_nuclear_gw"].max()) == 0.0
+
+    # Write local cache and verify gather_de_lu_profiles reads it with NO live API client
+    cache_csv = tmp_path / "de_lu_2025.csv"
+    norm.to_csv(cache_csv, index=False)
+    loaded = gather_de_lu_profiles(
+        start="2025-01-01",
+        end="2025-01-02",
+        cache_path=cache_csv,
+        entsoe_api_key=None,
+    )
+    assert len(loaded) == 96
+    assert "de_load_gw" in loaded.columns and "de_pv_cf" in loaded.columns

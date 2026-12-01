@@ -20,6 +20,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from src.shared.contracts import DT_HOURS, MarketScenarioConfig
 
+# Two-layer RES bidding thresholds (Financial CfD vs. legacy SDE++/EEG)
+CFD_CURTAIL_PRICE_EUR_MWH: float = 2.0
+LEGACY_SDE_FLOOR_EUR_MWH: float = -35.0
+
 
 class PriceModelParams(BaseModel):
     """Parameterization of the 3-regime EPEX wholesale price curve and forecast model."""
@@ -206,12 +210,35 @@ def solve_residual_load_for_price(
     return 0.5 * (lo + hi)
 
 
+def apply_res_cfd_bidding(
+    effective_residual_load_gw: np.ndarray,
+    res_gen_gw: Optional[np.ndarray],
+    share_financial_cfd: float,
+    l_cfd_gw: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Applies two-layer RES bidding (Financial CfD curtailment above +2.0 EUR/MWh).
+
+    Returns ``(l_eff_after_cfd_gw, cfd_curtailment_gw)`` where ``l_eff_after_cfd_gw`` is
+    monotonically non-decreasing in ``effective_residual_load_gw``.
+    """
+    l_eff = np.asarray(effective_residual_load_gw, dtype=float)
+    if share_financial_cfd <= 0.0 or res_gen_gw is None:
+        return l_eff, np.zeros_like(l_eff, dtype=float)
+
+    res = np.maximum(0.0, np.asarray(res_gen_gw, dtype=float))
+    cfd_cap = float(share_financial_cfd) * res
+    needed_curtail = np.maximum(0.0, float(l_cfd_gw) - l_eff)
+    curtail = np.minimum(cfd_cap, needed_curtail)
+    return l_eff + curtail, curtail
+
+
 def compute_epex_actual(
     effective_residual_load_gw: np.ndarray,
     timestamps: Union[pd.Series, pd.DatetimeIndex, np.ndarray],
     config: MarketScenarioConfig,
     params: PriceModelParams = PriceModelParams(),
     ttf_gas_series_eur_mwh: Optional[np.ndarray] = None,
+    res_gen_gw: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Computes realized 15-minute EPEX spot prices [EUR/MWh] from effective residual load.
 
@@ -222,22 +249,33 @@ def compute_epex_actual(
     timestamps : Union[pd.Series, pd.DatetimeIndex, np.ndarray]
         Timestamps corresponding to each quarter-hour (local time used for 17:00-20:00 ramp).
     config : MarketScenarioConfig
-        Market scenario configuration (provides TTF gas and CO2 prices).
+        Market scenario configuration (provides TTF gas, CO2, and ``share_financial_cfd``).
     params : PriceModelParams, default PriceModelParams()
         Non-linear price curve parameters.
     ttf_gas_series_eur_mwh : Optional[np.ndarray], default None
         Optional time-varying TTF natural gas price series in [EUR/MWh_th] of length ``n``.
         When omitted, scalar ``config.ttf_gas_eur_mwh`` is used across all timesteps.
+    res_gen_gw : Optional[np.ndarray], default None
+        Optional available RES generation (PV + Wind) in [GW] for two-layer Financial CfD
+        vs. legacy SDE++/EEG bidding when ``config.share_financial_cfd > 0``.
 
     Returns
     -------
     np.ndarray
         Realized EPEX spot prices in [EUR/MWh], bounded in ``[price_floor, price_cap]``.
     """
-    l_eff = np.asarray(effective_residual_load_gw, dtype=float)
-    n = len(l_eff)
+    l_eff_in = np.asarray(effective_residual_load_gw, dtype=float)
+    n = len(l_eff_in)
     if n == 0:
         return np.zeros(0, dtype=float)
+
+    # Two-layer RES bidding: Financial CfD layer curtails when price drops below +2.0 EUR/MWh
+    share_cfd = float(getattr(config, "share_financial_cfd", 0.0))
+    if share_cfd > 0.0 and res_gen_gw is not None:
+        l_cfd_gw = solve_residual_load_for_price(CFD_CURTAIL_PRICE_EUR_MWH, config, params)
+        l_eff, _ = apply_res_cfd_bidding(l_eff_in, res_gen_gw, share_cfd, l_cfd_gw)
+    else:
+        l_eff = l_eff_in
 
     # Gas-plateau marginal cost anchor [EUR/MWh] (scalar or time-varying array)
     if ttf_gas_series_eur_mwh is not None:
@@ -269,7 +307,18 @@ def compute_epex_actual(
     raw_surplus_depth = (
         params.surplus_base_eur_mwh + params.surplus_deep_eur_mwh * curtail_sigmoid
     ) * smooth_turn_on * duration_mult
-    p_surplus = np.clip(-raw_surplus_depth, params.price_floor_eur_mwh, 0.0)
+    if share_cfd > 0.0 and res_gen_gw is not None:
+        # Legacy SDE++/EEG layer (1 - share_cfd) bids down to -35 EUR/MWh
+        legacy_res_gw = (1.0 - share_cfd) * np.maximum(0.0, np.asarray(res_gen_gw, dtype=float))
+        within_legacy = surplus_mag <= legacy_res_gw + 1e-9
+        sde_floor = max(params.price_floor_eur_mwh, LEGACY_SDE_FLOOR_EUR_MWH)
+        p_surplus = np.where(
+            within_legacy,
+            np.clip(-raw_surplus_depth, sde_floor, 0.0),
+            np.clip(-raw_surplus_depth, params.price_floor_eur_mwh, 0.0),
+        )
+    else:
+        p_surplus = np.clip(-raw_surplus_depth, params.price_floor_eur_mwh, 0.0)
 
     # --- Regime 2: Gas-plateau (L_eff >= 0) ---
     pos_load = np.maximum(0.0, l_eff)

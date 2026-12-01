@@ -69,12 +69,19 @@ st.markdown(
 # NL Capacity & Demand Projections 2025–2050 (from src.market_engine.demand_model)
 # ---------------------------------------------------------------------------
 def _apply_year_defaults(year: int) -> None:
-    """Writes interpolated NL defaults for `year` into Streamlit session_state."""
+    """Writes interpolated NL & DE_LU defaults for `year` into Streamlit session_state."""
     defaults = get_nl_year_defaults(year)
     st.session_state["cfg_nl_pv_gw"] = float(defaults["nl_pv_gw"])
     st.session_state["cfg_nl_wind_onshore_gw"] = float(defaults["nl_wind_onshore_gw"])
     st.session_state["cfg_nl_wind_offshore_gw"] = float(defaults["nl_wind_offshore_gw"])
     st.session_state["cfg_nl_nuclear_gw"] = float(defaults["nl_nuclear_gw"])
+    st.session_state["cfg_de_pv_gw"] = float(defaults["de_pv_gw"])
+    st.session_state["cfg_de_wind_onshore_gw"] = float(defaults["de_wind_onshore_gw"])
+    st.session_state["cfg_de_wind_offshore_gw"] = float(defaults["de_wind_offshore_gw"])
+    st.session_state["cfg_de_new_gas_gw"] = float(defaults["de_new_gas_gw"])
+    st.session_state["cfg_nl_de_ntc_gw"] = float(defaults["nl_de_ntc_gw"])
+    st.session_state["cfg_share_financial_cfd"] = float(defaults["share_financial_cfd"])
+    st.session_state["cfg_da_availability_factor"] = float(defaults["da_availability_factor"])
     st.session_state["cfg_grid_battery_gwh"] = float(defaults["grid_battery_gwh"])
     st.session_state["cfg_grid_battery_gw"] = float(defaults["grid_battery_gw"])
     st.session_state["cfg_electrolyzer_gw"] = float(defaults["electrolyzer_gw"])
@@ -94,10 +101,10 @@ def _on_target_year_change() -> None:
 if "cfg_target_year" not in st.session_state:
     st.session_state["cfg_target_year"] = 2050
     _apply_year_defaults(2050)
-elif "cfg_nl_nuclear_gw" not in st.session_state:
+elif "cfg_nl_nuclear_gw" not in st.session_state or "cfg_de_pv_gw" not in st.session_state:
     _apply_year_defaults(int(st.session_state["cfg_target_year"]))
 
-with st.expander("📊 NL Capaciteit-, Vraag- & Schaarsteschattingen 2025–2050 (ingevulde jaar-defaults)", expanded=False):
+with st.expander("📊 NL & DE_LU Capaciteit-, Vraag- & Schaarsteschattingen 2025–2050 (ingevulde jaar-defaults)", expanded=False):
     proj_rows = []
     for yr, vals in NL_PROJECTION_ANCHORS.items():
         proj_rows.append(
@@ -107,14 +114,14 @@ with st.expander("📊 NL Capaciteit-, Vraag- & Schaarsteschattingen 2025–2050
                 "Wind land [GW]": vals["nl_wind_onshore_gw"],
                 "Zon-PV [GW]": vals["nl_pv_gw"],
                 "Kern [GW]": vals["nl_nuclear_gw"],
+                "DE PV [GW]": vals["de_pv_gw"],
+                "DE Wind [GW]": vals["de_wind_onshore_gw"] + vals["de_wind_offshore_gw"],
+                "DE Gas+ [GW]": vals["de_new_gas_gw"],
+                "NTC [GW]": vals["nl_de_ntc_gw"],
+                "CfD": vals["share_financial_cfd"],
                 "Batterij [GW]": vals["grid_battery_gw"],
                 "Batterij [GWh]": vals["grid_battery_gwh"],
                 "Elektrolyser [GW]": vals["electrolyzer_gw"],
-                "Ind. +[GW]": vals["extra_industrial_gw"],
-                "EV [TWh]": vals["ev_fleet_twh"],
-                "EV slim": vals["ev_smart_share"],
-                "WP [mln]": vals["hp_fleet_millions"],
-                "WP hybride": vals["hp_hybrid_share"],
                 "Schaarste [GW]": vals["scarcity_threshold_gw"],
                 "EPEX vloer [€/MWh]": vals["price_floor_eur_mwh"],
             }
@@ -122,8 +129,8 @@ with st.expander("📊 NL Capaciteit-, Vraag- & Schaarsteschattingen 2025–2050
     st.dataframe(pd.DataFrame(proj_rows).set_index("Jaar"), use_container_width=True)
     st.caption(
         "Bronnen (middenpad, Single Source of Truth in `src/market_engine/demand_model.py`): "
-        "Netbeheer Nederland II3050, TenneT IP2024, PBL KEV 2024, EZK Routekaart Wind op Zee & Beleidsagenda Energieopslag. "
-        "Tussenliggende jaren (2025–2050) worden lineair geïnterpoleerd wanneer je `Simulatiejaar` wijzigt."
+        "Netbeheer Nederland II3050, TenneT IP2024, PBL KEV 2024, StromVKG DE (2031+ +11 GW gas). "
+        "Tussenliggende jaren worden lineair geïnterpoleerd (behalve `DE Gas+`: stapsgewijs +11 GW vanaf 2031)."
     )
 
 # ---------------------------------------------------------------------------
@@ -136,6 +143,9 @@ _BESS_MODE_OPTIONS = [
 ]
 _CFG_EXTRA_DEFAULTS: dict[str, object] = {
     "cfg_de_wind_gw": 95.0,
+    "cfg_enable_de_coupling": True,
+    "cfg_nuclear_maintenance_weeks": 0.0,
+    "cfg_nuclear_modulation": False,
     "cfg_bess_mode_label": _BESS_MODE_OPTIONS[0],
     "cfg_electrolyzer_wtp": 30.0,
     "cfg_ttf_gas": 35.0,
@@ -155,6 +165,16 @@ _SCENARIO_KEYS: list[str] = [
     "cfg_nl_wind_onshore_gw",
     "cfg_nl_wind_offshore_gw",
     "cfg_nl_nuclear_gw",
+    "cfg_nuclear_maintenance_weeks",
+    "cfg_nuclear_modulation",
+    "cfg_enable_de_coupling",
+    "cfg_de_pv_gw",
+    "cfg_de_wind_onshore_gw",
+    "cfg_de_wind_offshore_gw",
+    "cfg_de_new_gas_gw",
+    "cfg_nl_de_ntc_gw",
+    "cfg_share_financial_cfd",
+    "cfg_da_availability_factor",
     "cfg_de_wind_gw",
     "cfg_grid_battery_gwh",
     "cfg_grid_battery_gw",
@@ -279,11 +299,59 @@ nl_nuclear_gw = st.sidebar.slider(
     key="cfg_nl_nuclear_gw",
     help="Must-run basislast kernenergie (beschikbaarheid 90% ≈ 7.884 vollasturen/jr).",
 )
-de_wind_gw = st.sidebar.slider("DE Wind (interconnectie) [GW]", 20.0, 160.0, step=5.0, key="cfg_de_wind_gw")
+with st.sidebar.expander("☢️ Kernenergie-opties (onderhoud & modulatie)", expanded=False):
+    nuclear_maintenance_weeks = st.slider(
+        "Geplande onderhoudsstop [weken/jr]",
+        0.0,
+        6.0,
+        step=1.0,
+        key="cfg_nuclear_maintenance_weeks",
+        help="Jaarlijkse refueling outage (4–6 weken in voorjaar, zonder dubbeltelling met beschikbaarheid).",
+    )
+    nuclear_modulation = st.checkbox(
+        "Must-run modulatie naar 50% (> 6u diep overschot)",
+        key="cfg_nuclear_modulation",
+    )
+
+share_financial_cfd = st.sidebar.slider(
+    "Aandeel Financial CfD RES (biedt tot +2 €/MWh)",
+    0.0,
+    1.0,
+    step=0.05,
+    key="cfg_share_financial_cfd",
+    help="Fractie zon/wind onder Financial CfD (schakelt af onder +2 €/MWh); rest is legacy SDE++/EEG (tot -35 €/MWh).",
+)
+
+with st.sidebar.expander("🇩🇪 2-Knoops NL–DE Marktkoppeling & StromVKG", expanded=False):
+    enable_de_coupling = st.checkbox(
+        "Activeer 2-knoops NL–DE marktkoppeling",
+        key="cfg_enable_de_coupling",
+        help="Koppelt NL en DE_LU expliciet over de interconnector (NTC) met Duitse S-curve & 2031+ gascapaciteit.",
+    )
+    de_pv_gw = st.slider("DE Zon-PV [GW]", 0.0, 500.0, step=5.0, key="cfg_de_pv_gw")
+    de_wind_onshore_gw = st.slider("DE Wind op Land [GW]", 0.0, 220.0, step=5.0, key="cfg_de_wind_onshore_gw")
+    de_wind_offshore_gw = st.slider("DE Wind op Zee [GW]", 0.0, 100.0, step=2.0, key="cfg_de_wind_offshore_gw")
+    de_new_gas_gw = st.slider(
+        "DE Nieuw regelbaar gas (StromVKG 2031+) [GW]",
+        0.0,
+        25.0,
+        step=1.0,
+        key="cfg_de_new_gas_gw",
+    )
+    nl_de_ntc_gw = st.slider("NL–DE Interconnector NTC [GW]", 0.0, 15.0, step=0.5, key="cfg_nl_de_ntc_gw")
+    de_wind_gw = st.slider("DE Wind (legacy 1-knoops fallback) [GW]", 20.0, 160.0, step=5.0, key="cfg_de_wind_gw")
 
 st.sidebar.subheader("Virtuele Markt-Batterij (Grid BESS)")
 grid_battery_gwh = st.sidebar.slider("Batterijcapaciteit [GWh]", 0.0, _dyn_max("cfg_grid_battery_gwh", 300.0), step=0.5, key="cfg_grid_battery_gwh")
 grid_battery_gw = st.sidebar.slider("Batterijvermogen [GW]", 0.0, _dyn_max("cfg_grid_battery_gw", 150.0), step=0.5, key="cfg_grid_battery_gw")
+da_availability_factor = st.sidebar.slider(
+    "DA beschikbaarheidsfactor (rest = FCR/aFRR/ID)",
+    0.30,
+    1.00,
+    step=0.05,
+    key="cfg_da_availability_factor",
+    help="Aandeel van de geïnstalleerde batterijcapaciteit dat meedoet op de Day-Ahead markt (default 0.70).",
+)
 bess_mode_label = st.sidebar.radio(
     "BESS Optimalisatiedoel (36u rolling, L-BFGS-B)",
     _BESS_MODE_OPTIONS,
@@ -495,6 +563,16 @@ def run_cached_market(
     ev_smart_share: float = 0.35,
     hp_fleet_millions: float = 0.0,
     hp_hybrid_share: float = 0.45,
+    enable_de_coupling: bool = True,
+    de_pv_gw: Optional[float] = None,
+    de_wind_onshore_gw: Optional[float] = None,
+    de_wind_offshore_gw: Optional[float] = None,
+    de_new_gas_gw: float = 0.0,
+    nl_de_ntc_gw: float = 4.5,
+    share_financial_cfd: float = 0.0,
+    da_availability_factor: float = 0.70,
+    nuclear_maintenance_weeks: float = 0.0,
+    nuclear_modulation: bool = False,
 ) -> pd.DataFrame:
     weather_df = load_cached_weather(year)
     config = MarketScenarioConfig(
@@ -505,6 +583,13 @@ def run_cached_market(
         nl_wind_offshore_gw=nl_wind_offshore_gw,
         nl_nuclear_gw=nl_nuclear_gw,
         de_wind_gw=de_wind_gw,
+        de_pv_gw=de_pv_gw if enable_de_coupling else None,
+        de_wind_onshore_gw=de_wind_onshore_gw if enable_de_coupling else None,
+        de_wind_offshore_gw=de_wind_offshore_gw if enable_de_coupling else None,
+        de_new_gas_gw=de_new_gas_gw,
+        nl_de_ntc_gw=nl_de_ntc_gw,
+        share_financial_cfd=share_financial_cfd,
+        da_availability_factor=da_availability_factor,
         grid_battery_gwh=grid_battery_gwh,
         grid_battery_gw=grid_battery_gw,
         ttf_gas_eur_mwh=ttf_gas_eur_mwh,
@@ -531,6 +616,8 @@ def run_cached_market(
         electrolyzer_gw=electrolyzer_gw,
         electrolyzer_wtp_eur_mwh=electrolyzer_wtp_eur_mwh,
         demand_config=demand_config,
+        nuclear_maintenance_weeks=nuclear_maintenance_weeks,
+        nuclear_modulation=nuclear_modulation,
     )
     market_df, rl = engine.simulate_detailed(weather_df)
 
@@ -548,6 +635,12 @@ def run_cached_market(
         rl.wind_offshore_gen_gw if rl.wind_offshore_gen_gw is not None else np.zeros(len(combined)), 3
     )
     combined["de_wind_effect_gw"] = np.round(rl.de_wind_effect_gw, 3)
+    combined["nl_de_flow_gw"] = np.round(
+        rl.nl_de_flow_gw if rl.nl_de_flow_gw is not None else np.zeros(len(combined)), 3
+    )
+    combined["de_epex_eur_mwh"] = np.round(
+        rl.de_epex_eur_mwh if rl.de_epex_eur_mwh is not None else np.full(len(combined), np.nan), 2
+    )
     combined["nuclear_gen_gw"] = np.round(
         rl.nuclear_gen_gw if rl.nuclear_gen_gw is not None else np.zeros(len(combined)), 3
     )
@@ -594,6 +687,16 @@ with st.spinner("Simuleren van 35.040 kwartieren (weer, vraag, restvraag, netbat
         ev_smart_share=ev_smart_share,
         hp_fleet_millions=hp_fleet_millions,
         hp_hybrid_share=hp_hybrid_share,
+        enable_de_coupling=enable_de_coupling,
+        de_pv_gw=de_pv_gw,
+        de_wind_onshore_gw=de_wind_onshore_gw,
+        de_wind_offshore_gw=de_wind_offshore_gw,
+        de_new_gas_gw=de_new_gas_gw,
+        nl_de_ntc_gw=nl_de_ntc_gw,
+        share_financial_cfd=share_financial_cfd,
+        da_availability_factor=da_availability_factor,
+        nuclear_maintenance_weeks=nuclear_maintenance_weeks,
+        nuclear_modulation=nuclear_modulation,
     )
 
 # ---------------------------------------------------------------------------

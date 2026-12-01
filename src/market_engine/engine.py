@@ -16,6 +16,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from src.market_engine.coupling import DePriceModelParams, solve_nl_de_coupling
 from src.market_engine.demand_model import DemandScenarioConfig
 from src.market_engine.price_model import (
     PriceModelParams,
@@ -49,16 +50,28 @@ class MarketEngine:
         electrolyzer_gw: float = 0.0,
         electrolyzer_wtp_eur_mwh: float = 30.0,
         demand_config: Optional[DemandScenarioConfig] = None,
+        de_params: Optional[DePriceModelParams] = None,
+        use_fast_bess: bool = False,
+        nuclear_maintenance_weeks: float = 0.0,
+        nuclear_maintenance_start_week: int = 18,
+        nuclear_modulation: bool = False,
+        bess_forecast_error_std: float = 0.0,
     ) -> None:
         if electrolyzer_gw < 0.0:
             raise ValueError("electrolyzer_gw must be non-negative")
         self.config = config
         self.params = params if params is not None else PriceModelParams()
+        self.de_params = de_params if de_params is not None else DePriceModelParams()
         self.seed = seed
         self.bess_mode: BessObjectiveMode = bess_mode
         self.electrolyzer_gw: float = float(electrolyzer_gw)
         self.electrolyzer_wtp_eur_mwh: float = float(electrolyzer_wtp_eur_mwh)
         self.demand_config: Optional[DemandScenarioConfig] = demand_config
+        self.use_fast_bess: bool = bool(use_fast_bess)
+        self.nuclear_maintenance_weeks: float = float(nuclear_maintenance_weeks)
+        self.nuclear_maintenance_start_week: int = int(nuclear_maintenance_start_week)
+        self.nuclear_modulation: bool = bool(nuclear_modulation)
+        self.bess_forecast_error_std: float = float(bess_forecast_error_std)
         self.last_residual_load: Optional[ResidualLoadResult] = None
 
     def simulate(self, weather_df: pd.DataFrame) -> pd.DataFrame:
@@ -109,8 +122,13 @@ class MarketEngine:
             else None
         )
 
-        # Stage 1: Endogenous Price-Maker BESS (36h rolling, commits 24h) -> Electrolyzer layer
-        if self.config.grid_battery_gwh > 0.0 and self.config.grid_battery_gw > 0.0:
+        # Stage 1: Residual load + Grid BESS + Electrolyzer layer
+        use_endogenous_bess = (
+            not self.use_fast_bess
+            and self.config.grid_battery_gwh > 0.0
+            and self.config.grid_battery_gw > 0.0
+        )
+        if use_endogenous_bess:
             def _endogenous_price_fn(l_eff_win: np.ndarray, win_slice: slice) -> np.ndarray:
                 return compute_epex_actual(
                     effective_residual_load_gw=l_eff_win,
@@ -127,6 +145,11 @@ class MarketEngine:
                 electrolyzer_gw=self.electrolyzer_gw,
                 electrolyzer_l_wtp_gw=l_wtp_gw,
                 demand_config=self.demand_config,
+                nuclear_maintenance_weeks=self.nuclear_maintenance_weeks,
+                nuclear_maintenance_start_week=self.nuclear_maintenance_start_week,
+                nuclear_modulation=self.nuclear_modulation,
+                bess_forecast_error_std=self.bess_forecast_error_std,
+                seed=self.seed,
             )
         else:
             rl_result = compute_residual_load(
@@ -135,61 +158,85 @@ class MarketEngine:
                 electrolyzer_gw=self.electrolyzer_gw,
                 electrolyzer_l_wtp_gw=l_wtp_gw,
                 demand_config=self.demand_config,
+                nuclear_maintenance_weeks=self.nuclear_maintenance_weeks,
+                nuclear_maintenance_start_week=self.nuclear_maintenance_start_week,
+                nuclear_modulation=self.nuclear_modulation,
+                bess_forecast_error_std=self.bess_forecast_error_std,
+                seed=self.seed,
             )
 
-        self.last_residual_load = rl_result
+        nl_res_gen_gw = rl_result.pv_gen_gw + rl_result.wind_gen_gw
 
-        # Stage 2: Realized 3-regime EPEX spot prices [EUR/MWh] after BESS & electrolyzer impact
+        # Stage 1b: Vectorized 2-node NL-DE market coupling when DE_LU capacities & load are active
+        nl_de_flow_gw: Optional[np.ndarray] = None
+        de_epex_eur_mwh: Optional[np.ndarray] = None
+        if rl_result.de_residual_load_gw is not None:
+            coupling_res = solve_nl_de_coupling(
+                rl_nl_gw=rl_result.effective_residual_load_gw,
+                rl_de_gw=rl_result.de_residual_load_gw,
+                config=self.config,
+                nl_params=self.params,
+                de_params=self.de_params,
+                nl_res_gen_gw=nl_res_gen_gw,
+                de_res_gen_gw=rl_result.de_res_gen_gw,
+            )
+            nl_de_flow_gw = coupling_res.nl_de_flow_gw
+            de_epex_eur_mwh = coupling_res.p_de_coupled_eur_mwh
+            coupled_nl_eff_rl = coupling_res.nl_coupled_rl_gw
+        else:
+            coupled_nl_eff_rl = rl_result.effective_residual_load_gw
+
+        # Stage 2: Realized 3-regime EPEX spot prices [EUR/MWh] after BESS, electrolyzer & NL-DE flow
         epex_actual = compute_epex_actual(
-            effective_residual_load_gw=rl_result.effective_residual_load_gw,
+            effective_residual_load_gw=coupled_nl_eff_rl,
             timestamps=timestamps,
             config=self.config,
             params=self.params,
+            res_gen_gw=nl_res_gen_gw,
         )
 
-        # Ramp-aware WTP enforcement without domino-cascade shutoffs:
-        # 1. Shut off only where the pre-electrolyzer market price (incl. natural ramp) already >= WTP.
-        # 2. On any remaining transition quarter where the electrolyzer's own turn-on ramp lifts
-        #    EPEX slightly above WTP, trim elec proportionally instead of zeroing it out (zeroing
-        #    a 15 GW block would create an artificial cliff and knock down subsequent hours).
+        # Ramp-aware WTP enforcement without domino-cascade shutoffs
         if self.electrolyzer_gw > 0.0 and float(rl_result.electrolyzer_load_gw.sum()) > 0.0:
+            flow_offset = nl_de_flow_gw if nl_de_flow_gw is not None else 0.0
             post_bess_rl = rl_result.raw_residual_load_gw + rl_result.battery_dispatch_gw
             elec = rl_result.electrolyzer_load_gw.copy()
             wtp = self.electrolyzer_wtp_eur_mwh
 
             epex_pre_elec = compute_epex_actual(
-                effective_residual_load_gw=post_bess_rl,
+                effective_residual_load_gw=post_bess_rl + flow_offset,
                 timestamps=timestamps,
                 config=self.config,
                 params=self.params,
+                res_gen_gw=nl_res_gen_gw,
             )
             elec[epex_pre_elec >= wtp] = 0.0
 
             epex_actual = compute_epex_actual(
-                effective_residual_load_gw=post_bess_rl + elec,
+                effective_residual_load_gw=post_bess_rl + elec + flow_offset,
                 timestamps=timestamps,
                 config=self.config,
                 params=self.params,
+                res_gen_gw=nl_res_gen_gw,
             )
 
             for _ in range(12):
                 over_mask = (elec > 1e-6) & (epex_actual > wtp + 0.05)
                 if not np.any(over_mask):
                     break
-                # Gentle proportional trim (avoid sudden cliff-edge shutoffs)
                 excess_eur = epex_actual[over_mask] - wtp
                 trim_gw = np.maximum(0.05, excess_eur / 40.0)
                 elec[over_mask] = np.maximum(0.0, elec[over_mask] - trim_gw)
                 epex_actual = compute_epex_actual(
-                    effective_residual_load_gw=post_bess_rl + elec,
+                    effective_residual_load_gw=post_bess_rl + elec + flow_offset,
                     timestamps=timestamps,
                     config=self.config,
                     params=self.params,
+                    res_gen_gw=nl_res_gen_gw,
                 )
 
             rl_result = ResidualLoadResult(
                 raw_residual_load_gw=rl_result.raw_residual_load_gw,
-                effective_residual_load_gw=post_bess_rl + elec,
+                effective_residual_load_gw=post_bess_rl + elec + flow_offset,
                 battery_dispatch_gw=rl_result.battery_dispatch_gw,
                 battery_soc=rl_result.battery_soc,
                 pv_gen_gw=rl_result.pv_gen_gw,
@@ -204,8 +251,36 @@ class MarketEngine:
                 hp_load_gw=rl_result.hp_load_gw,
                 total_load_gw=rl_result.total_load_gw,
                 nuclear_gen_gw=rl_result.nuclear_gen_gw,
+                de_residual_load_gw=rl_result.de_residual_load_gw,
+                de_res_gen_gw=rl_result.de_res_gen_gw,
+                nl_de_flow_gw=nl_de_flow_gw,
+                de_epex_eur_mwh=de_epex_eur_mwh,
             )
-            self.last_residual_load = rl_result
+        elif nl_de_flow_gw is not None:
+            rl_result = ResidualLoadResult(
+                raw_residual_load_gw=rl_result.raw_residual_load_gw,
+                effective_residual_load_gw=coupled_nl_eff_rl,
+                battery_dispatch_gw=rl_result.battery_dispatch_gw,
+                battery_soc=rl_result.battery_soc,
+                pv_gen_gw=rl_result.pv_gen_gw,
+                wind_gen_gw=rl_result.wind_gen_gw,
+                de_wind_effect_gw=rl_result.de_wind_effect_gw,
+                electrolyzer_load_gw=rl_result.electrolyzer_load_gw,
+                wind_onshore_gen_gw=rl_result.wind_onshore_gen_gw,
+                wind_offshore_gen_gw=rl_result.wind_offshore_gen_gw,
+                base_load_gw=rl_result.base_load_gw,
+                industrial_load_gw=rl_result.industrial_load_gw,
+                ev_load_gw=rl_result.ev_load_gw,
+                hp_load_gw=rl_result.hp_load_gw,
+                total_load_gw=rl_result.total_load_gw,
+                nuclear_gen_gw=rl_result.nuclear_gen_gw,
+                de_residual_load_gw=rl_result.de_residual_load_gw,
+                de_res_gen_gw=rl_result.de_res_gen_gw,
+                nl_de_flow_gw=nl_de_flow_gw,
+                de_epex_eur_mwh=de_epex_eur_mwh,
+            )
+
+        self.last_residual_load = rl_result
 
         # Stage 3: Correlated Day-Ahead forecasted EPEX prices [EUR/MWh]
         epex_forecast = generate_epex_forecast(

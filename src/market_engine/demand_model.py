@@ -116,6 +116,13 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "nl_wind_onshore_gw": 6.8,
         "nl_pv_gw": 25.5,
         "nl_nuclear_gw": 0.5,
+        "de_pv_gw": 100.0,
+        "de_wind_onshore_gw": 64.0,
+        "de_wind_offshore_gw": 9.0,
+        "de_new_gas_gw": 0.0,
+        "nl_de_ntc_gw": 4.5,
+        "share_financial_cfd": 0.10,
+        "da_availability_factor": 0.70,
         "grid_battery_gw": 0.5,
         "grid_battery_gwh": 1.5,
         "electrolyzer_gw": 0.2,
@@ -127,11 +134,41 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "scarcity_threshold_gw": 14.5,
         "price_floor_eur_mwh": -150.0,
     },
+    2026: {
+        "nl_wind_offshore_gw": 6.0,
+        "nl_wind_onshore_gw": 7.0,
+        "nl_pv_gw": 28.0,
+        "nl_nuclear_gw": 0.5,
+        "de_pv_gw": 115.0,
+        "de_wind_onshore_gw": 68.0,
+        "de_wind_offshore_gw": 10.0,
+        "de_new_gas_gw": 0.0,
+        "nl_de_ntc_gw": 4.5,
+        "share_financial_cfd": 0.15,
+        "da_availability_factor": 0.70,
+        "grid_battery_gw": 1.5,
+        "grid_battery_gwh": 4.5,
+        "electrolyzer_gw": 0.5,
+        "extra_industrial_gw": 0.5,
+        "ev_fleet_twh": 2.0,
+        "ev_smart_share": 0.23,
+        "hp_fleet_millions": 0.4,
+        "hp_hybrid_share": 0.49,
+        "scarcity_threshold_gw": 15.5,
+        "price_floor_eur_mwh": -125.0,
+    },
     2030: {
         "nl_wind_offshore_gw": 21.0,
         "nl_wind_onshore_gw": 7.5,
         "nl_pv_gw": 38.0,
         "nl_nuclear_gw": 0.5,
+        "de_pv_gw": 190.0,
+        "de_wind_onshore_gw": 95.0,
+        "de_wind_offshore_gw": 20.0,
+        "de_new_gas_gw": 0.0,
+        "nl_de_ntc_gw": 4.5,
+        "share_financial_cfd": 0.40,
+        "da_availability_factor": 0.70,
         "grid_battery_gw": 9.0,
         "grid_battery_gwh": 27.0,
         "electrolyzer_gw": 3.5,
@@ -143,11 +180,41 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "scarcity_threshold_gw": 18.5,
         "price_floor_eur_mwh": -25.0,
     },
+    2032: {
+        "nl_wind_offshore_gw": 26.5,
+        "nl_wind_onshore_gw": 8.0,
+        "nl_pv_gw": 48.0,
+        "nl_nuclear_gw": 0.5,
+        "de_pv_gw": 215.0,
+        "de_wind_onshore_gw": 105.0,
+        "de_wind_offshore_gw": 28.0,
+        "de_new_gas_gw": 11.0,
+        "nl_de_ntc_gw": 5.0,
+        "share_financial_cfd": 0.55,
+        "da_availability_factor": 0.70,
+        "grid_battery_gw": 12.5,
+        "grid_battery_gwh": 42.0,
+        "electrolyzer_gw": 6.0,
+        "extra_industrial_gw": 3.5,
+        "ev_fleet_twh": 14.0,
+        "ev_smart_share": 0.41,
+        "hp_fleet_millions": 2.9,
+        "hp_hybrid_share": 0.41,
+        "scarcity_threshold_gw": 20.5,
+        "price_floor_eur_mwh": -15.0,
+    },
     2035: {
         "nl_wind_offshore_gw": 35.0,
         "nl_wind_onshore_gw": 8.5,
         "nl_pv_gw": 65.0,
         "nl_nuclear_gw": 2.0,
+        "de_pv_gw": 250.0,
+        "de_wind_onshore_gw": 115.0,
+        "de_wind_offshore_gw": 38.0,
+        "de_new_gas_gw": 11.0,
+        "nl_de_ntc_gw": 5.5,
+        "share_financial_cfd": 0.65,
+        "da_availability_factor": 0.70,
         "grid_battery_gw": 18.0,
         "grid_battery_gwh": 65.0,
         "electrolyzer_gw": 10.0,
@@ -164,6 +231,13 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "nl_wind_onshore_gw": 9.5,
         "nl_pv_gw": 95.0,
         "nl_nuclear_gw": 3.5,
+        "de_pv_gw": 300.0,
+        "de_wind_onshore_gw": 130.0,
+        "de_wind_offshore_gw": 50.0,
+        "de_new_gas_gw": 11.0,
+        "nl_de_ntc_gw": 6.5,
+        "share_financial_cfd": 0.75,
+        "da_availability_factor": 0.70,
         "grid_battery_gw": 28.0,
         "grid_battery_gwh": 110.0,
         "electrolyzer_gw": 18.0,
@@ -180,6 +254,13 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "nl_wind_onshore_gw": 10.5,
         "nl_pv_gw": 115.0,
         "nl_nuclear_gw": 5.0,
+        "de_pv_gw": 350.0,
+        "de_wind_onshore_gw": 145.0,
+        "de_wind_offshore_gw": 60.0,
+        "de_new_gas_gw": 11.0,
+        "nl_de_ntc_gw": 7.0,
+        "share_financial_cfd": 0.80,
+        "da_availability_factor": 0.70,
         "grid_battery_gw": 42.0,
         "grid_battery_gwh": 165.0,
         "electrolyzer_gw": 23.0,
@@ -196,6 +277,13 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
         "nl_wind_onshore_gw": 11.5,
         "nl_pv_gw": 135.0,
         "nl_nuclear_gw": 6.0,
+        "de_pv_gw": 400.0,
+        "de_wind_onshore_gw": 160.0,
+        "de_wind_offshore_gw": 70.0,
+        "de_new_gas_gw": 11.0,
+        "nl_de_ntc_gw": 8.0,
+        "share_financial_cfd": 0.85,
+        "da_availability_factor": 0.70,
         "grid_battery_gw": 55.0,
         "grid_battery_gwh": 220.0,
         "electrolyzer_gw": 28.0,
@@ -211,22 +299,29 @@ NL_PROJECTION_ANCHORS: dict[int, dict[str, float]] = {
 
 _HALF_STEP_KEYS = {
     "nl_pv_gw",
+    "nl_de_ntc_gw",
     "grid_battery_gw",
     "grid_battery_gwh",
     "extra_industrial_gw",
     "ev_fleet_twh",
     "scarcity_threshold_gw",
 }
-_INT_STEP_KEYS = {"price_floor_eur_mwh"}
-_TWO_DECIMAL_KEYS = {"ev_smart_share", "hp_hybrid_share"}
+_INT_STEP_KEYS = {"price_floor_eur_mwh", "de_pv_gw", "de_wind_onshore_gw", "de_wind_offshore_gw"}
+_TWO_DECIMAL_KEYS = {"ev_smart_share", "hp_hybrid_share", "share_financial_cfd", "da_availability_factor"}
 
 
 def get_nl_year_defaults(year: int) -> dict[str, float]:
-    """Returns linearly interpolated Dutch capacity, storage, demand & scarcity defaults for `year` (2025–2050)."""
+    """Returns interpolated NL & DE_LU defaults for `year` (2025–2050).
+
+    Note: ``de_new_gas_gw`` follows a strict step function (``0.0`` for ``year < 2031``;
+    ``11.0`` for ``year >= 2031``) reflecting the German StromVKG capacity auctions.
+    """
     anchor_years = sorted(NL_PROJECTION_ANCHORS.keys())
     y = int(np.clip(year, anchor_years[0], anchor_years[-1]))
     if y in NL_PROJECTION_ANCHORS:
-        return dict(NL_PROJECTION_ANCHORS[y])
+        result = dict(NL_PROJECTION_ANCHORS[y])
+        result["de_new_gas_gw"] = 11.0 if y >= 2031 else 0.0
+        return result
 
     y_low = max(ay for ay in anchor_years if ay <= y)
     y_high = min(ay for ay in anchor_years if ay >= y)
@@ -234,8 +329,12 @@ def get_nl_year_defaults(year: int) -> dict[str, float]:
     low_vals = NL_PROJECTION_ANCHORS[y_low]
     high_vals = NL_PROJECTION_ANCHORS[y_high]
 
-    result: dict[str, float] = {}
+    result = {}
     for k in low_vals:
+        if k == "de_new_gas_gw":
+            # Step change in 2031 (StromVKG capacity auctions), no linear smearing
+            result[k] = 11.0 if y >= 2031 else 0.0
+            continue
         raw = low_vals[k] + frac * (high_vals[k] - low_vals[k])
         if k in _HALF_STEP_KEYS:
             result[k] = round(raw * 2.0) / 2.0
