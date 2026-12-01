@@ -188,6 +188,27 @@ def test_market_scenario_config_validation() -> None:
     assert nuc_cfg.nl_nuclear_gw == 3.5
     assert nuc_cfg.nuclear_availability == 0.88
 
+    # 2-node NL-DE coupling & market design defaults
+    assert cfg.nl_de_ntc_gw == 4.5
+    assert cfg.de_new_gas_gw == 0.0
+    assert cfg.share_financial_cfd == 0.0
+    assert cfg.da_availability_factor == 0.70
+
+    de_cfg = cfg.model_copy(
+        update={
+            "year": 2032,
+            "de_pv_gw": 215.0,
+            "de_wind_onshore_gw": 105.0,
+            "de_wind_offshore_gw": 28.0,
+            "de_new_gas_gw": 11.0,
+            "nl_de_ntc_gw": 5.0,
+            "share_financial_cfd": 0.55,
+            "da_availability_factor": 0.70,
+        }
+    )
+    assert de_cfg.de_new_gas_gw == 11.0
+    assert de_cfg.nl_de_ntc_gw == 5.0
+
     # Negative values must be rejected
     with pytest.raises(ValidationError):
         MarketScenarioConfig(
@@ -247,6 +268,26 @@ def test_weather_generator_wind_onshore_offshore_split() -> None:
     dunkel_slice = df.iloc[14 * 96 : 21 * 96]
     assert (dunkel_slice[WeatherColumns.NL_WIND_ONSHORE_CF] <= 0.04).all()
     assert (dunkel_slice[WeatherColumns.NL_WIND_OFFSHORE_CF] <= 0.04).all()
+
+    # German (DE_LU) optional columns are generated and calibrated
+    for col in [
+        WeatherColumns.DE_LOAD_GW,
+        WeatherColumns.DE_PV_CF,
+        WeatherColumns.DE_WIND_ONSHORE_CF,
+        WeatherColumns.DE_WIND_OFFSHORE_CF,
+    ]:
+        assert col in df.columns
+        assert df[col].isna().sum() == 0
+
+    de_pv_flh = float(df[WeatherColumns.DE_PV_CF].sum() * DT_HOURS)
+    de_on_flh = float(df[WeatherColumns.DE_WIND_ONSHORE_CF].sum() * DT_HOURS)
+    de_off_flh = float(df[WeatherColumns.DE_WIND_OFFSHORE_CF].sum() * DT_HOURS)
+    assert 800.0 <= de_pv_flh <= 1200.0
+    assert 1600.0 <= de_on_flh <= 2500.0
+    assert 3500.0 <= de_off_flh <= 4500.0
+    assert 40.0 <= float(df[WeatherColumns.DE_LOAD_GW].mean()) <= 70.0
+    assert (dunkel_slice[WeatherColumns.DE_WIND_ONSHORE_CF] <= 0.05).all()
+    assert (dunkel_slice[WeatherColumns.DE_WIND_OFFSHORE_CF] <= 0.05).all()
 
 
 def test_market_output_frame_validator() -> None:

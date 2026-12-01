@@ -270,11 +270,32 @@ def generate_synthetic_weather_profile(
     nl_wind_cf = np.clip(0.35 * nl_wind_onshore_cf + 0.65 * nl_wind_offshore_cf, 0.0, 1.0)
     nl_wind_cf[dunkelflaute_mask] = np.clip(nl_wind_cf[dunkelflaute_mask], 0.0, 0.04)
 
-    # German wind factor is correlated with NW-European synoptic systems (smooth AR(1) offset)
-    de_meso = 0.75 * _ar1_process(rng, num_steps, phi=0.97)
-    de_wind_speed = 1.15 * wind_spatial + 0.9 + de_meso
-    de_wind_cf = _turbine_power_curve(np.maximum(0.1, de_wind_speed))
+    # German (DE_LU) onshore & offshore wind profiles (correlated with NW-European synoptic systems)
+    de_onshore_meso = 0.80 * _ar1_process(rng, num_steps, phi=0.97)
+    v_de_onshore = np.maximum(0.1, 1.07 * wind_spatial + 0.15 + de_onshore_meso)
+    de_wind_onshore_cf = _turbine_power_curve(v_de_onshore)
+    de_wind_onshore_cf[dunkelflaute_mask] = np.clip(de_wind_onshore_cf[dunkelflaute_mask], 0.0, 0.05)
+
+    de_offshore_meso = 0.70 * _ar1_process(rng, num_steps, phi=0.97)
+    v_de_offshore = np.maximum(0.1, 1.24 * wind_spatial + 1.30 + de_offshore_meso)
+    de_wind_offshore_cf = _turbine_power_curve(v_de_offshore)
+    de_wind_offshore_cf[dunkelflaute_mask] = np.clip(de_wind_offshore_cf[dunkelflaute_mask], 0.0, 0.05)
+
+    # Combined German wind CF (~85% onshore + 15% offshore mix)
+    de_wind_cf = np.clip(0.85 * de_wind_onshore_cf + 0.15 * de_wind_offshore_cf, 0.0, 1.0)
     de_wind_cf[dunkelflaute_mask] = np.clip(de_wind_cf[dunkelflaute_mask], 0.0, 0.05)
+
+    # German (DE_LU) solar PV CF (~50.5 deg N, 10.5 deg E -> ~20 min earlier solar peak, ~1,000 FLH)
+    _, clear_sky_ghi_de = _calculate_solar_position(day_of_year, minute_of_day, lat_deg=50.5, lon_deg=10.5)
+    de_cloud_offset = 0.18 * _ar1_process(rng, num_steps, phi=0.96)
+    de_clearness = np.clip(clearness_index + de_cloud_offset, 0.08, 0.98)
+    de_ghi_w_m2 = np.maximum(0.0, clear_sky_ghi_de * de_clearness)
+    de_ghi_w_m2[dunkelflaute_mask] = np.minimum(de_ghi_w_m2[dunkelflaute_mask] * 0.12, 35.0)
+    de_ghi_w_m2[sunny_week_mask] = clear_sky_ghi_de[sunny_week_mask] * 0.93
+    de_cell_temp = temp_out_c + 0.03 * de_ghi_w_m2
+    de_temp_derate = 1.0 - 0.004 * np.maximum(0.0, de_cell_temp - 25.0)
+    de_pv_cf = np.clip((de_ghi_w_m2 / 1000.0) * de_temp_derate, 0.0, 1.0)
+    de_pv_cf[de_ghi_w_m2 == 0.0] = 0.0
 
     # 8. Dutch National Grid Load Profile [GW]
     # Base load components for Netherlands (~13.5 GW annual average):
@@ -304,6 +325,15 @@ def generate_synthetic_weather_profile(
     # In Dunkelflaute: cold + dark drives high demand (17 - 21 GW)
     nl_load_gw[dunkelflaute_mask] = np.maximum(nl_load_gw[dunkelflaute_mask], 18.5 + 2.0 * np.sin(quarter_of_day[dunkelflaute_mask] / 15.0))
 
+    # 9. German (DE_LU) National Grid Load Profile [GW] (~58 GW average, ~510 TWh/yr, winter peak ~76-82 GW)
+    de_base_annual_load_gw = 51.0
+    de_heating_demand_gw = 1.05 * np.maximum(0.0, 15.0 - temp_out_c)
+    de_load_gw = (de_base_annual_load_gw * weekly_factor * diurnal_load_factor) + de_heating_demand_gw
+    de_load_gw[dunkelflaute_mask] = np.maximum(
+        de_load_gw[dunkelflaute_mask],
+        74.0 + 6.0 * np.sin(2.0 * np.pi * (quarter_of_day[dunkelflaute_mask] - 24) / 96.0),
+    )
+
     # Assemble and validate DataFrame
     df = pd.DataFrame(
         {
@@ -316,7 +346,11 @@ def generate_synthetic_weather_profile(
             WeatherColumns.NL_WIND_CF: np.round(nl_wind_cf, 4),
             WeatherColumns.NL_WIND_ONSHORE_CF: np.round(nl_wind_onshore_cf, 4),
             WeatherColumns.NL_WIND_OFFSHORE_CF: np.round(nl_wind_offshore_cf, 4),
+            WeatherColumns.DE_LOAD_GW: np.round(de_load_gw, 3),
+            WeatherColumns.DE_PV_CF: np.round(de_pv_cf, 4),
             WeatherColumns.DE_WIND_CF: np.round(de_wind_cf, 4),
+            WeatherColumns.DE_WIND_ONSHORE_CF: np.round(de_wind_onshore_cf, 4),
+            WeatherColumns.DE_WIND_OFFSHORE_CF: np.round(de_wind_offshore_cf, 4),
         }
     )
 
@@ -394,7 +428,11 @@ def load_knmi_entsoe_csv(
             WeatherColumns.NL_WIND_CF: synthetic_ref[WeatherColumns.NL_WIND_CF].values,
             WeatherColumns.NL_WIND_ONSHORE_CF: synthetic_ref[WeatherColumns.NL_WIND_ONSHORE_CF].values,
             WeatherColumns.NL_WIND_OFFSHORE_CF: synthetic_ref[WeatherColumns.NL_WIND_OFFSHORE_CF].values,
+            WeatherColumns.DE_LOAD_GW: synthetic_ref[WeatherColumns.DE_LOAD_GW].values,
+            WeatherColumns.DE_PV_CF: synthetic_ref[WeatherColumns.DE_PV_CF].values,
             WeatherColumns.DE_WIND_CF: synthetic_ref[WeatherColumns.DE_WIND_CF].values,
+            WeatherColumns.DE_WIND_ONSHORE_CF: synthetic_ref[WeatherColumns.DE_WIND_ONSHORE_CF].values,
+            WeatherColumns.DE_WIND_OFFSHORE_CF: synthetic_ref[WeatherColumns.DE_WIND_OFFSHORE_CF].values,
         }
     )
 

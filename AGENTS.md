@@ -18,8 +18,9 @@ Alle modules moeten strikt de volgende tekenconventies en SI/energie-eenheden aa
 | **EV-lader (`ev_charge_kw`)** | Laden ($\ge 0$) | Niet van toepassing (unidirectioneel) | Altijd $\ge 0$ |
 | **Elektrolyser (`electrolyzer_load_gw`)** | Elektrische afname ($\ge 0$, verhoogt $L_{\text{eff}}$) | Niet van toepassing (unidirectioneel) | Altijd $\ge 0$; draait tot $P_{\text{WTP}}$ |
 | **PV-opwek (`pv_gen_kw`, `pv_curtail_kw`)** | Opwek / curtailment ($\ge 0$) | Niet van toepassing | Netto PV = `pv_gen_kw - pv_curtail_kw` |
-| **Kernenergie (`nuclear_gen_gw`)** | Must-run basislastopwek ($\ge 0$) | Niet van toepassing | Afgetrokken in ruwe restvraag |
-| **Residual Load (`residual_load_gw`)** | Tekort (conventionele opwek / import nodig) | Overschot aan hernieuwbare/nucleaire opwek | $L_{\text{res}} = L_{\text{NL}} - (P_{\text{PV}} + P_{\text{wind}} + P_{\text{DE,wind}} + P_{\text{nuc}})$ |
+| **Kernenergie (`nuclear_gen_gw`)** | Must-run basislastopwek ($\ge 0$) | Niet van toepassing | Afgetrokken in ruwe restvraag (incl. evt. onderhoudsstop / modulatie) |
+| **NL–DE Interconnector (`nl_de_flow_gw`)** | Export NL $\to$ DE (verhoogt effectieve restvraag NL) | Import DE $\to$ NL (verlaagt effectieve restvraag NL) | Begrensd door `[-nl_de_ntc_gw, +nl_de_ntc_gw]` (default `±4.5 GW`) |
+| **Residual Load (`residual_load_gw`)** | Tekort (conventionele opwek / import nodig) | Overschot aan hernieuwbare/nucleaire opwek | $L_{\text{res,NL}} = L_{\text{NL}} - (P_{\text{PV}} + P_{\text{wind}} + P_{\text{nuc}})$; in 2-knoops modus gekoppeld met $L_{\text{res,DE}}$ via $F_t$ |
 | **EPEX-prijs (`epex_*_eur_mwh`)** | Positieve marktprijs | Negatieve marktprijs (overschot) | Kan negatief worden bij hoge PV/wind/kern |
 | **Exportvergoeding** | Opbrengst voor consument | Kosten voor consument (bijv. negatieve EPEX of hoge terugleverkosten) | Post-2027 zonder saldering |
 
