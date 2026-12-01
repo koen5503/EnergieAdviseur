@@ -13,6 +13,14 @@ Features:
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
+
+# Ensure repository root is importable when launched via `streamlit run app/dashboard.py`
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
