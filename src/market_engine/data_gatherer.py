@@ -539,18 +539,28 @@ class EntsoeClient:
         df = df[~df.index.duplicated(keep="last")].sort_index()
         return df[(df.index >= start_utc) & (df.index < end_utc)]
 
-    def _request_with_retry(self, params: dict[str, str], max_retries: int = 3) -> str:
+    def _request_with_retry(self, params: dict[str, str], max_retries: int = 5) -> str:
+        last_err: Optional[str] = None
         for attempt in range(max_retries):
-            resp = self.session.get(ENTSOE_BASE_URL, params=params, timeout=60)
+            try:
+                resp = self.session.get(ENTSOE_BASE_URL, params=params, timeout=60)
+            except requests.RequestException as exc:
+                last_err = f"netwerk-/timeout-fout ({exc})"
+                if attempt < max_retries - 1:
+                    time.sleep(2.0 * (2 ** attempt))
+                    continue
+                raise DataGatherError(f"ENTSO-E API {last_err}") from exc
+
             if resp.status_code == 200:
                 return resp.text
             if resp.status_code in (401, 403):
                 raise DataGatherError("ENTSO-E authenticatie mislukt (401/403). Controleer ENTSOE_API_KEY.")
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+            # Retry on 429 and any 5xx (including ENTSO-E gateway timeout 599)
+            if (resp.status_code == 429 or resp.status_code >= 500) and attempt < max_retries - 1:
                 time.sleep(2.0 * (2 ** attempt))
                 continue
             raise DataGatherError(f"ENTSO-E API fout {resp.status_code}: {resp.text[:300]}")
-        raise DataGatherError("ENTSO-E API request mislukt na retries.")
+        raise DataGatherError(f"ENTSO-E API request mislukt na {max_retries} retries ({last_err}).")
 
     @staticmethod
     def parse_xml(
