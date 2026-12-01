@@ -420,6 +420,7 @@ class EntsoeClient:
         self,
         start: Union[str, datetime, pd.Timestamp],
         end: Union[str, datetime, pd.Timestamp],
+        progress_callback: Optional[Callable[[str], None]] = None,
     ) -> pd.Series:
         """Fetches German (DE_LU) Actual Total Load [GW] at 15-minute resolution (UTC index)."""
         params = {
@@ -427,7 +428,15 @@ class EntsoeClient:
             "processType": "A16",
             "outBiddingZone_Domain": ENTSOE_DE_LU_DOMAIN,
         }
-        df = self._fetch_paginated(params, start, end, value_tag="quantity", column_name="de_load_mw")
+        df = self._fetch_paginated(
+            params,
+            start,
+            end,
+            value_tag="quantity",
+            column_name="de_load_mw",
+            progress_callback=progress_callback,
+            label="DE_LU Load (A65)",
+        )
         if df.empty:
             return pd.Series(dtype=float, name="de_load_gw")
         return (df.iloc[:, 0] / 1000.0).rename("de_load_gw")
@@ -437,6 +446,7 @@ class EntsoeClient:
         start: Union[str, datetime, pd.Timestamp],
         end: Union[str, datetime, pd.Timestamp],
         include_nuclear: bool = False,
+        progress_callback: Optional[Callable[[str], None]] = None,
     ) -> pd.DataFrame:
         """Fetches German (DE_LU) generation by PSR type [GW] (UTC index).
 
@@ -446,16 +456,16 @@ class EntsoeClient:
         - ``B18``: Wind Offshore (``de_wind_offshore_gw``)
         - ``B14``: Nuclear (``de_nuclear_gw``, optional; empty/missing from 2024+ handled as 0.0)
         """
-        psr_map: list[tuple[str, str]] = [
-            ("B16", "de_pv_gw"),
-            ("B19", "de_wind_onshore_gw"),
-            ("B18", "de_wind_offshore_gw"),
+        psr_map: list[tuple[str, str, str]] = [
+            ("B16", "de_pv_gw", "DE_LU Solar (B16)"),
+            ("B19", "de_wind_onshore_gw", "DE_LU Wind Onshore (B19)"),
+            ("B18", "de_wind_offshore_gw", "DE_LU Wind Offshore (B18)"),
         ]
         if include_nuclear:
-            psr_map.append(("B14", "de_nuclear_gw"))
+            psr_map.append(("B14", "de_nuclear_gw", "DE_LU Nuclear (B14)"))
 
         series_dict: dict[str, pd.Series] = {}
-        for psr_type, col_name in psr_map:
+        for psr_type, col_name, label in psr_map:
             params = {
                 "documentType": "A75",
                 "processType": "A16",
@@ -471,6 +481,8 @@ class EntsoeClient:
                     column_name=col_name,
                     required_ts_tag="inBiddingZone_Domain.mRID",
                     agg_func="sum",
+                    progress_callback=progress_callback,
+                    label=label,
                 )
             except DataGatherError:
                 if psr_type == "B14":
@@ -485,16 +497,16 @@ class EntsoeClient:
 
         non_empty = [s for s in series_dict.values() if not s.empty]
         if not non_empty:
-            cols = [c for _, c in psr_map]
+            cols = [c for _, c, _ in psr_map]
             return pd.DataFrame(columns=cols)
 
         out = pd.concat(non_empty, axis=1, sort=True)
-        for _, col_name in psr_map:
+        for _, col_name, _ in psr_map:
             if col_name not in out.columns:
                 out[col_name] = 0.0
             else:
                 out[col_name] = out[col_name].fillna(0.0).clip(lower=0.0)
-        return out[[c for _, c in psr_map]]
+        return out[[c for _, c, _ in psr_map]]
 
     def _fetch_paginated(
         self,
@@ -505,23 +517,42 @@ class EntsoeClient:
         column_name: str,
         required_ts_tag: Optional[str] = None,
         agg_func: str = "first",
+        chunk_months: int = 3,
+        progress_callback: Optional[Callable[[str], None]] = None,
+        label: Optional[str] = None,
     ) -> pd.DataFrame:
         start_utc = _to_utc_timestamp(start)
         end_utc = _to_utc_timestamp(end)
 
-        chunks: list[pd.DataFrame] = []
+        # Pre-build chunk boundaries so progress_callback can report exact block i/N
+        windows: list[tuple[pd.Timestamp, pd.Timestamp]] = []
         cur = start_utc
         while cur < end_utc:
-            nxt = min(cur + pd.DateOffset(months=1), end_utc)
+            nxt = min(cur + pd.DateOffset(months=chunk_months), end_utc)
+            windows.append((cur, nxt))
+            cur = nxt
+
+        chunks: list[pd.DataFrame] = []
+        tag = label or column_name
+        total = len(windows)
+        for idx, (w_start, w_end) in enumerate(windows, start=1):
+            if progress_callback:
+                progress_callback(
+                    f"ENTSO-E {tag}: blok {idx}/{total} ({w_start.strftime('%Y-%m-%d')} → {w_end.strftime('%Y-%m-%d')})..."
+                )
             params = dict(base_params)
             params.update(
                 {
                     "securityToken": self.api_key,
-                    "periodStart": cur.strftime("%Y%m%d%H%M"),
-                    "periodEnd": nxt.strftime("%Y%m%d%H%M"),
+                    "periodStart": w_start.strftime("%Y%m%d%H%M"),
+                    "periodEnd": w_end.strftime("%Y%m%d%H%M"),
                 }
             )
-            xml_text = self._request_with_retry(params)
+            xml_text = self._request_with_retry(
+                params,
+                progress_callback=progress_callback,
+                label=f"{tag} ({w_start.strftime('%Y-%m')})",
+            )
             chunk_df = self.parse_xml(
                 xml_text,
                 value_tag=value_tag,
@@ -531,7 +562,6 @@ class EntsoeClient:
             )
             if not chunk_df.empty:
                 chunks.append(chunk_df)
-            cur = nxt
 
         if not chunks:
             return pd.DataFrame()
@@ -539,15 +569,24 @@ class EntsoeClient:
         df = df[~df.index.duplicated(keep="last")].sort_index()
         return df[(df.index >= start_utc) & (df.index < end_utc)]
 
-    def _request_with_retry(self, params: dict[str, str], max_retries: int = 5) -> str:
+    def _request_with_retry(
+        self,
+        params: dict[str, str],
+        max_retries: int = 4,
+        progress_callback: Optional[Callable[[str], None]] = None,
+        label: str = "ENTSO-E",
+    ) -> str:
         last_err: Optional[str] = None
         for attempt in range(max_retries):
             try:
-                resp = self.session.get(ENTSOE_BASE_URL, params=params, timeout=60)
+                resp = self.session.get(ENTSOE_BASE_URL, params=params, timeout=30)
             except requests.RequestException as exc:
                 last_err = f"netwerk-/timeout-fout ({exc})"
                 if attempt < max_retries - 1:
-                    time.sleep(2.0 * (2 ** attempt))
+                    wait_s = 1.5 * (2 ** attempt)
+                    if progress_callback:
+                        progress_callback(f"⚠️ ENTSO-E {label}: timeout, retry {attempt + 2}/{max_retries} over {wait_s:.0f}s...")
+                    time.sleep(wait_s)
                     continue
                 raise DataGatherError(f"ENTSO-E API {last_err}") from exc
 
@@ -557,7 +596,10 @@ class EntsoeClient:
                 raise DataGatherError("ENTSO-E authenticatie mislukt (401/403). Controleer ENTSOE_API_KEY.")
             # Retry on 429 and any 5xx (including ENTSO-E gateway timeout 599)
             if (resp.status_code == 429 or resp.status_code >= 500) and attempt < max_retries - 1:
-                time.sleep(2.0 * (2 ** attempt))
+                wait_s = 1.5 * (2 ** attempt)
+                if progress_callback:
+                    progress_callback(f"⚠️ ENTSO-E {label}: HTTP {resp.status_code}, retry {attempt + 2}/{max_retries} over {wait_s:.0f}s...")
+                time.sleep(wait_s)
                 continue
             raise DataGatherError(f"ENTSO-E API fout {resp.status_code}: {resp.text[:300]}")
         raise DataGatherError(f"ENTSO-E API request mislukt na {max_retries} retries ({last_err}).")
@@ -944,12 +986,10 @@ def enrich_csv_with_de_lu(
     end_utc = ts_utc.max() + pd.Timedelta(minutes=15)
 
     client = entsoe_client or EntsoeClient(api_key=entsoe_api_key)
-    if progress_callback:
-        progress_callback("ENTSO-E: ophalen DE_LU Actual Total Load (A65)...")
-    de_load = client.fetch_de_actual_load_gw(start_utc, end_utc)
-    if progress_callback:
-        progress_callback("ENTSO-E: ophalen DE_LU Solar / Wind Onshore / Wind Offshore (A75)...")
-    de_gen = client.fetch_de_generation_by_type_gw(start_utc, end_utc, include_nuclear=False)
+    de_load = client.fetch_de_actual_load_gw(start_utc, end_utc, progress_callback=progress_callback)
+    de_gen = client.fetch_de_generation_by_type_gw(
+        start_utc, end_utc, include_nuclear=False, progress_callback=progress_callback
+    )
 
     de_load_15 = _to_15min_series(de_load, ts_utc, method="time", max_gap_steps=8).ffill().bfill()
     de_pv_15 = (
@@ -1015,13 +1055,15 @@ def gather_and_groom_calibration_data(
         if progress_callback:
             progress_callback("ENTSO-E: ophalen DE_LU Load (A65) + Solar/Wind (A75 B16/B18/B19)...")
         try:
-            de_gen = entsoe.fetch_de_generation_by_type_gw(start, end, include_nuclear=False)
+            de_gen = entsoe.fetch_de_generation_by_type_gw(
+                start, end, include_nuclear=False, progress_callback=progress_callback
+            )
             if not de_gen.empty:
                 de_pv = de_gen["de_pv_gw"]
                 de_won = de_gen["de_wind_onshore_gw"]
                 de_woff = de_gen["de_wind_offshore_gw"]
                 de_wind = (de_won + de_woff).rename("de_wind_gw")
-            de_load = entsoe.fetch_de_actual_load_gw(start, end)
+            de_load = entsoe.fetch_de_actual_load_gw(start, end, progress_callback=progress_callback)
         except DataGatherError:
             de_wind = None
             de_load = None
