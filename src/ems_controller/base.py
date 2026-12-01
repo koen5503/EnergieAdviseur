@@ -226,13 +226,30 @@ class BaseEMS(ABC):
                 perfect_foresight=perfect_foresight,
             )
 
-            next_state: HouseState = getattr(twin, "step")(
-                action=action,
-                temp_out_c=float(temp_all[idx]),
-                ghi_w_m2=float(ghi_all[idx]),
-                base_load_kw=float(base_all[idx]),
-                ev_connected=bool(ev_conn_all[idx]),
-            )
+            step_fn = getattr(twin, "step")
+            # Support both HouseDigitalTwin.step(action=..., temp_out_c=..., ...)
+            # and WP2 HouseTwin.step(state=..., action=..., weather_row=..., ...)
+            if hasattr(twin, "_step_core") and not hasattr(twin, "_twin"):
+                weather_row = {
+                    WeatherColumns.TIMESTAMP: ts_all[idx],
+                    WeatherColumns.TEMP_OUT_C: float(temp_all[idx]),
+                    WeatherColumns.GHI_W_M2: float(ghi_all[idx]),
+                }
+                next_state: HouseState = step_fn(
+                    state=state,
+                    action=action,
+                    weather_row=weather_row,
+                    base_load_kw=float(base_all[idx]),
+                    ev_connected=bool(ev_conn_all[idx]),
+                )
+            else:
+                next_state = step_fn(
+                    action=action,
+                    temp_out_c=float(temp_all[idx]),
+                    ghi_w_m2=float(ghi_all[idx]),
+                    base_load_kw=float(base_all[idx]),
+                    ev_connected=bool(ev_conn_all[idx]),
+                )
 
             # Realized step cost evaluated strictly on epex_actual_eur_mwh
             imp_price = self.tariff_config.calculate_import_price_eur_kwh(float(epex_actual_all[idx]))
@@ -255,6 +272,8 @@ class BaseEMS(ABC):
                     "pv_curtail_kw": action.pv_curtail_kw,
                     "pv_gen_kw": next_state.pv_gen_kw,
                     "base_load_kw": next_state.base_load_kw,
+                    "backup_heat_kw": next_state.backup_heat_kw,
+                    "fuse_clamped": next_state.fuse_clamped,
                     "grid_import_kw": next_state.grid_import_kw,
                     "grid_export_kw": next_state.grid_export_kw,
                     "net_grid_kw": next_state.net_grid_kw,

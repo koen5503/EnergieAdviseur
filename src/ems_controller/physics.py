@@ -29,11 +29,13 @@ BATTERY_DISCHARGE_EFF: float = 0.95
 EV_CHARGE_EFF: float = 0.92
 INTERNAL_HEAT_GAIN_KW: float = 0.2
 
-# COP curve parameters (Carnot-calibrated to match WP2 ~2.8 at 0 C / 35 C supply)
+# COP curve parameters (aligned with WP2 src/house_twin/physics.py)
 COP_MIN: float = 1.5
 COP_MAX: float = 5.5
-CARNOT_EFFICIENCY_FACTOR: float = 0.39
-HX_PINCH_K: float = 8.0
+CARNOT_EFFICIENCY_FACTOR: float = 0.45
+CONDENSER_PINCH_K: float = 5.0
+EVAPORATOR_PINCH_K: float = 5.0
+HX_PINCH_K: float = CONDENSER_PINCH_K + EVAPORATOR_PINCH_K
 
 # Default EV commuter schedule aligned with WP2
 DEFAULT_EV_TARGET_SOC: float = 0.80
@@ -49,15 +51,20 @@ def compute_cop(
 ) -> float:
     """Computes air-to-water heat pump COP as a function of ambient & supply temperature.
 
-    Uses a Carnot-calibrated curve that accounts for temperature lift
-    ``supply_temp_c - temp_out_c`` so low-temperature floor heating (35 C)
-    achieves higher COP than high-temperature radiators (55 C).
+    Matches WP2 ``calculate_heat_pump_cop``: Carnot-based lift with condenser/evaporator
+    pinch temperatures and frost/defrost derating below 2.0 C.
     """
     _ = hp_type  # Physical heat pump cycle follows the same lift physics; hybrid differs in backup boiler
-    t_supply_k = float(supply_temp_c) + 273.15
-    delta_t_k = max(10.0, float(supply_temp_c) - float(temp_out_c) + HX_PINCH_K)
-    cop = CARNOT_EFFICIENCY_FACTOR * (t_supply_k / delta_t_k)
-    return float(max(COP_MIN, min(COP_MAX, cop)))
+    t_cond_k = float(supply_temp_c) + CONDENSER_PINCH_K + 273.15
+    t_evap_k = float(temp_out_c) - EVAPORATOR_PINCH_K + 273.15
+    delta_t_k = max(10.0, t_cond_k - t_evap_k)
+    cop_carnot = CARNOT_EFFICIENCY_FACTOR * (t_cond_k / delta_t_k)
+    if temp_out_c < 2.0:
+        frost_frac = min(1.0, max(0.0, (2.0 - float(temp_out_c)) / 7.0))
+        defrost_factor = 1.0 - 0.08 * frost_frac
+    else:
+        defrost_factor = 1.0
+    return float(max(COP_MIN, min(COP_MAX, cop_carnot * defrost_factor)))
 
 
 def compute_cop_array(
@@ -68,10 +75,13 @@ def compute_cop_array(
     """Vectorized version of :func:`compute_cop` over a temperature horizon array."""
     _ = hp_type
     temp_arr = np.asarray(temp_out_c, dtype=float)
-    t_supply_k = float(supply_temp_c) + 273.15
-    delta_t_k = np.maximum(10.0, float(supply_temp_c) - temp_arr + HX_PINCH_K)
-    cop = CARNOT_EFFICIENCY_FACTOR * (t_supply_k / delta_t_k)
-    return np.clip(cop, COP_MIN, COP_MAX)
+    t_cond_k = float(supply_temp_c) + CONDENSER_PINCH_K + 273.15
+    t_evap_k = temp_arr - EVAPORATOR_PINCH_K + 273.15
+    delta_t_k = np.maximum(10.0, t_cond_k - t_evap_k)
+    cop_carnot = CARNOT_EFFICIENCY_FACTOR * (t_cond_k / delta_t_k)
+    frost_frac = np.clip((2.0 - temp_arr) / 7.0, 0.0, 1.0)
+    defrost_factor = np.where(temp_arr < 2.0, 1.0 - 0.08 * frost_frac, 1.0)
+    return np.clip(cop_carnot * defrost_factor, COP_MIN, COP_MAX)
 
 
 def hp_max_electrical_kw(house_config: HouseConfig, temp_out_c: float) -> float:
@@ -113,10 +123,13 @@ def discretize_2r2c(
         ],
         dtype=float,
     )
+    # Heat distribution split aligned with WP2 src/house_twin/physics.py:
+    # Floor heating (<= 40 C) injects 50% into structural mass; radiators 85% convective air.
+    f_hp_air = 0.50 if house_config.supply_temp_c <= 40.0 else 0.85
     b_c = np.array(
         [
-            [1.0 / (c_air * r_th), 1.0 / c_air],
-            [0.0, 0.0],
+            [1.0 / (c_air * r_th), f_hp_air / c_air],
+            [0.0, (1.0 - f_hp_air) / c_mass],
         ],
         dtype=float,
     )

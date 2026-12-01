@@ -1,9 +1,9 @@
 """Simulation runner, Dutch dwelling archetypes, and 2026-2050 market presets (WP4).
 
-Provides clean integration with WP1 (`MarketEngine` with 2025 calibrated-params
-try/except fallback), WP2 (`HouseDigitalTwin`), and WP3 (`EMSController`), plus a
-fast vectorized/compiled-loop 2R2C+assets runner for interactive Streamlit updates
-and multi-scenario stress tests.
+Integrates WP1 (`MarketEngine` with 2025 calibrated parameters & demand model),
+WP2 (`HouseTwin` & 3 official Dutch archetypes), and WP3 (`RuleBasedEMS` & `MpcEMS`),
+plus a fast physically consistent 2R2C+assets runner for interactive 35,040-step
+Streamlit updates and multi-scenario stress tests.
 """
 
 from __future__ import annotations
@@ -22,6 +22,26 @@ from src.analytics.tariffs import (
     TariffCalculator,
     estimate_consumer_gas_price_eur_m3,
 )
+from src.ems_controller import EMSConfig, MpcConfig, MpcEMS, RuleBasedEMS
+from src.house_twin import (
+    HouseTwin,
+    create_1970s_corner_house,
+    create_1990s_terraced_house,
+    create_nom_newbuild_house,
+)
+from src.market_engine import (
+    MarketEngine,
+    build_demand_config_for_year,
+    load_calibrated_params,
+)
+from src.shared.contracts import (
+    DT_HOURS,
+    HouseConfig,
+    MarketOutputColumns,
+    MarketScenarioConfig,
+    TariffConfig,
+    WeatherColumns,
+)
 
 
 @dataclass(frozen=True)
@@ -37,17 +57,6 @@ class SimulationAssumptions:
     boiler_efficiency: float = DEFAULT_BOILER_EFFICIENCY  # Condensing gas boiler efficiency [-]
     gas_energy_tax_eur_m3: float = DEFAULT_GAS_ENERGY_TAX_EUR_M3  # Dutch gas tax excl. VAT [EUR/m^3]
     gas_supplier_markup_eur_m3: float = DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3  # Gas markup excl. VAT [EUR/m^3]
-from src.ems_controller.controller import EMSController
-from src.house_twin.twin import HouseDigitalTwin
-from src.market_engine.engine import MarketEngine
-from src.shared.contracts import (
-    DT_HOURS,
-    HouseConfig,
-    MarketOutputColumns,
-    MarketScenarioConfig,
-    TariffConfig,
-    WeatherColumns,
-)
 
 # ---------------------------------------------------------------------------
 # Official 2026 / 2030 / 2032 / 2050 Market Scenario Presets (docs/architecture.md)
@@ -137,63 +146,12 @@ MARKET_PRESETS: dict[str, MarketScenarioConfig] = {
 
 
 # ---------------------------------------------------------------------------
-# Three Standardized Dutch Dwelling Archetypes (Projectvoorstel)
+# Three Standardized Dutch Dwelling Archetypes (single source of truth: WP2)
 # ---------------------------------------------------------------------------
 HOUSE_ARCHETYPES: dict[str, HouseConfig] = {
-    "Jaren '70 Hoekwoning": HouseConfig(
-        archetype_name="1970s_corner",
-        r_th_k_kw=1.9,
-        c_air_kwh_k=1.1,
-        c_mass_kwh_k=12.0,
-        r_air_mass_k_kw=0.75,
-        window_solar_gain_m2=3.2,
-        hp_max_th_kw=9.0,
-        hp_type="hybrid",
-        supply_temp_c=55.0,
-        pv_kwp=4.5,
-        pv_orientation="south",
-        battery_kwh=10.0,
-        battery_max_kw=3.68,
-        ev_battery_kwh=60.0,
-        ev_max_kw=11.0,
-        main_fuse_kw=17.25,
-    ),
-    "Jaren '90 Tussenwoning": HouseConfig(
-        archetype_name="1990s_terraced",
-        r_th_k_kw=3.0,
-        c_air_kwh_k=1.3,
-        c_mass_kwh_k=16.0,
-        r_air_mass_k_kw=0.85,
-        window_solar_gain_m2=2.8,
-        hp_max_th_kw=7.0,
-        hp_type="all_electric",
-        supply_temp_c=40.0,
-        pv_kwp=4.0,
-        pv_orientation="south",
-        battery_kwh=7.5,
-        battery_max_kw=3.5,
-        ev_battery_kwh=55.0,
-        ev_max_kw=11.0,
-        main_fuse_kw=17.25,
-    ),
-    "Nieuwbouw NOM": HouseConfig(
-        archetype_name="2020s_nom",
-        r_th_k_kw=5.0,
-        c_air_kwh_k=1.6,
-        c_mass_kwh_k=22.0,
-        r_air_mass_k_kw=1.0,
-        window_solar_gain_m2=2.5,
-        hp_max_th_kw=5.5,
-        hp_type="all_electric",
-        supply_temp_c=35.0,
-        pv_kwp=6.0,
-        pv_orientation="east_west",
-        battery_kwh=10.0,
-        battery_max_kw=3.68,
-        ev_battery_kwh=65.0,
-        ev_max_kw=11.0,
-        main_fuse_kw=17.25,
-    ),
+    "Jaren '70 Hoekwoning": create_1970s_corner_house(),
+    "Jaren '90 Tussenwoning": create_1990s_terraced_house(),
+    "Nieuwbouw NOM": create_nom_newbuild_house(),
 }
 
 
@@ -226,28 +184,18 @@ def make_reference_baseline_house(house_config: HouseConfig) -> HouseConfig:
 def run_market_simulation(
     scenario_config: MarketScenarioConfig,
     weather_df: pd.DataFrame,
+    use_demand_model: bool = True,
 ) -> pd.DataFrame:
-    """Runs WP1 MarketEngine using 2025 calibrated parameters when available, with stub fallback."""
-    try:
-        from src.market_engine import load_calibrated_params  # type: ignore[attr-defined]
-
-        params = load_calibrated_params(year=scenario_config.year)
-        engine = MarketEngine(config=scenario_config, params=params)  # type: ignore[call-arg]
-        return engine.simulate(weather_df)
-    except (ImportError, TypeError):
-        engine = MarketEngine(config=scenario_config)
-        df = engine.simulate(weather_df).copy()
-        # Stub fallback lacks RES curtailment & NL-DE coupling, which can produce unphysical
-        # -275 EUR/MWh prices in 2030/2050 presets. Apply the physical SDE++/CfD curtailment
-        # floor from docs/architecture.md (-35 EUR/MWh legacy -> +2 EUR/MWh full CfD).
-        price_floor = -35.0 * (1.0 - scenario_config.share_financial_cfd) + 2.0 * scenario_config.share_financial_cfd
-        df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] = df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].clip(
-            lower=round(price_floor, 2)
-        )
-        df[MarketOutputColumns.EPEX_FORECAST_EUR_MWH] = df[MarketOutputColumns.EPEX_FORECAST_EUR_MWH].clip(
-            lower=round(price_floor, 2)
-        )
-        return df
+    """Runs WP1 MarketEngine using 2025 calibrated parameters and year-projected NL demand."""
+    params = load_calibrated_params(year=scenario_config.year)
+    demand_cfg = build_demand_config_for_year(scenario_config.year) if use_demand_model else None
+    engine = MarketEngine(
+        config=scenario_config,
+        params=params,
+        demand_config=demand_cfg,
+        use_fast_bess=True,
+    )
+    return engine.simulate(weather_df)
 
 
 def _generate_base_load_and_ev_schedule(
@@ -287,6 +235,7 @@ def run_house_simulation(
     tariff_config: TariffConfig,
     ems_strategy: Literal["rule_based", "cost_optimal_mpc", "self_consumption"] = "rule_based",
     use_wp2_wp3_loop: bool = False,
+    perfect_foresight: bool = False,
     assumptions: SimulationAssumptions = SimulationAssumptions(),
 ) -> pd.DataFrame:
     """Simulates a residential dwelling at 15-minute resolution over the given weather/market frame.
@@ -304,9 +253,12 @@ def run_house_simulation(
     ems_strategy : str
         EMS dispatch mode ('rule_based', 'self_consumption', 'cost_optimal_mpc').
     use_wp2_wp3_loop : bool, default False
-        If True, invokes the step-by-step WP2 `HouseDigitalTwin` + WP3 `EMSController` loop.
+        If True, invokes the closed-loop WP2 `HouseTwin` + WP3 `RuleBasedEMS` / `MpcEMS` chain.
         If False (default), runs a fast physically consistent 2R2C + hybrid-HP + battery + EV +
         3x25A fuse-clamping solver suitable for interactive 35,040-step Streamlit updates.
+    perfect_foresight : bool, default False
+        Passed to WP3 `MpcEMS` when `use_wp2_wp3_loop=True` (`False` = Day-Ahead forecast,
+        `True` = realized EPEX perfect foresight).
     """
     n = len(weather_df)
     ts = weather_df[WeatherColumns.TIMESTAMP]
@@ -321,42 +273,33 @@ def run_house_simulation(
     )
 
     if use_wp2_wp3_loop:
-        twin = HouseDigitalTwin(house_config)
-        ems = EMSController(house_config, tariff_config, strategy=ems_strategy)
-        rows = []
-        for t in range(n):
-            action = ems.compute_action(
-                state=twin.state,
-                epex_current_eur_mwh=float(epex[t]),
-                temp_out_c=float(temp_out[t]),
-                pv_gen_forecast_kw=float(twin.state.pv_gen_kw),
+        twin = HouseTwin(house_config)
+        ems_cfg = EMSConfig(
+            t_comfort_min_c=max(18.0, assumptions.target_indoor_temp_c - 1.0),
+            t_comfort_max_c=min(24.0, assumptions.target_indoor_temp_c + 2.0),
+            t_setpoint_c=assumptions.target_indoor_temp_c,
+        )
+        if ems_strategy == "cost_optimal_mpc":
+            ems = MpcEMS(
+                house_config=house_config,
+                tariff_config=tariff_config,
+                config=ems_cfg,
+                mpc_config=MpcConfig(perfect_foresight=perfect_foresight),
             )
-            st = twin.step(
-                action=action,
-                temp_out_c=float(temp_out[t]),
-                ghi_w_m2=float(ghi[t]),
-                base_load_kw=float(base_load[t]),
-                ev_connected=bool(ev_connected[t]),
+        else:
+            ems = RuleBasedEMS(
+                house_config=house_config,
+                tariff_config=tariff_config,
+                config=ems_cfg,
             )
-            rows.append(
-                {
-                    "timestamp": ts.iloc[t],
-                    "epex_actual_eur_mwh": float(epex[t]),
-                    "t_air_c": st.t_air_c,
-                    "t_mass_c": st.t_mass_c,
-                    "battery_soc": st.battery_soc,
-                    "ev_soc": st.ev_soc,
-                    "ev_connected": st.ev_connected,
-                    "grid_import_kw": st.grid_import_kw,
-                    "grid_export_kw": st.grid_export_kw,
-                    "net_grid_kw": st.net_grid_kw,
-                    "pv_gen_kw": st.pv_gen_kw,
-                    "base_load_kw": st.base_load_kw,
-                    "backup_heat_kw": st.backup_heat_kw,
-                    "fuse_clamped": st.fuse_clamped,
-                }
-            )
-        return pd.DataFrame(rows)
+        return ems.run_horizon(
+            twin=twin,
+            weather_df=weather_df,
+            market_df=market_df,
+            base_load_series=base_load,
+            ev_connected_series=ev_connected,
+            perfect_foresight=perfect_foresight,
+        )
 
     # Fast physically consistent 2R2C + assets loop (runs 35,040 steps in ~0.08 s)
     hours = pd.to_datetime(ts).dt.hour.to_numpy() + pd.to_datetime(ts).dt.minute.to_numpy() / 60.0

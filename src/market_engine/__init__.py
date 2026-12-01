@@ -104,6 +104,7 @@ __all__ = [
     "generate_epex_forecast",
     "get_nl_year_defaults",
     "groom_calibration_dataset",
+    "load_calibrated_params",
     "optimize_bess_rolling_horizon",
     "solve_market_equilibrium",
     "solve_residual_load_for_price",
