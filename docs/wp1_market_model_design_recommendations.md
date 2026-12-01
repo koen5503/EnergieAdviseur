@@ -2,7 +2,7 @@
 
 **Repository:** `/Users/koen/sip-wp1`  
 **Branch:** `feat/wp1-market`  
-**Status:** **Ontwerp- & Roadmap-document (Fase 2)** — beschrijft voorgestelde uitbreidingen bovenop de huidige implementatie. Voor de *actuele* implementatie zie [`src/market_engine/MODEL_DESCRIPTION.md`](../src/market_engine/MODEL_DESCRIPTION.md) en [`src/market_engine/README.md`](../src/market_engine/README.md).
+**Status:** **Ontwerp- & Roadmap-document (Fase 2)** — beschrijft voorgestelde uitbreidingen bovenop de huidige implementatie. Voor de *actuele* implementatie zie [`wp1_model_description.md`](wp1_model_description.md) en [`wp1_technical_reference.md`](wp1_technical_reference.md).
   - *Reeds geïmplementeerd*: bouwrente/IDC voor kernenergie (`nuc_build_years`), 2025–2050 `price_floor_eur_mwh` traject (`-150 → 0 €/MWh`), autarkische $\text{H}_2$-koppeling voor elektrolysers, en de tweedelige solver (`⚡ Snel` vs. `🐢 Grondig / Exact`).
   - *Nog gepland (Fase 2)*: regelbare modulatie voor kernenergie, verhoging BESS-degradatie naar € 15–25/MWh, getrapte VOLL tot € 4.000/MWh, expliciete CfD- & CRM-verrekeningslaag, MGA near-optimal modus en PDC-kwantielvalidatie in `calibrated_params.json`.
 **Tijdsresolutie:** 15-minuten kwartierbasis ($N = 35.040$ stappen/jaar, `Europe/Amsterdam`)  

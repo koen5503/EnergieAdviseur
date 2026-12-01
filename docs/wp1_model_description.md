@@ -2,7 +2,7 @@
 
 Dit document geeft een beknopte maar volledige beschrijving van het **WP1 elektriciteitsmarktmodel** (`src/market_engine/`) zoals dat momenteel is geïmplementeerd op branch `feat/wp1-market` (resolutie: kwartierbasis `DT_HOURS = 0.25`, $N = 35.040$ stappen/jaar, timezone `Europe/Amsterdam`).
 
-> Zie ook [`src/market_engine/README.md`](README.md) voor de module-indeling, library-overzicht en bekende beperkingen, en [`docs/wp1_market_model_design_recommendations.md`](../../docs/wp1_market_model_design_recommendations.md) voor de geplande Fase-2 ontwerpaanbevelingen (o.a. regelbare kernenergie, CfD/CRM-verrekening en MGA).
+> Zie ook [`wp1_technical_reference.md`](wp1_technical_reference.md) voor de module-indeling, library-overzicht en bekende beperkingen, en [`wp1_market_model_design_recommendations.md`](wp1_market_model_design_recommendations.md) voor de geplande Fase-2 ontwerpaanbevelingen (o.a. regelbare kernenergie, CfD/CRM-verrekening en MGA).
 
 ---
 
@@ -20,7 +20,7 @@ WeatherDataFrame + MarketScenarioConfig (+ optioneel DemandScenarioConfig)
   └─ 6. Economie & Marktevenwicht (equilibrium) → LCOE/LCOS/LCOH, Systeemkosten, Solver
 ```
 
-Alle tekenconventies volgen strikt [`AGENTS.md`](../../AGENTS.md):
+Alle tekenconventies volgen strikt [`AGENTS.md`](../AGENTS.md):
 - `residual_load_gw`: `+` = tekort (conventionele opwek nodig), `-` = hernieuwbaar/nucleair overschot.
 - `battery_dispatch_gw`: `+` = laden (verhoogt $L_{\text{eff}}$), `-` = ontladen (verlaagt $L_{\text{eff}}$).
 - `electrolyzer_load_gw`: $\ge 0$ (unidirectioneel, verhoogt $L_{\text{eff}}$).
