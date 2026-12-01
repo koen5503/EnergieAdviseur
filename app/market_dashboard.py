@@ -2857,50 +2857,85 @@ with tab_calibrate:
             mime="text/csv",
         )
 
-        uploaded = st.file_uploader("Upload ENTSO-E / gegroomde CSV", type=["csv"])
-        if uploaded is not None:
-            b_cal, b_enr = st.columns(2)
-            if b_cal.button("🚀 Kalibreer S-curve parameters", type="primary"):
-                tmp_path: Optional[Path] = None
-                try:
+        # Detect local calibration CSVs in repo root and data/ for 1-click selection
+        local_csvs = sorted(
+            set(
+                list(Path(_REPO_ROOT).glob("calibration_*.csv"))
+                + list((Path(_REPO_ROOT) / "data").glob("*.csv"))
+            ),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        local_labels = ["— Geen (upload hieronder) —"] + [
+            str(p.relative_to(_REPO_ROOT)) for p in local_csvs
+        ]
+        chosen_local = st.selectbox(
+            "Kies bestaande lokale kalibratie-CSV (of upload hieronder)",
+            options=local_labels,
+            index=1 if local_csvs else 0,
+            key="cal_local_csv_select",
+        )
+        selected_local_path: Optional[Path] = (
+            Path(_REPO_ROOT) / chosen_local if chosen_local != local_labels[0] else None
+        )
+
+        uploaded = st.file_uploader("Of upload een andere ENTSO-E / gegroomde CSV", type=["csv"])
+        has_csv_source = uploaded is not None or selected_local_path is not None
+
+        b_cal, b_enr = st.columns(2)
+        if b_cal.button("🚀 Kalibreer S-curve parameters", type="primary", disabled=not has_csv_source):
+            tmp_path: Optional[Path] = None
+            try:
+                if uploaded is not None:
                     with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp:
                         tmp.write(uploaded.getvalue())
                         tmp_path = Path(tmp.name)
                     _run_calibration_on_csv(tmp_path)
-                except Exception as exc:
-                    st.error(f"Kalibratie mislukt: {exc}")
-                finally:
-                    if tmp_path is not None and tmp_path.exists():
-                        tmp_path.unlink()
+                elif selected_local_path is not None:
+                    _run_calibration_on_csv(selected_local_path)
+            except Exception as exc:
+                st.error(f"Kalibratie mislukt: {exc}")
+            finally:
+                if tmp_path is not None and tmp_path.exists():
+                    tmp_path.unlink()
 
-            if b_enr.button("🇩🇪 Verrijk CSV met DE_LU (ENTSO-E) & kalibreer 2-knoops"):
-                entsoe_key_env = os.environ.get("ENTSOE_API_KEY", "").strip()
-                if not entsoe_key_env:
-                    st.error("ENTSOE_API_KEY ontbreekt in .env / environment.")
-                else:
-                    status_enr = st.empty()
-                    tmp_path = None
-                    try:
+        if b_enr.button("🇩🇪 Verrijk CSV met DE_LU (ENTSO-E) & kalibreer 2-knoops", disabled=not has_csv_source):
+            entsoe_key_env = os.environ.get("ENTSOE_API_KEY", "").strip()
+            if not entsoe_key_env:
+                st.error("ENTSOE_API_KEY ontbreekt in .env / environment.")
+            else:
+                status_enr = st.empty()
+                tmp_path = None
+                try:
+                    if uploaded is not None:
                         with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp:
                             tmp.write(uploaded.getvalue())
                             tmp_path = Path(tmp.name)
-                        out_enriched = Path(_REPO_ROOT) / "data" / f"de_lu_{uploaded.name}"
-                        out_enriched.parent.mkdir(parents=True, exist_ok=True)
-                        enrich_csv_with_de_lu(
-                            tmp_path,
-                            output_csv=out_enriched,
-                            entsoe_api_key=entsoe_key_env,
-                            progress_callback=lambda msg: status_enr.info(msg),
-                        )
-                        status_enr.empty()
-                        st.session_state["last_groomed_csv"] = str(out_enriched)
-                        _run_calibration_on_csv(out_enriched)
-                    except Exception as exc:
-                        status_enr.empty()
-                        st.error(f"DE_LU verrijking mislukt: {exc}")
-                    finally:
-                        if tmp_path is not None and tmp_path.exists():
-                            tmp_path.unlink()
+                        src_path = tmp_path
+                        out_name = uploaded.name
+                    else:
+                        assert selected_local_path is not None
+                        src_path = selected_local_path
+                        out_name = selected_local_path.name
+                    out_enriched = Path(_REPO_ROOT) / "data" / (
+                        out_name if out_name.startswith("de_lu_") else f"de_lu_{out_name}"
+                    )
+                    out_enriched.parent.mkdir(parents=True, exist_ok=True)
+                    enrich_csv_with_de_lu(
+                        src_path,
+                        output_csv=out_enriched,
+                        entsoe_api_key=entsoe_key_env,
+                        progress_callback=lambda msg: status_enr.info(msg),
+                    )
+                    status_enr.empty()
+                    st.session_state["last_groomed_csv"] = str(out_enriched)
+                    _run_calibration_on_csv(out_enriched)
+                except Exception as exc:
+                    status_enr.empty()
+                    st.error(f"DE_LU verrijking mislukt: {exc}")
+                finally:
+                    if tmp_path is not None and tmp_path.exists():
+                        tmp_path.unlink()
 
     if st.session_state["calibration_meta"] is not None and st.session_state["calibrated_params_json"] is not None:
         meta = st.session_state["calibration_meta"]
