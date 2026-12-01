@@ -2,18 +2,22 @@
 
 Technische beschrijving van het parametrische hybride elektriciteitsmarktmodel op kwartierbasis (`DT_HOURS = 0.25`, 35.040 kwartieren/jaar, timezone `Europe/Amsterdam`) voor het TU/e SET Digital Twin & Kwartier-Simulator project.
 
+> Voor een complete, aaneengesloten beschrijving van alle vergelijkingen, het vraagmodel, de LCOE/IDC-berekening en de Marktevenwicht Solver, zie [`MODEL_DESCRIPTION.md`](MODEL_DESCRIPTION.md).
+
 ---
 
 ## 1. Architectuur & Datapijplijn
 
 WP1 werkt strikt tegen de gedeelde contracten in `src/shared/contracts.py` (`WeatherDataFrame`, `MarketScenarioConfig`, `MarketOutputFrame`) en bestaat uit de volgende modules:
 
-1. **`residual_load.py`** — Berekent NL zon-PV, NL wind, het begrensde Duitse wind-interconnectie-effect, de ruwe restvraag $L_{\text{res}}^{\text{raw}}$, en stuurt de Virtuele Markt-Batterij aan om de effectieve restvraag $L_{\text{eff}}$ te bepalen (`compute_residual_load`, `dispatch_virtual_grid_battery`).
-2. **`price_model.py`** — Zet $L_{\text{eff}}$ om in gerealiseerde EPEX-spotprijzen via een 3-regime S-curve + ramp-up straf (`compute_epex_actual`) en genereert gecorreleerde Day-Ahead voorspellingen (`generate_epex_forecast`).
-3. **`calibrator.py`** — Optionele kalibratie van 9 S-curve parameters op historische ENTSO-E/NED CSV-data (`calibrate_price_model`), met automatische ondersteuning voor tijdvariërende `ttf_gas_eur_mwh`.
-4. **`data_gatherer.py`** — Live ophalen & groomen van NED.nl (volledige NL zon-PV + wind land/zee), ENTSO-E (NL EPEX, NL belasting, DE-LU wind) en Yahoo Finance (`TTF=F` dagelijkse aardgasprijzen) naar een uniform 15-minuten kalibratie-CSV.
-5. **`engine.py`** — Orkestrator `MarketEngine` met `simulate()` (gevalideerde `MarketOutputFrame`) en `simulate_detailed()`.
-6. **`tests/test_market_engine.py`** & **`app/market_dashboard.py`** — 14 unit-/scenariotests en interactieve Streamlit-visualisatie.
+1. **`demand_model.py`** — Bouwt de nationale vraag $L_{\text{total}}(t)$ op uit basisvraag, extra industrie/datacenters, EV's (dom + dagelijkse *water-filling* slim laden) en warmtepompen (WP2-consistent met $\tau = 5\text{ h}$ gebouwinertie, all-electric 35 °C vs. hybride 50 °C + tapwater), en levert 2025–2050 projectie-ankers (`DemandScenarioConfig`, `compute_scenario_load`, `get_nl_year_defaults`).
+2. **`residual_load.py`** — Berekent NL zon-PV, NL wind (gecombineerd of gesplitst op land/zee), het begrensde Duitse wind-interconnectie-effect, must-run kernenergie ($P_{\text{nuc}}$), de ruwe restvraag $L_{\text{res}}^{\text{raw}}$, de 36-uurs endogene Price-Maker BESS (`optimize_bess_rolling_horizon`) en de elektrolyser-dispatch (`dispatch_electrolyzers`) om $L_{\text{eff}}$ te bepalen.
+3. **`price_model.py`** — Zet $L_{\text{eff}}$ om in gerealiseerde EPEX-spotprijzen via een 3-regime S-curve + thermische ramp-up straf (`compute_epex_actual`) en genereert gecorreleerde Day-Ahead voorspellingen (`generate_epex_forecast`).
+4. **`calibrator.py`** — Optionele kalibratie van 9 S-curve parameters op historische NED.nl/ENTSO-E/TTF CSV-data (`calibrate_price_model`), met automatische ondersteuning voor tijdvariërende `ttf_gas_eur_mwh`.
+5. **`data_gatherer.py`** — Live ophalen & groomen van NED.nl (volledige NL zon-PV + wind land/zee), ENTSO-E (NL EPEX, NL belasting, DE-LU wind) en Yahoo Finance (`TTF=F` dagelijkse aardgasprijzen) naar een uniform 15-minuten kalibratie-CSV.
+6. **`equilibrium.py`** — Systeemeconomie (`LcoeParams`, `evaluate_system_economics`, incl. kernenergie bouwrente/IDC, LCOE/LCOS/LCOH, totale systeemkosten en autarkische $\text{H}_2$-modus) en de Marktevenwicht Solver (`solve_market_equilibrium` met `min_system_cost`, `boiteux` en `min_price_breakeven`).
+7. **`engine.py`** — Orkestrator `MarketEngine` met `simulate()` (gevalideerde `MarketOutputFrame`) en `simulate_detailed()`.
+8. **`tests/test_market_engine.py`** & **`app/market_dashboard.py`** — 30 WP1 unit-/scenariotests (47 totaal incl. `tests/test_shared.py`) en het interactieve Streamlit-dashboard.
 
 ---
 
@@ -22,10 +26,10 @@ WP1 werkt strikt tegen de gedeelde contracten in `src/shared/contracts.py` (`Wea
 | Library | Versie (`pyproject.toml`) | Rol in WP1 |
 | :--- | :--- | :--- |
 | **`numpy`** | `>= 1.26.0` | Gevectoriseerde berekeningen (`tanh`, `exp`, `clip`), numerieke arrays voor tijdreeksen en reproduceerbare `np.random.default_rng(seed)` voor AR(1)-forecast-ruis. |
-| **`pandas`** | `>= 2.1.0` | Tijdreeksbeheer (`DatetimeIndex`, timezone `Europe/Amsterdam`), causale rolling-window statistieken (`rolling(96)`), CSV-invoer in de calibrator en DataFrame-validatie. |
-| **`pydantic`** | `>= 2.5.0` (v2) | Immutable, type- en grensgevalideerde configuratie- en parameterobjecten (`MarketScenarioConfig`, `PriceModelParams`). |
-| **`scipy`** | `>= 1.11.0` | `scipy.optimize.least_squares` (methode `trf`, Trust Region Reflective) voor begrensde non-lineaire parameterfit in `calibrator.py`. |
-| **`pytest`** | `>= 7.4.0` | Verificatie van contracten, fysische randgevallen en scenariobenchmarks. |
+| **`pandas`** | `>= 2.1.0` | Tijdreeksbeheer (`DatetimeIndex`, timezone `Europe/Amsterdam`), rolling-window statistieken, CSV-invoer in de calibrator en DataFrame-validatie. |
+| **`pydantic`** | `>= 2.5.0` (v2) | Immutable, type- en grensgevalideerde configuratie- en parameterobjecten (`MarketScenarioConfig`, `DemandScenarioConfig`, `PriceModelParams`, `LcoeParams`). |
+| **`scipy`** | `>= 1.11.0` | `scipy.optimize.least_squares` (`trf`, `soft_l1`) voor kalibratie, `scipy.optimize.minimize` (`L-BFGS-B`) voor de 36-uurs endogene BESS-optimalisatie, en `scipy.signal.lfilter` voor WP-gebouwinertie. |
+| **`pytest`** | `>= 7.4.0` | Verificatie van contracten, fysische randgevallen, kernenergie/evenwicht en scenariobenchmarks. |
 | **`streamlit` / `plotly`** | `>= 1.30` / `>= 5.18` | Alleen voor het interactieve dashboard in `app/market_dashboard.py` (geen runtime-dependency van `src/market_engine/`). |
 
 ---
@@ -33,15 +37,16 @@ WP1 werkt strikt tegen de gedeelde contracten in `src/shared/contracts.py` (`Wea
 ## 3. Aannames onder het Marktmodel
 
 1. **Single-node Nederland + vereenvoudigde DE-interconnectie**: Nederland wordt als één koperplaat op kwartierbasis gemodelleerd. Duitse windproductie beïnvloedt de Nederlandse restvraag via een vast koppelingsgewicht (`DE_WIND_SPILLOVER_WEIGHT = 0.08`) met een harde interconnectie-limiet (`DE_INTERCONNECTOR_CAP_GW = 4.5 GW`):
-   $$L_{\text{res}}^{\text{raw}}(t) = L_{\text{NL}}(t) - \Big(P_{\text{PV}}(t) + P_{\text{wind}}(t) + \min\big(4.5,\; 0.08 \cdot \text{CF}_{\text{DE}}(t)\cdot P_{\text{DE}}^{\text{inst}}\big)\Big)$$
-2. **Parametrische 3-regime merit order (geen jaarlijkse LP)**: In plaats van een perfect-foresight optimalisatie (die prijspieken en volatiliteit te sterk gladstrijkt), wordt de prijsvorming direct als non-lineaire functie van $L_{\text{eff}}(t) = L_{\text{res}}^{\text{raw}}(t) + P_{\text{bat}}(t)$ gemodelleerd:
-   - **Regime 1 — Overschot ($L_{\text{eff}} < 0$)**: Vloeiende daling van € 0 naar `[-15, -150] EUR/MWh` via een sigmoïde curtailment-drempel rond `surplus_curtail_gw = 4.5 GW` (van goedkope export/flex naar diepere PV-/wind-curtailment). Aanhoudend overschot versterkt negatieve prijzen met `+8%` per aaneengesloten uur (gecapt op 6 uur).
-   - **Regime 2 — Gas-plateau ($0 \le L_{\text{eff}} \le 14.5\text{ GW}$)**: Geankerd aan de marginale kosten van een CCGT-gascentrale met 50% elektrisch rendement (`gas_efficiency_factor = 2.0`) en $0.4\text{ tCO}_2/\text{MWh}_{\text{el}}$ emissiefactor:
+   $$L_{\text{res}}^{\text{raw}}(t) = L_{\text{total}}(t) - \Big(P_{\text{PV}}(t) + P_{\text{wind,NL}}(t) + \min\big(4.5,\; 0.08 \cdot \text{CF}_{\text{DE}}(t)\cdot P_{\text{DE}}^{\text{inst}}\big) + P_{\text{nuc}}(t)\Big)$$
+   waarbij $P_{\text{wind,NL}}$ zowel gecombineerd als gesplitst in wind op land en wind op zee kan worden opgegeven, en $L_{\text{total}}(t)$ optioneel uit `demand_model.py` volgt.
+2. **Parametrische 3-regime merit order (geen jaarlijkse LP)**: In plaats van een perfect-foresight optimalisatie (die prijspieken en volatiliteit te sterk gladstrijkt), wordt de prijsvorming direct als non-lineaire functie van $L_{\text{eff}}(t) = L_{\text{res}}^{\text{raw}}(t) + P_{\text{bat}}(t) + P_{\text{elec}}(t)$ gemodelleerd:
+   - **Regime 1 — Overschot ($L_{\text{eff}} < 0$)**: Vloeiende daling van € 0 naar `price_floor_eur_mwh` (default `-150 EUR/MWh` in 2025, beleidsmatig oplopend naar `0 EUR/MWh` in 2050 via `get_nl_year_defaults`) via een sigmoïde curtailment-drempel rond `surplus_curtail_gw = 4.5 GW`. Aanhoudend overschot versterkt negatieve prijzen met `+8%` per aaneengesloten uur (gecapt op 6 uur).
+   - **Regime 2 — Gas-plateau ($0 \le L_{\text{eff}} \le L_{\text{scarc}}$)**: Geankerd aan de marginale kosten van een CCGT-gascentrale met 50% elektrisch rendement (`gas_efficiency_factor = 2.0`) en $0.4\text{ tCO}_2/\text{MWh}_{\text{el}}$ emissiefactor:
      $$P_{\text{gas}} = 2.0 \cdot \text{TTF} + 0.4 \cdot \text{CO}_2$$
      Via $P_{\text{gas}}\tanh(L_{\text{eff}} / 2.5) + 1.5\cdot L_{\text{eff}}$ ontstaat een gladde S-curve met lichte stijging voor minder efficiënte centrales.
-   - **Regime 3 — Schaarste & Avond-ramp ($L_{\text{eff}} > 14.5\text{ GW}$ en $\mathrm{d}L_{\text{eff}}/\mathrm{d}t > 0$)**: Exponentiële schaarste-opslag $25\cdot(\exp(0.45\cdot(L_{\text{eff}}-14.5)) - 1)$ (geclipt op € 3.000/MWh) plus een thermische ramp-up straf van `4.5 EUR/MWh` per `+1 GW/h` stijging van $L_{\text{eff}}$, versterkt met factor `1.6` tijdens de avond-ramp (17:00–20:00 lokale tijd).
+   - **Regime 3 — Schaarste & Thermische Avond-ramp ($L_{\text{eff}} > L_{\text{scarc}}$ en $\mathrm{d}\bar{L}_{\text{thermal}}/\mathrm{d}t > 0$)**: Exponentiële schaarste-opslag $25\cdot(\exp(0.45\cdot(L_{\text{eff}}-L_{\text{scarc}})) - 1)$ (geclipt op € 3.000/MWh) plus een thermische ramp-up straf van `4.5 EUR/MWh` per `+1 GW/h` stijging van de 1-uurs voortschrijdend gemiddelde *positieve* thermische belasting $L_{\text{thermal}} = \max(0, L_{\text{eff}})$ (zodat afnemend middagoverschot geen valse gas-ramp triggert), versterkt met factor `1.6` tijdens de avond-ramp (17:00–20:00 lokale tijd).
 3. **Gecorreleerde Day-Ahead voorspelfout**: `epex_forecast_eur_mwh` ontstaat uit een stationair AR(1)-proces ($\phi = 0.90$ per kwartier, halfwaardetijd $\approx 1{,}65\text{ h}$), geschaald met `forecast_noise_scale`, lokale prijsgrootte ($\max(25, |p|)$) en de actuele weersafhankelijke opwek ($\sqrt{P_{\text{wind}}^2 + 0.5\,P_{\text{PV}}^2}$).
-4. **Tekenconventie (conform `AGENTS.md`)**: `residual_load_gw` (`+` = tekort, `-` = overschot) in `MarketOutputFrame` rapporteert de ruwe restvraag vóór batterij-inzet; de prijsvorming draait op de batterij-gecorrigeerde $L_{\text{eff}}$.
+4. **Tekenconventie (conform `AGENTS.md`)**: `residual_load_gw` (`+` = tekort, `-` = overschot) in `MarketOutputFrame` rapporteert de ruwe restvraag vóór batterij- en elektrolyserinzet; de prijsvorming draait op de effectieve restvraag $L_{\text{eff}}$.
 
 ---
 
@@ -52,15 +57,19 @@ WP1 werkt strikt tegen de gedeelde contracten in `src/shared/contracts.py` (`Wea
 | :--- | :--- | :--- | :--- |
 | `year` | jaar | `2020–2050` | Simulatiejaar (default `2030`). |
 | `nl_pv_gw` | `GW` | $\ge 0$ | Opgesteld Nederlands zon-PV vermogen. |
-| `nl_wind_gw` | `GW` | $\ge 0$ | Opgesteld Nederlands windvermogen (onshore + offshore). |
+| `nl_wind_gw` | `GW` | $\ge 0$ | Totaal Nederlands windvermogen (fallback als land/zee niet apart gezet). |
+| `nl_wind_onshore_gw` | `GW` | $\ge 0$ (optioneel) | Opgesteld Nederlands wind op land vermogen (gebruikt `nl_wind_onshore_cf`). |
+| `nl_wind_offshore_gw` | `GW` | $\ge 0$ (optioneel) | Opgesteld Nederlands wind op zee vermogen (gebruikt `nl_wind_offshore_cf`). |
 | `de_wind_gw` | `GW` | $\ge 0$ | Opgesteld Duits windvermogen (cross-border effect). |
 | `grid_battery_gwh` | `GWh` | $\ge 0$ | Energiecapaciteit van de virtuele markt-batterij. |
 | `grid_battery_gw` | `GW` | $\ge 0$ | Maximaal laad-/ontlaadvermogen van de markt-batterij. |
-| `ttf_gas_eur_mwh` | `EUR/MWh_th` | $> 0$ | TTF-aardgasprijs (ankert Regime 2). |
-| `co2_eur_ton` | `EUR/tCO2` | $\ge 0$ | EU ETS $\text{CO}_2$-prijs (ankert Regime 2). |
+| `ttf_gas_eur_mwh` | `EUR/MWh_th` | $> 0$ | TTF-aardgasprijs (ankert Regime 2; in autarkische $\text{H}_2$-modus vervangen door endogene LCOH). |
+| `co2_eur_ton` | `EUR/tCO2` | $\ge 0$ | EU ETS $\text{CO}_2$-prijs (ankert Regime 2; `0` in autarkische $\text{H}_2$-modus). |
 | `nl_nuclear_gw` | `GW` | $\ge 0$ | Opgesteld Nederlands kernenergievermogen (default `0.0`; must-run basislast). |
 | `nuclear_availability` | fractie | `[0.0, 1.0]` | Beschikbaarheid / capaciteitsfactor kernenergie (default `0.90` $\approx 7.884$ vollasturen/jr). |
 | `forecast_noise_scale` | fractie | `[0.0, 1.0]` | Relatieve schaal van Day-Ahead voorspelfouten (default `0.05`; `0.0` = perfecte forecast). |
+
+> Zie [`MODEL_DESCRIPTION.md`](MODEL_DESCRIPTION.md) voor de overige configuratiemodellen (`DemandScenarioConfig`, `LcoeParams` en de parameters van `solve_market_equilibrium`).
 
 #### Must-Run Aanname Kernenergie
 Kernenergie wordt gemodelleerd als **must-run basislast** ($P_{\text{nuc}}[t] = P_{\text{nuc,inst}} \cdot \text{availability} \ge 0$) en direct afgetrokken in de ruwe restvraag:
@@ -98,11 +107,11 @@ Alle 18 parameters van de 3-regime S-curve en Day-Ahead forecast zijn gedefiniee
 #### Regime 3 — Schaarste & Thermische Avond-ramp
 | Parameter | Default | Eenheid | Kalibratie | Uitleg |
 | :--- | ---: | :--- | :--- | :--- |
-| `scarcity_threshold_gw` | `14.5` | `GW` | Gefit `[5.0, 30.0]` | Effectieve restvraag $L_{\text{scarc}}$ waarboven piekcentrales en schaarsteprijzen (exponentiële opslag) actief worden. |
+| `scarcity_threshold_gw` | `14.5` | `GW` | Gefit `[5.0, 30.0]` (model tot `80.0`) | Effectieve restvraag $L_{\text{scarc}}$ waarboven piekcentrales en schaarsteprijzen actief worden (model staat tot `80 GW` toe voor 2050-scenario's). |
 | `scarcity_scale_eur_mwh` | `25.0` | `EUR/MWh` | Gefit `[0, 300.0]` | Amplitude van de exponentiële schaarste-opslag $A_s(\exp(\kappa(L_{\text{eff}} - L_{\text{scarc}})) - 1)$. |
 | `scarcity_exp_rate` | `0.45` | `1/GW` | Gefit `[0.05, 1.5]` | Exponentiële groeisnelheid $\kappa$ van de schaarsteprijs per extra GW boven `scarcity_threshold_gw`. |
 | `price_cap_eur_mwh` | `3000.0` | `EUR/MWh` | Vast | Bovenlimiet (EPEX Day-Ahead prijsplafond) waarop extreme pieken worden afgekapt. |
-| `ramp_penalty_eur_mwh_per_gwh` | `4.5` | `EUR/MWh per GW/h` | Gefit `[0, 30.0]` | Thermische ramp-up straffactor per positieve stijgingssnelheid $\mathrm{d}L_{\text{eff}}/\mathrm{d}t > 0$ (opstartkosten/traagheid). |
+| `ramp_penalty_eur_mwh_per_gwh` | `4.5` | `EUR/MWh per GW/h` | Gefit `[0, 30.0]` | Thermische ramp-up straffactor per positieve stijgingssnelheid van de 1-uurs gemiddelde positieve belasting $\mathrm{d}\bar{L}_{\text{thermal}}/\mathrm{d}t > 0$. |
 | `evening_ramp_multiplier` | `1.6` | dimensieloos | Vast | Vermenigvuldigingsfactor op `ramp_penalty_eur_mwh_per_gwh` tijdens de avond-ramp (17:00–20:00 lokale tijd). |
 
 #### Day-Ahead Forecast-dynamiek
@@ -140,12 +149,12 @@ Optionele parameters op `MarketEngine`: `electrolyzer_gw: float = 0.0` [GW] en `
 ## 6. Bekende Zwakke Plekken & Beperkingen
 
 - **Vereenvoudigde buitenlandkoppeling (geen FBMC)**: Alleen Duitse wind wordt meegenomen met een statisch gewicht (`0.08`) en cap (`4.5 GW`). Er is geen expliciete Flow-Based Market Coupling met België, VK, Noorwegen (waterkracht-reservoirs) of Denemarken, en geen richtingsafhankelijke congestie bij exportoverschot.
-- **Vaste jaarlijkse TTF- en $\text{CO}_2$-prijzen**: Brandstof- en emissieprijzen zijn constant over het hele jaar; seizoenspatronen of acute gasmarktschokken worden niet dynamisch meegenomen.
-- **Geaggregeerde thermische vloot zonder unit commitment**: Kolen, nucleair, industriële must-run WKK en minimum-up/downtime-beperkingen zijn niet individueel gemodelleerd; thermische traagheid is samengevat in één lokale ramp-straf op $\mathrm{d}L_{\text{eff}}/\mathrm{d}t$.
-- **Vertraagde BESS-reactie bij weersomslag**: Doordat de BESS-heuristiek puur terugkijkt ($[t-95, t]$) en niet vooruitkijkt naar een Day-Ahead weerbericht, kan zij bij de start van een plotselinge Dunkelflaute te laat volledig opgeladen zijn. Daarnaast optimaliseert ze op *restvraag-demping* i.p.v. expliciete prijs-arbitrage en negeert ze degradatiekosten.
-- **Inelastische nationale vraag**: Op marktniveau is `nl_load_gw` volledig exogeen (geen prijselastische industriële elektrolyse, e-boilers of geaggregeerde terugkoppeling van miljoenen huishoud-EMS'en op de nationale EPEX-prijs).
+- **Vaste jaarlijkse TTF- en $\text{CO}_2$-prijzen in simulatiemodus**: Hoewel `calibrator.py` wel dagelijkse `TTF=F`-reeksen gebruikt, zijn brandstof- en emissieprijzen tijdens een jaarsimulatie constant; seizoenspatronen of acute gasmarktschokken worden niet dynamisch meegenomen.
+- **Must-run kernenergie & geaggregeerde thermische vloot zonder unit commitment**: Kernenergie wordt momenteel als constante must-run basislast gemodelleerd (geen flexibele modulatie/terugregeling bij lage prijzen), en voor gas-/piekcentrales zijn minimum-up/downtime-beperkingen samengevat in één lokale 1-uurs ramp-straf op $\mathrm{d}\bar{L}_{\text{thermal}}/\mathrm{d}t$.
+- **Beperkte vraagflexibiliteit**: Elektrolysers (`electrolyzer_gw`, WTP, autarkische $\text{H}_2$) en dagelijks slim EV-laden (`ev_smart_share`) zijn geïmplementeerd, maar er is nog geen directe terugkoppeling van industriële e-boilers of geaggregeerde huishoud-EMS'en (WP3) op de nationale EPEX-prijs.
+- **Buitenmarktse verrekening & infrastructuurkosten**: Totale systeemkosten omvatten CAPEX (incl. IDC voor kernenergie), FOM, VOM en brandstof/$\text{CO}_2$, maar nog géén expliciete netverzwaring-CAPEX, $\text{H}_2$-caverne-CAPEX of een buitenmarktse CfD/CRM-verrekeningslaag (zie [`docs/wp1_market_model_design_recommendations.md`](../../docs/wp1_market_model_design_recommendations.md) voor de Fase-2 roadmap).
 - **Directe prijsruis i.p.v. weersfout-propagatie**: De Day-Ahead voorspelfout wordt als AR(1)-ruis op de prijs toegepast in plaats van een wind-/zon-voorspelfout door de non-lineaire S-curve te propageren, waardoor asymmetrische forecast-fouten rond de schaarstedrempel onderschat kunnen worden.
-- **Identificeerbaarheid bij kalibratie**: `calibrate_price_model` fit 9 non-lineaire parameters; als een historische CSV nauwelijks schaarste- of negatieve uren bevat, zijn vooral de `scarcity_*`- en `surplus_*`-parameters zwak bepaald.
+- **Identificeerbaarheid bij kalibratie**: `calibrate_price_model` fit 9 non-lineaire parameters op RMSE/soft-L1; als een historische CSV nauwelijks schaarste- of negatieve uren bevat, zijn vooral de `scarcity_*`- en `surplus_*`-parameters zwak bepaald (kwantielvalidatie op de Price Duration Curve staat op de Fase-2 roadmap).
 
 ---
 
