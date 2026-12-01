@@ -1,0 +1,445 @@
+"""Unit and integration tests for WP4: Tariffs, Financial Analytics, 5-Axis MCA,
+250 kVA District Transformer & Avalanche Effect, and Simulation Runner.
+"""
+
+from __future__ import annotations
+
+import py_compile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.analytics import (
+    DistrictTransformerAnalytics,
+    FinancialAnalytics,
+    HOUSE_ARCHETYPES,
+    MARKET_PRESETS,
+    MCAWeights,
+    MultiCriteriaAnalyzer,
+    ScenarioStressEntry,
+    TariffCalculator,
+    aggregate_house_flows,
+    apply_insulation_upgrade,
+    build_house_from_energy_use,
+    build_house_from_specs,
+    compute_load_duration_curve,
+    estimate_capex_breakdown,
+    estimate_capex_eur,
+    estimate_consumer_gas_price_eur_m3,
+    evaluate_battery_sizing_curve,
+    evaluate_robustness,
+    run_house_simulation,
+    run_market_simulation,
+    run_robustness_stresstest,
+    simulate_neighborhood_regimes,
+)
+from src.shared.contracts import DT_HOURS, TariffConfig
+from src.shared.weather_loader import generate_synthetic_weather_profile
+
+
+# ===========================================================================
+# 1. Post-2027 Tariff & Fiscal Asymmetry Tests (tariffs.py & financial.py)
+# ===========================================================================
+def test_dynamic_tariff_negative_epex_fiscal_asymmetry() -> None:
+    """Verifies that mildly negative EPEX still yields a positive consumer import price
+    due to energy tax, supplier markup, and 21% VAT, while deeply negative EPEX turns negative."""
+    tariff = TariffConfig(
+        tariff_type="dynamic",
+        energy_tax_eur_kwh=0.1316,
+        supplier_markup_eur_kwh=0.02,
+        feed_in_fee_eur_kwh=0.05,
+        vat_rate=0.21,
+        fixed_delivery_eur_year=0.0,
+        grid_connection_eur_year=0.0,
+    )
+    calc = TariffCalculator(tariff)
+
+    # 3 quarters: positive (+100), mildly negative (-50), deeply negative (-200 EUR/MWh)
+    sim_df = pd.DataFrame(
+        {
+            "grid_import_kw": [4.0, 4.0, 4.0],  # 1.0 kWh per quarter
+            "grid_export_kw": [0.0, 0.0, 0.0],
+            "pv_gen_kw": [0.0, 0.0, 0.0],
+            "epex_actual_eur_mwh": [100.0, -50.0, -200.0],
+        }
+    )
+
+    prices = calc.compute_price_series(sim_df)
+    # Positive EPEX (+0.10): (0.10 + 0.02 + 0.1316) * 1.21 = 0.304436
+    assert prices["import_price_eur_kwh"].iloc[0] == pytest.approx(0.304436, rel=1e-4)
+    # Mildly negative EPEX (-0.05): (-0.05 + 0.02 + 0.1316) * 1.21 = +0.122936 > 0!
+    assert prices["import_price_eur_kwh"].iloc[1] == pytest.approx(0.122936, rel=1e-4)
+    assert prices["import_price_eur_kwh"].iloc[1] > 0.0
+    # Deeply negative EPEX (-0.20): (-0.20 + 0.02 + 0.1316) * 1.21 = -0.058564 < 0
+    assert prices["import_price_eur_kwh"].iloc[2] == pytest.approx(-0.058564, rel=1e-4)
+    assert prices["import_price_eur_kwh"].iloc[2] < 0.0
+
+    # Export credit at -50 EUR/MWh is -0.05 - 0.05 = -0.10 EUR/kWh (consumer pays to export)
+    assert prices["export_credit_eur_kwh"].iloc[1] == pytest.approx(-0.10, rel=1e-4)
+
+    bill = calc.evaluate(sim_df)
+    assert bill.negative_epex_quarters == 2
+    assert bill.mildly_negative_epex_positive_import_quarters == 1
+    assert bill.negative_import_price_quarters == 1
+    expected_total = (0.304436 + 0.122936 - 0.058564) * 1.0
+    assert bill.total_annual_bill_eur == pytest.approx(expected_total, abs=0.02)
+
+
+def test_fixed_and_tou_tariffs_and_monthly_capacity_tariff() -> None:
+    """Verifies fixed and time-of-use contracts plus calendar-month peak capacity tariff."""
+    ts = pd.to_datetime(
+        [
+            "2030-01-10 03:00:00+01:00",  # Jan off-peak (Thu)
+            "2030-01-10 12:00:00+01:00",  # Jan peak (Thu)
+            "2030-02-10 12:00:00+01:00",  # Feb weekend off-peak (Sun)
+            "2030-02-11 12:00:00+01:00",  # Feb peak (Mon)
+        ]
+    )
+    sim_df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "grid_import_kw": [2.0, 6.0, 1.0, 4.0],  # Jan peak = 6 kW, Feb peak = 4 kW
+            "grid_export_kw": [0.0, 0.0, 2.0, 0.0],
+            "pv_gen_kw": [0.0, 0.0, 3.0, 0.0],
+            "epex_actual_eur_mwh": [50.0, 120.0, 40.0, 100.0],
+        }
+    )
+
+    fixed_cfg = TariffConfig(
+        tariff_type="fixed",
+        fixed_price_eur_kwh=0.14,
+        feed_in_fee_eur_kwh=0.05,
+        capacity_tariff_eur_kw_month=3.0,
+    )
+    fixed_bill = TariffCalculator(fixed_cfg).evaluate(sim_df)
+    # Monthly capacity tariff: (6.0 + 4.0) * 3.0 = 30.0 EUR
+    assert fixed_bill.capacity_tariff_eur == pytest.approx(30.0, abs=1e-2)
+    assert fixed_bill.mean_monthly_peak_import_kw == pytest.approx(5.0, abs=1e-2)
+
+    tou_cfg = TariffConfig(
+        tariff_type="time_of_use",
+        fixed_price_eur_kwh=0.15,
+        feed_in_fee_eur_kwh=0.04,
+    )
+    tou_prices = TariffCalculator(tou_cfg).compute_price_series(sim_df)
+    # Peak (idx 1, 3) must be strictly more expensive than off-peak (idx 0, 2)
+    assert tou_prices["import_price_eur_kwh"].iloc[1] > tou_prices["import_price_eur_kwh"].iloc[0]
+    assert tou_prices["import_price_eur_kwh"].iloc[3] > tou_prices["import_price_eur_kwh"].iloc[2]
+
+
+def test_hybrid_gas_backup_and_fuse_clamped_reporting() -> None:
+    """Verifies optional hybrid gas backup OpEx via backup_heat_kw and fuse_clamped counting."""
+    tariff = TariffConfig(tariff_type="dynamic", fixed_delivery_eur_year=0.0, grid_connection_eur_year=0.0)
+    gas_price = estimate_consumer_gas_price_eur_m3(ttf_gas_eur_mwh=35.0)
+    assert 1.0 < gas_price < 1.8
+
+    sim_df = pd.DataFrame(
+        {
+            "grid_import_kw": [2.0, 17.25, 17.25, 1.0],
+            "grid_export_kw": [0.0, 0.0, 0.0, 0.0],
+            "pv_gen_kw": [0.0, 0.0, 0.0, 0.0],
+            "epex_actual_eur_mwh": [80.0, 90.0, 95.0, 70.0],
+            "backup_heat_kw": [0.0, 8.0, 8.0, 4.0],  # 20 kW_th * 0.25 h = 5.0 kWh_th
+            "fuse_clamped": [False, True, True, False],
+        }
+    )
+
+    calc = TariffCalculator(tariff, gas_price_eur_m3=1.35, boiler_efficiency=0.90)
+    bill = calc.evaluate(sim_df)
+
+    assert bill.backup_heat_kwh_th == pytest.approx(5.0, abs=1e-2)
+    expected_m3 = 5.0 / (0.90 * 9.77)
+    assert bill.gas_consumption_m3 == pytest.approx(expected_m3, abs=0.02)
+    assert bill.gas_cost_eur == pytest.approx(expected_m3 * 1.35, abs=0.05)
+    assert bill.fuse_clamped_quarters == 2
+    assert bill.fuse_clamped_hours == pytest.approx(0.5, abs=1e-3)
+
+    # FinancialAnalytics facade returns same total & compare_scenarios works
+    fa = FinancialAnalytics(tariff, gas_price_eur_m3=1.35, boiler_efficiency=0.90)
+    res_dict = fa.evaluate_simulation_run(sim_df)
+    assert res_dict["gas_cost_eur"] == bill.gas_cost_eur
+    assert res_dict["fuse_clamped_quarters"] == 2
+    assert res_dict["self_consumption_ratio_scr"] == 0.0  # zero PV handled safely
+
+    comp = fa.compare_scenarios(sim_df, sim_df, capex_eur=5000.0)
+    assert comp["annual_savings_eur"] == 0.0
+    assert comp["simple_payback_years"] is None
+
+
+# ===========================================================================
+# 2. 5-Axis MCA, Battery Sizing Knee-Point & Robustness Tests (mca.py)
+# ===========================================================================
+def test_mca_five_axes_bounds_and_monotonicity() -> None:
+    """Verifies all 5 MCA scores stay in [0, 10] and respond monotonically to comfort/fuse/cost."""
+    house = HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"]
+    tariff = TariffConfig(tariff_type="dynamic")
+    calc = TariffCalculator(tariff)
+
+    good_sim = pd.DataFrame(
+        {
+            "grid_import_kw": [1.5] * 96,
+            "grid_export_kw": [0.5] * 96,
+            "pv_gen_kw": [1.0] * 96,
+            "epex_actual_eur_mwh": [70.0] * 96,
+            "t_air_c": [20.5] * 96,
+            "fuse_clamped": [False] * 96,
+        }
+    )
+    bad_sim = good_sim.copy()
+    bad_sim["t_air_c"] = 17.5  # Cold drop below comfort band
+    bad_sim["grid_import_kw"] = 17.25
+    bad_sim["fuse_clamped"] = True
+
+    good_bill = calc.evaluate(good_sim)
+    bad_bill = calc.evaluate(bad_sim)
+
+    analyzer = MultiCriteriaAnalyzer(weights=MCAWeights())
+    good_mca = analyzer.evaluate(
+        house_config=house,
+        bill=good_bill,
+        baseline_bill_eur=good_bill.total_annual_bill_eur + 1200.0,
+        simulation_df=good_sim,
+        transformer_max_loading_pct=75.0,
+        coincidence_factor_import=0.35,
+    )
+    bad_mca = analyzer.evaluate(
+        house_config=house,
+        bill=bad_bill,
+        baseline_bill_eur=bad_bill.total_annual_bill_eur + 100.0,
+        simulation_df=bad_sim,
+        transformer_max_loading_pct=130.0,
+        coincidence_factor_import=0.85,
+    )
+
+    for score in good_mca.axis_scores().values():
+        assert 0.0 <= score <= 10.0
+    for score in bad_mca.axis_scores().values():
+        assert 0.0 <= score <= 10.0
+
+    assert good_mca.score_cost_sizing > bad_mca.score_cost_sizing
+    assert good_mca.score_space_comfort > bad_mca.score_space_comfort
+    assert good_mca.score_grid_impact > bad_mca.score_grid_impact
+    assert good_mca.weighted_total_score > bad_mca.weighted_total_score
+
+    # Insulation upgrade adds CapEx and increases lead time
+    upgraded = apply_insulation_upgrade(house)
+    assert upgraded.r_th_k_kw > house.r_th_k_kw
+    assert estimate_capex_eur(upgraded, insulation_upgraded=True) > estimate_capex_eur(house)
+
+    # Itemized CapEx breakdown sums exactly to estimate_capex_eur and supports no-HP (CV-ketel)
+    items = estimate_capex_breakdown(upgraded, ems_strategy="cost_optimal_mpc", insulation_upgraded=True)
+    assert sum(it.capex_eur for it in items) == pytest.approx(
+        estimate_capex_eur(upgraded, ems_strategy="cost_optimal_mpc", insulation_upgraded=True),
+        abs=1e-2,
+    )
+    no_hp_house = house.model_copy(update={"hp_max_th_kw": 0.0, "hp_type": "hybrid", "pv_kwp": 0.0, "battery_kwh": 0.0})
+    assert estimate_capex_breakdown(no_hp_house) == []
+    assert estimate_capex_eur(no_hp_house) == 0.0
+
+    # Existing heat pump in reference_house_config must NOT appear as a new measure
+    ref_with_hp = house.model_copy(update={"pv_kwp": 0.0, "battery_kwh": 0.0, "battery_max_kw": 0.0})
+    inc_items = estimate_capex_breakdown(house, reference_house_config=ref_with_hp)
+    assert all("warmtepomp" not in it.measure.lower() for it in inc_items)
+    assert estimate_capex_eur(house, reference_house_config=ref_with_hp) < estimate_capex_eur(house)
+
+
+def test_battery_sizing_curve_and_robustness() -> None:
+    """Verifies battery sizing sweep (0-30 kWh) knee-point detection and No-Regret robustness."""
+    # Construct a 10-day synthetic diurnal net-load + EPEX profile
+    n = 10 * 96
+    t = np.arange(n)
+    hour = (t % 96) / 4.0
+    pv = np.maximum(0.0, 5.0 * np.sin(np.pi * (hour - 6.0) / 12.0))
+    load = 0.8 + 1.4 * np.exp(-((hour - 19.5) ** 2) / 4.0)
+    net = load - pv
+    epex = 90.0 - 110.0 * np.maximum(0.0, np.sin(np.pi * (hour - 6.0) / 12.0))
+
+    zero_batt_df = pd.DataFrame(
+        {
+            "grid_import_kw": np.maximum(0.0, net),
+            "grid_export_kw": np.maximum(0.0, -net),
+            "pv_gen_kw": pv,
+            "epex_actual_eur_mwh": epex,
+        }
+    )
+
+    tariff = TariffConfig(tariff_type="dynamic")
+    sizing = evaluate_battery_sizing_curve(zero_batt_df, tariff)
+    assert len(sizing.points) == 10
+    assert 0.0 <= sizing.knee_point_battery_kwh <= 30.0
+    assert 0.0 <= sizing.optimal_npv_battery_kwh <= 30.0
+    # Adding a battery must increase self-consumption ratio vs 0 kWh
+    assert sizing.points[-1].self_consumption_ratio_scr >= sizing.points[0].self_consumption_ratio_scr
+
+    # Robustness evaluation
+    rep = evaluate_robustness(
+        [
+            ScenarioStressEntry("Base", 2200.0, 1400.0, 800.0),
+            ScenarioStressEntry("High Gas", 2800.0, 1700.0, 1100.0),
+            ScenarioStressEntry("Cap Tariff", 2300.0, 1600.0, 700.0),
+        ]
+    )
+    assert rep.min_savings_eur == 700.0
+    assert rep.positive_savings_share == 1.0
+    assert 0.0 <= rep.robustness_score <= 10.0
+
+
+# ===========================================================================
+# 3. 250 kVA District Transformer & Avalanche Effect Tests (grid_impact.py)
+# ===========================================================================
+def test_neighborhood_50_houses_avalanche_effect_and_mitigation() -> None:
+    """Verifies 50-household 250 kVA transformer aggregation and proves that synchronized
+    dynamic charging causes a strictly higher peak & coincidence factor than mitigated regimes."""
+    # Use 14-day slice covering the January Dunkelflaute + winter days for fast test execution
+    weather = generate_synthetic_weather_profile(year=2030, seed=42).iloc[10 * 96 : 24 * 96].reset_index(drop=True)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+
+    regimes = simulate_neighborhood_regimes(
+        weather_df=weather,
+        market_df=market,
+        num_houses=50,
+        transformer_capacity_kva=250.0,
+        power_factor=0.95,
+        ev_adoption=0.70,
+        hp_adoption=0.80,
+        battery_adoption=0.60,
+        pv_adoption=0.80,
+        seed=42,
+    )
+
+    assert set(regimes.keys()) == {
+        "baseline_fixed",
+        "dynamic_avalanche",
+        "dynamic_capacity_tariff",
+        "smart_staggered",
+    }
+
+    aval = regimes["dynamic_avalanche"].metrics
+    cap = regimes["dynamic_capacity_tariff"].metrics
+    stag = regimes["smart_staggered"].metrics
+    base = regimes["baseline_fixed"].metrics
+
+    assert aval.num_houses == 50
+    assert aval.transformer_capacity_kva == 250.0
+
+    # Avalanche effect must create strictly higher peak loading & coincidence than capacity tariff and staggered EMS
+    assert aval.peak_apparent_power_kva > cap.peak_apparent_power_kva
+    assert aval.peak_apparent_power_kva > stag.peak_apparent_power_kva
+    assert aval.peak_apparent_power_kva > base.peak_apparent_power_kva
+    assert aval.coincidence_factor_import > stag.coincidence_factor_import
+    assert aval.max_loading_percentage > 100.0  # Actually overloads the 250 kVA transformer!
+
+    # Load duration curve is monotonically non-increasing
+    ldc = compute_load_duration_curve(regimes["dynamic_avalanche"].loading_pct)
+    assert len(ldc) == len(weather)
+    assert ldc["loading_pct"].iloc[0] >= ldc["loading_pct"].iloc[-1]
+
+    # Empty house list rejected
+    with pytest.raises(ValueError, match="at least one house"):
+        aggregate_house_flows([])
+
+
+def test_district_transformer_facade_compatibility() -> None:
+    """Verifies DistrictTransformerAnalytics facade preserves backwards-compatible API."""
+    trafo = DistrictTransformerAnalytics(transformer_capacity_kva=250.0, power_factor=0.95)
+    flows = [pd.Series([3.0, 5.0, -2.0, 1.0]) for _ in range(10)]
+    res = trafo.aggregate_neighborhood(flows)
+    assert res["num_houses"] == 10
+    assert res["peak_transformer_import_kw"] == 50.0
+    assert res["peak_transformer_export_kw"] == 20.0
+    assert res["coincidence_factor_import"] == pytest.approx(1.0, abs=1e-4)
+
+
+# ===========================================================================
+# 4. Integration & Dashboard Syntax Smoke Tests
+# ===========================================================================
+def test_simulation_runner_integration_and_stresstest() -> None:
+    """Verifies end-to-end WP1->WP2/WP3->WP4 pipeline on a 7-day slice."""
+    weather_week = generate_synthetic_weather_profile(year=2030, seed=42).iloc[14 * 96 : 21 * 96].reset_index(drop=True)
+    market_week = run_market_simulation(MARKET_PRESETS["2030"], weather_week)
+    house = HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"]
+    tariff = TariffConfig(tariff_type="dynamic")
+
+    sim_fast = run_house_simulation(house, weather_week, market_week, tariff, ems_strategy="cost_optimal_mpc")
+    assert len(sim_fast) == len(weather_week)
+    assert (sim_fast["grid_import_kw"] <= house.main_fuse_kw + 1e-6).all()
+    assert sim_fast["backup_heat_kw"].sum() > 0.0  # Hybrid HP uses gas backup during cold Dunkelflaute
+
+    # WP2/WP3 stub loop smoke test on 24 quarters
+    sim_loop = run_house_simulation(
+        house, weather_week.iloc[:24], market_week.iloc[:24], tariff, use_wp2_wp3_loop=True
+    )
+    assert len(sim_loop) == 24
+
+    # Multi-scenario stress test on 3-day slice
+    stress = run_robustness_stresstest(house, weather_week.iloc[: 3 * 96], ems_strategy="cost_optimal_mpc")
+    assert len(stress.entries) == 6
+    assert 0.0 <= stress.robustness_score <= 10.0
+
+
+def test_battery_only_does_not_reduce_total_kwh_consumption() -> None:
+    """Physics conservation check: adding ONLY a battery (0 PV, 0 HP, same EV) cannot
+    halve electricity import kWh; it can only shift timing (with slight RTE losses)."""
+    weather_week = generate_synthetic_weather_profile(year=2030, seed=42).iloc[14 * 96 : 21 * 96].reset_index(drop=True)
+    market_week = run_market_simulation(MARKET_PRESETS["2030"], weather_week)
+    tariff = TariffConfig(tariff_type="dynamic")
+    calc = TariffCalculator(tariff)
+
+    base = HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"].model_copy(
+        update={
+            "pv_kwp": 0.0,
+            "battery_kwh": 0.0,
+            "battery_max_kw": 0.0,
+            "hp_max_th_kw": 0.0,
+            "hp_type": "hybrid",
+            "ev_battery_kwh": 0.0,
+            "ev_max_kw": 0.0,
+        }
+    )
+    with_batt = base.model_copy(update={"battery_kwh": 10.0, "battery_max_kw": 3.68})
+
+    base_bill = calc.evaluate(run_house_simulation(base, weather_week, market_week, tariff, ems_strategy="rule_based"))
+    batt_bill = calc.evaluate(
+        run_house_simulation(with_batt, weather_week, market_week, tariff, ems_strategy="cost_optimal_mpc")
+    )
+    # Initial SoC (5 kWh) can cover at most ~5 kWh over a week; import cannot drop significantly
+    assert batt_bill.total_import_kwh >= base_bill.total_import_kwh - 6.0
+
+
+def test_custom_house_builders_specs_and_energy_calibration() -> None:
+    """Verifies both custom dwelling builders produce valid HouseConfigs with physical monotonicity."""
+    weather = generate_synthetic_weather_profile(year=2030, seed=42)
+
+    # 1. Construction specs: adding insulation measures increases R_th and lowers UA
+    uninsulated = build_house_from_specs(
+        dwelling_type="Vrijstaand",
+        build_period="1945–1974",
+        floor_area_m2=150.0,
+        existing_measures=[],
+        weather_df=weather,
+    )
+    insulated = build_house_from_specs(
+        dwelling_type="Vrijstaand",
+        build_period="1945–1974",
+        floor_area_m2=150.0,
+        existing_measures=["Spouwmuur- / gevelisolatie", "Dakisolatie", "HR++ / Triple glas"],
+        weather_df=weather,
+    )
+    assert insulated.house_config.r_th_k_kw > uninsulated.house_config.r_th_k_kw
+    assert insulated.ua_w_k < uninsulated.ua_w_k
+
+    # 2. Energy-bill calibration: higher gas + HP electricity demand yields higher UA (lower R_th)
+    low_use = build_house_from_energy_use(annual_gas_m3=900.0, annual_hp_elec_kwh=0.0, weather_df=weather)
+    high_use = build_house_from_energy_use(annual_gas_m3=2200.0, annual_hp_elec_kwh=1500.0, weather_df=weather)
+    assert high_use.ua_w_k > low_use.ua_w_k
+    assert high_use.house_config.r_th_k_kw < low_use.house_config.r_th_k_kw
+    assert high_use.recommended_hp_kw_th > low_use.recommended_hp_kw_th
+
+
+def test_dashboard_compiles_cleanly() -> None:
+    """Verifies app/dashboard.py has valid Python syntax and compiles without error."""
+    dashboard_path = Path(__file__).resolve().parent.parent / "app" / "dashboard.py"
+    assert dashboard_path.is_file()
+    py_compile.compile(str(dashboard_path), doraise=True)
