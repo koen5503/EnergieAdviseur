@@ -858,7 +858,7 @@ _cost_woff_b = (
     * nl_wind_offshore_gw / 1000.0
 )
 _cost_won_b = (
-    (float(st.session_state.get("lcoe_won_capex", 1350.0)) * _live_crf(_w_live, int(st.session_state.get("lcoe_won_life", 25)))
+    (float(st.session_state.get("lcoe_won_capex", 1400.0)) * _live_crf(_w_live, int(st.session_state.get("lcoe_won_life", 25)))
      + float(st.session_state.get("lcoe_won_opex", 35.0)))
     * nl_wind_onshore_gw / 1000.0
 )
@@ -869,8 +869,8 @@ _cost_nuc_b = (
     + nuclear_twh * float(st.session_state.get("lcoe_nuc_opex_var", 10.0)) / 1000.0
 )
 _gas_peak_live = float(np.max(fossil_arr)) if len(fossil_arr) > 0 else 0.0
-_gas_eff_live = float(st.session_state.get("lcoe_gas_eff", 50.0)) / 100.0
-_gas_var_live = float(st.session_state.get("lcoe_gas_opex_var", 4.0))
+_gas_eff_live = float(st.session_state.get("lcoe_gas_eff", 58.0)) / 100.0
+_gas_var_live = float(st.session_state.get("lcoe_gas_opex_var", 3.0))
 _gas_fix_b = (
     (float(st.session_state.get("lcoe_gas_capex", 950.0)) * _live_crf(_w_live, int(st.session_state.get("lcoe_gas_life", 25)))
      + float(st.session_state.get("lcoe_gas_opex_fix", 25.0)))
@@ -887,10 +887,10 @@ else:
     _gas_srmc_live = (ttf_gas / max(_gas_eff_live, 0.1)) + (0.4 * co2_price) + _gas_var_live
     _cost_gas_elec_b = _gas_fix_b + fossil_twh * _gas_srmc_live / 1000.0
 _cost_bess_b = (
-    (float(st.session_state.get("lcoe_bess_capex_e", 220.0)) * grid_battery_gwh
+    (float(st.session_state.get("lcoe_bess_capex_e", 200.0)) * grid_battery_gwh
      + float(st.session_state.get("lcoe_bess_capex_p", 150.0)) * grid_battery_gw)
     * _live_crf(_w_live, int(st.session_state.get("lcoe_bess_life", 15)))
-    + float(st.session_state.get("lcoe_bess_opex", 6.0)) * grid_battery_gw
+    + float(st.session_state.get("lcoe_bess_opex", 10.0)) * grid_battery_gw
 ) / 1000.0
 total_system_cost_beur = _cost_pv_b + _cost_woff_b + _cost_won_b + _cost_nuc_b + _cost_gas_elec_b + _cost_bess_b
 sys_cost_eur_kwh = (total_system_cost_beur / total_load_twh) if total_load_twh > 1e-6 else 0.0
@@ -2488,6 +2488,13 @@ with tab_eq:
                 nl_wind_offshore_gw=nl_wind_offshore_gw,
                 nl_nuclear_gw=nl_nuclear_gw,
                 de_wind_gw=de_wind_gw,
+                de_pv_gw=de_pv_gw if enable_de_coupling else None,
+                de_wind_onshore_gw=de_wind_onshore_gw if enable_de_coupling else None,
+                de_wind_offshore_gw=de_wind_offshore_gw if enable_de_coupling else None,
+                de_new_gas_gw=de_new_gas_gw,
+                nl_de_ntc_gw=nl_de_ntc_gw,
+                share_financial_cfd=share_financial_cfd,
+                da_availability_factor=da_availability_factor,
                 grid_battery_gwh=grid_battery_gwh,
                 grid_battery_gw=grid_battery_gw,
                 ttf_gas_eur_mwh=ttf_gas,
