@@ -454,9 +454,9 @@ class HouseConfig(BaseModel):
         ge=0.0,
         description="Rooftop solar PV installed capacity [kWp]",
     )
-    pv_orientation: Literal["south", "east_west"] = Field(
+    pv_orientation: Literal["south", "east_west", "east", "west"] = Field(
         default="south",
-        description="Rooftop PV orientation archetype ('south' or 'east_west')",
+        description="Rooftop PV orientation archetype ('south', 'east_west', 'east', or 'west')",
     )
     battery_kwh: float = Field(
         ge=0.0,

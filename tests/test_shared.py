@@ -360,7 +360,12 @@ def test_house_config_validation_and_defaults() -> None:
     assert hybrid_cfg.hp_type == "hybrid"
     assert hybrid_cfg.supply_temp_c == 55.0
 
-    # Orientation must be 'south' or 'east_west'
+    # East and West PV orientations are supported
+    for orient in ("south", "east_west", "east", "west"):
+        o_cfg = cfg.model_copy(update={"pv_orientation": orient})
+        assert o_cfg.pv_orientation == orient
+
+    # Orientation must be 'south', 'east_west', 'east', or 'west' (not 'north')
     with pytest.raises(ValidationError):
         HouseConfig(
             r_th_k_kw=2.5,
