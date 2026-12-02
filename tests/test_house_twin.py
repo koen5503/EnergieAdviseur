@@ -486,3 +486,36 @@ def test_dynamic_weather_compensated_heating_curve_and_cop_sync() -> None:
             wp3_cop = compute_cop(float(t_out), supply_temp_c=design_t)
             assert wp2_cop == pytest.approx(wp3_cop, abs=1e-9)
             assert wp2_cop == pytest.approx(float(vec_cop[i]), abs=1e-9)
+
+
+def test_pv_orientations_east_west_asymmetry_and_midpoint(weather_2030: pd.DataFrame) -> None:
+    """East peaks in morning (more before 12:30 than west), West peaks in afternoon (more after 13:30 than east),
+    and East-West lies strictly in between."""
+    may_day = weather_2030.iloc[129 * 96 : 130 * 96].reset_index(drop=True)
+    hours = may_day[WeatherColumns.TIMESTAMP].dt.hour.to_numpy() + may_day[WeatherColumns.TIMESTAMP].dt.minute.to_numpy() / 60.0
+
+    curves: dict[str, np.ndarray] = {}
+    for orient in ("south", "east_west", "east", "west"):
+        curves[orient] = np.array(
+            [
+                calculate_pv_generation_kw(
+                    ghi_w_m2=row[WeatherColumns.GHI_W_M2],
+                    pv_kwp=5.0,
+                    pv_orientation=orient,  # type: ignore[arg-type]
+                    temp_out_c=row[WeatherColumns.TEMP_OUT_C],
+                    timestamp=row[WeatherColumns.TIMESTAMP],
+                )
+                for _, row in may_day.iterrows()
+            ]
+        )
+
+    am_mask = hours < 12.5
+    pm_mask = hours > 13.5
+
+    assert curves["east"][am_mask].sum() > curves["west"][am_mask].sum() * 1.25
+    assert curves["west"][pm_mask].sum() > curves["east"][pm_mask].sum() * 1.25
+    assert hours[int(np.argmax(curves["east"]))] < 12.5
+    assert hours[int(np.argmax(curves["west"]))] > 13.0
+    # East-West lies strictly between East and West in both morning and afternoon
+    assert curves["west"][am_mask].sum() < curves["east_west"][am_mask].sum() < curves["east"][am_mask].sum()
+    assert curves["east"][pm_mask].sum() < curves["east_west"][pm_mask].sum() < curves["west"][pm_mask].sum()

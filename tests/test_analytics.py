@@ -839,3 +839,88 @@ def test_all_electric_backup_element_cop1_activation_scop_and_fuse() -> None:
     assert attr_small.realized_scop is not None and attr_large.realized_scop is not None
     assert attr_small.realized_scop < attr_large.realized_scop
     assert "COP=1" in attr_small.physical_summary
+
+
+def test_pv_four_orientations_and_exact_ew_midpoint_in_runner() -> None:
+    """Verifies south, east_west, east, and west PV profiles in WP4 runner."""
+    weather_may = generate_synthetic_weather_profile(year=2030, seed=42).iloc[129 * 96 : 130 * 96].reset_index(drop=True)
+    market_may = run_market_simulation(MARKET_PRESETS["2030"], weather_may)
+    tariff = TariffConfig(tariff_type="dynamic")
+    base_house = HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"].model_copy(
+        update={"pv_kwp": 4.0, "battery_kwh": 0.0, "battery_max_kw": 0.0, "ev_battery_kwh": 0.0, "ev_max_kw": 0.0}
+    )
+
+    pv_by_orient: dict[str, np.ndarray] = {}
+    for orient in ("south", "east_west", "east", "west"):
+        sim = run_house_simulation(
+            base_house.model_copy(update={"pv_orientation": orient}),
+            weather_may,
+            market_may,
+            tariff,
+        )
+        pv_by_orient[orient] = sim["pv_gen_kw"].to_numpy(dtype=float)
+
+    ts_dt = pd.to_datetime(weather_may["timestamp"])
+    hours = ts_dt.dt.hour.to_numpy() + ts_dt.dt.minute.to_numpy() / 60.0
+    assert pv_by_orient["east"][hours < 12.5].sum() > pv_by_orient["west"][hours < 12.5].sum() * 1.15
+    assert pv_by_orient["west"][hours > 13.5].sum() > pv_by_orient["east"][hours > 13.5].sum() * 1.15
+    # Exact 50/50 symmetry: 0.5 * (east + west) == east_west
+    assert np.allclose(0.5 * (pv_by_orient["east"] + pv_by_orient["west"]), pv_by_orient["east_west"], atol=1e-2)
+
+
+def test_dhw_tapwater_gas_vs_all_electric_boiler_and_legionella() -> None:
+    """Verifies DHW (280 m^3/yr):
+    - For CV/Hybrid: adds ~280 m^3/yr gas without warming the indoor living room.
+    - For All-Electric: 0 gas, positive WP boiler electricity & weekly COP=1 legionella electricity,
+      and Smart EMS shifts boiler charging to cheaper hours than Rule-Based."""
+    from src.analytics import SimulationAssumptions
+
+    weather_full = generate_synthetic_weather_profile(year=2030, seed=42)
+    market_full = run_market_simulation(MARKET_PRESETS["2030"], weather_full)
+    tariff = TariffConfig(tariff_type="dynamic")
+    calc = TariffCalculator(tariff)
+
+    assump_no_dhw = SimulationAssumptions(dhw_gas_m3_year=0.0)
+    assump_dhw = SimulationAssumptions(
+        dhw_gas_m3_year=280.0,
+        dhw_tank_liters=200.0,
+        dhw_supply_temp_c=52.0,
+        legionella_temp_c=62.0,
+        legionella_cycles_per_week=1,
+    )
+
+    # 1. CV-ketel: DHW adds ~280 m^3/yr gas without heating indoor air
+    cv_house = HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"].model_copy(
+        update={"hp_type": "hybrid", "hp_max_th_kw": 0.0, "pv_kwp": 0.0, "battery_kwh": 0.0, "battery_max_kw": 0.0}
+    )
+    sim_cv_0 = run_house_simulation(cv_house, weather_full, market_full, tariff, assumptions=assump_no_dhw)
+    sim_cv_dhw = run_house_simulation(cv_house, weather_full, market_full, tariff, assumptions=assump_dhw)
+    delta_gas = calc.evaluate(sim_cv_dhw).gas_consumption_m3 - calc.evaluate(sim_cv_0).gas_consumption_m3
+    assert 275.0 <= delta_gas <= 285.0
+    assert np.allclose(sim_cv_dhw["t_air_c"].to_numpy(), sim_cv_0["t_air_c"].to_numpy(), atol=1e-6)
+
+    # 2. All-Electric WP: 0 gas, positive DHW WP & weekly COP=1 legionella kWh, smart EMS cheaper than rule-based
+    ae_house = HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"].model_copy(
+        update={"hp_type": "all_electric", "hp_max_th_kw": 10.0, "pv_kwp": 4.0, "battery_kwh": 0.0, "battery_max_kw": 0.0}
+    )
+    sim_ae_rb = run_house_simulation(
+        ae_house, weather_full, market_full, tariff, ems_strategy="rule_based", assumptions=assump_dhw
+    )
+    sim_ae_mpc = run_house_simulation(
+        ae_house, weather_full, market_full, tariff, ems_strategy="cost_optimal_mpc", assumptions=assump_dhw
+    )
+
+    assert calc.evaluate(sim_ae_rb).gas_consumption_m3 == 0.0
+    assert calc.evaluate(sim_ae_mpc).gas_consumption_m3 == 0.0
+    assert float(sim_ae_rb["dhw_hp_el_kw"].sum() * DT_HOURS) > 500.0
+
+    # Weekly 200 L tank heating from 50 -> 62 C: ~2.791 kWh/week * 52 weeks ≈ 145 kWh/yr
+    leg_kwh_yr = float(sim_ae_rb["dhw_legionella_el_kw"].sum() * DT_HOURS)
+    expected_leg = 52.0 * (200.0 * 1.163 * 12.0 / 1000.0)
+    assert expected_leg * 0.90 <= leg_kwh_yr <= expected_leg * 1.10
+
+    # Smart EMS schedules DHW charging at strictly lower average EPEX price than Rule-Based
+    epex = sim_ae_rb["epex_actual_eur_mwh"].to_numpy(dtype=float)
+    avg_epex_rb = float(np.sum(sim_ae_rb["dhw_hp_el_kw"].to_numpy() * epex) / sim_ae_rb["dhw_hp_el_kw"].sum())
+    avg_epex_mpc = float(np.sum(sim_ae_mpc["dhw_hp_el_kw"].to_numpy() * epex) / sim_ae_mpc["dhw_hp_el_kw"].sum())
+    assert avg_epex_mpc < avg_epex_rb - 15.0

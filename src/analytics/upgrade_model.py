@@ -14,7 +14,7 @@ from src.analytics.mca import CapExAssumptions
 from src.analytics.simulation_runner import SimulationAssumptions, apply_insulation_upgrade
 from src.shared.contracts import HouseConfig
 
-Orientation = Literal["south", "east_west"]
+Orientation = Literal["south", "east_west", "east", "west"]
 HpChoice = Literal["none", "hybrid", "all_electric"]
 HpUpgradeChoice = Literal["keep", "hybrid", "all_electric"]
 EvMode = Literal["none", "dumb", "smart"]
@@ -310,7 +310,12 @@ def measure_label(
             return "Upgrade Hybride → All-Electric WP"
         return "All-Electric warmtepomp" if target == "all_electric" else "Hybride warmtepomp"
     if measure_key == "pv":
-        orient_lbl = "Zuid" if upgrade.extra_pv_orientation == "south" else "Oost-West"
+        orient_lbl = {
+            "south": "Zuid",
+            "east_west": "Oost-West",
+            "east": "Oost",
+            "west": "West",
+        }.get(upgrade.extra_pv_orientation, str(upgrade.extra_pv_orientation))
         prefix = "Uitbreiding PV" if existing.pv_kwp > 1e-6 else "Zonnepanelen"
         return f"{prefix} (+{upgrade.extra_pv_kwp:.1f} kWp {orient_lbl})"
     if measure_key == "battery":

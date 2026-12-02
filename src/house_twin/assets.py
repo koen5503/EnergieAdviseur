@@ -114,15 +114,17 @@ def _poa_irradiance_w_m2(
 def calculate_pv_generation_kw(
     ghi_w_m2: float,
     pv_kwp: float,
-    pv_orientation: Literal["south", "east_west"] = "south",
+    pv_orientation: Literal["south", "east_west", "east", "west"] = "south",
     temp_out_c: float = 15.0,
     timestamp: Optional[Union[datetime, pd.Timestamp]] = None,
 ) -> float:
     """Calculates rooftop PV AC generation [kW] before curtailment.
 
-    When `timestamp` is provided, uses solar azimuth/elevation transposition so
-    `'east_west'` yields higher morning/late-afternoon output and a lower, flatter
-    midday peak compared to `'south'`.
+    When `timestamp` is provided, uses solar azimuth/elevation transposition so:
+    - `'south'` peaks around solar noon (~13:00 CEST)
+    - `'east'` peaks in the morning (`hour < 13`, azimuth 90 deg)
+    - `'west'` peaks in the afternoon (`hour > 13`, azimuth 270 deg)
+    - `'east_west'` equals the 50/50 split `0.5 * (east + west)` with broader spread.
 
     Parameters
     ----------
@@ -130,7 +132,7 @@ def calculate_pv_generation_kw(
         Global Horizontal Irradiance [W/m^2].
     pv_kwp : float
         Installed rooftop PV peak capacity [kWp].
-    pv_orientation : {'south', 'east_west'}, default 'south'
+    pv_orientation : {'south', 'east_west', 'east', 'west'}, default 'south'
         Roof array orientation.
     temp_out_c : float, default 15.0
         Ambient temperature [deg C] for PV cell thermal derating.
@@ -152,12 +154,16 @@ def calculate_pv_generation_kw(
             g_poa = ghi_w_m2 * (0.95 if pv_orientation == "south" else 0.90)
         elif pv_orientation == "south":
             g_poa = _poa_irradiance_w_m2(ghi_w_m2, elev_rad, azimuth_rad, PV_TILT_SOUTH_DEG, 180.0)
+        elif pv_orientation == "east":
+            g_poa = _poa_irradiance_w_m2(ghi_w_m2, elev_rad, azimuth_rad, PV_TILT_EAST_WEST_DEG, 90.0)
+        elif pv_orientation == "west":
+            g_poa = _poa_irradiance_w_m2(ghi_w_m2, elev_rad, azimuth_rad, PV_TILT_EAST_WEST_DEG, 270.0)
         else:
             g_east = _poa_irradiance_w_m2(ghi_w_m2, elev_rad, azimuth_rad, PV_TILT_EAST_WEST_DEG, 90.0)
             g_west = _poa_irradiance_w_m2(ghi_w_m2, elev_rad, azimuth_rad, PV_TILT_EAST_WEST_DEG, 270.0)
             g_poa = 0.5 * (g_east + g_west)
     else:
-        orientation_factor = 1.0 if pv_orientation == "south" else 0.88
+        orientation_factor = 1.0 if pv_orientation == "south" else 0.84
         g_poa = ghi_w_m2 * orientation_factor
 
     # Cell temperature thermal derating (-0.4%/K above 25 C) + inverter efficiency

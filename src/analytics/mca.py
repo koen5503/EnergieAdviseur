@@ -197,7 +197,12 @@ def estimate_capex_breakdown(
     if extra_pv > 1e-6:
         pv_fixed = assumptions.pv_fixed_eur if ref_pv <= 1e-6 else 0.0
         pv_cost = pv_fixed + extra_pv * assumptions.pv_eur_per_kwp
-        orient_txt = "Zuid (piek ~13:00)" if house_config.pv_orientation == "south" else "Oost-West (~84% piek, bredere spreiding)"
+        orient_txt = {
+            "south": "Zuid (piek ~13:00)",
+            "east_west": "Oost-West (~84% opbrengst, brede spreiding)",
+            "east": "Oost (~84% opbrengst, ochtendpiek)",
+            "west": "West (~84% opbrengst, namiddagpiek)",
+        }.get(house_config.pv_orientation, house_config.pv_orientation)
         formula = (
             f"€ {pv_fixed:.0f} vast + {extra_pv:.1f} × € {assumptions.pv_eur_per_kwp:.0f}/kWp"
             if pv_fixed > 0.0

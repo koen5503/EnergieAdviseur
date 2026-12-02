@@ -19,6 +19,7 @@ from src.analytics.tariffs import (
     DEFAULT_BOILER_EFFICIENCY,
     DEFAULT_GAS_ENERGY_TAX_EUR_M3,
     DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3,
+    GAS_GCV_KWH_PER_M3,
     TariffCalculator,
     estimate_consumer_gas_price_eur_m3,
 )
@@ -59,6 +60,12 @@ class SimulationAssumptions:
     gas_energy_tax_eur_m3: float = DEFAULT_GAS_ENERGY_TAX_EUR_M3  # Dutch gas tax excl. VAT [EUR/m^3]
     gas_supplier_markup_eur_m3: float = DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3  # Gas markup excl. VAT [EUR/m^3]
     all_electric_backup_max_kw: float = 6.0  # Max COP=1 electric backup heater for all-electric HP [kW_el = kW_th]
+    # Domestic Hot Water (DHW / Tapwater) & Weekly Anti-Legionella Cycle (COP = 1)
+    dhw_gas_m3_year: float = 0.0  # Annual DHW gas equivalent [m^3/yr] (default 0.0 for unit-test compat; 280 in UI)
+    dhw_tank_liters: float = 200.0  # All-electric DHW buffer tank volume [L]
+    dhw_supply_temp_c: float = 52.0  # Fixed high condensation temperature for WP DHW charging [deg C]
+    legionella_temp_c: float = 62.0  # Anti-legionella target temperature (>= 60 C) [deg C]
+    legionella_cycles_per_week: int = 1  # Number of weekly COP=1 anti-legionella tank heating cycles [-]
 
 # ---------------------------------------------------------------------------
 # Official 2026 / 2030 / 2032 / 2050 Market Scenario Presets (docs/architecture.md)
@@ -230,19 +237,156 @@ def _generate_base_load_and_ev_schedule(
     return base_load, ev_connected, ev_depletion_kwh
 
 
-def _pv_generation_profile(
+def _pv_profile_for_orientation(
     ghi: np.ndarray,
     hours: np.ndarray,
     pv_kwp: float,
-    orientation: Literal["south", "east_west"],
+    orientation: Literal["south", "east_west", "east", "west"],
 ) -> np.ndarray:
-    """Computes 15-minute PV generation [kW] for a given capacity and orientation."""
+    """Computes 15-minute PV generation [kW] for 'south', 'east_west', 'east', or 'west'.
+
+    Ensures exact symmetry: `0.5 * east + 0.5 * west == east_west`, with `'east'` peaking
+    in the morning (`hour < 13`) and `'west'` peaking in the afternoon (`hour > 13`).
+    """
     if pv_kwp <= 0.0:
         return np.zeros(len(ghi), dtype=float)
+    if orientation == "south":
+        return (ghi / 1000.0) * pv_kwp
+
+    ew_factor = np.clip(0.84 + 0.10 * np.cos(2.0 * np.pi * (hours - 13.0) / 12.0), 0.72, 0.92)
     if orientation == "east_west":
-        ew_factor = np.clip(0.84 + 0.10 * np.cos(2.0 * np.pi * (hours - 13.0) / 12.0), 0.72, 0.92)
         return (ghi / 1000.0) * pv_kwp * ew_factor
-    return (ghi / 1000.0) * pv_kwp
+
+    # Morning/afternoon asymmetry symmetric around solar noon (~13:00 CEST), zero-mean across day
+    asym = 0.28 * np.tanh((13.0 - hours) / 2.5)
+    if orientation == "east":
+        return (ghi / 1000.0) * pv_kwp * (ew_factor * (1.0 + asym))
+    # orientation == "west"
+    return (ghi / 1000.0) * pv_kwp * (ew_factor * (1.0 - asym))
+
+
+_pv_generation_profile = _pv_profile_for_orientation
+
+
+def _build_dhw_and_legionella_schedules(
+    ts_dt: pd.Series,
+    epex: np.ndarray,
+    pv_gen: np.ndarray,
+    base_load: np.ndarray,
+    tariff_config: TariffConfig,
+    ems_strategy: str,
+    is_hybrid: bool,
+    has_hp: bool,
+    assumptions: SimulationAssumptions,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Builds 15-minute DHW gas demand [kW_th], WP boiler target [kW_th], and COP=1 legionella [kW_el]."""
+    n = len(ts_dt)
+    dhw_gas_kw_th = np.zeros(n, dtype=float)
+    dhw_hp_target_kw_th = np.zeros(n, dtype=float)
+    dhw_leg_el_sched = np.zeros(n, dtype=float)
+
+    if assumptions.dhw_gas_m3_year <= 0.0 or n == 0:
+        return dhw_gas_kw_th, dhw_hp_target_kw_th, dhw_leg_el_sched
+
+    q_dhw_year_kwh_th = assumptions.dhw_gas_m3_year * GAS_GCV_KWH_PER_M3 * assumptions.boiler_efficiency
+    q_dhw_day_base = q_dhw_year_kwh_th / 365.0
+
+    hours = ts_dt.dt.hour.to_numpy() + ts_dt.dt.minute.to_numpy() / 60.0
+    doy = ts_dt.dt.day_of_year.to_numpy(dtype=float)
+    dow = ts_dt.dt.day_of_week.to_numpy()
+    # +/-15% seasonal modulation (colder mains water in winter around Jan 20)
+    season_mod = 1.0 + 0.15 * np.cos(2.0 * np.pi * (doy - 20.0) / 365.0)
+
+    # Group indices by calendar day (year * 1000 + doy)
+    day_keys = ts_dt.dt.year.to_numpy() * 1000 + ts_dt.dt.day_of_year.to_numpy()
+    _, day_starts = np.unique(day_keys, return_index=True)
+    day_starts = np.sort(day_starts)
+    day_ends = np.append(day_starts[1:], n)
+
+    # 1. CV-ketel or Hybrid WP -> DHW served directly by gas boiler (does NOT warm living room)
+    if is_hybrid or not has_hp:
+        morning_mask = (hours >= 7.0) & (hours < 8.5)
+        evening_mask = (hours >= 19.0) & (hours < 20.5)
+        for s_idx, e_idx in zip(day_starts, day_ends):
+            day_len = e_idx - s_idx
+            q_day = q_dhw_day_base * float(season_mod[s_idx]) * (day_len / 96.0)
+            m_pos = np.where(morning_mask[s_idx:e_idx])[0] + s_idx
+            e_pos = np.where(evening_mask[s_idx:e_idx])[0] + s_idx
+            if len(m_pos) > 0:
+                dhw_gas_kw_th[m_pos] = (0.60 * q_day) / (len(m_pos) * DT_HOURS)
+            if len(e_pos) > 0:
+                dhw_gas_kw_th[e_pos] = (0.40 * q_day) / (len(e_pos) * DT_HOURS)
+            if len(m_pos) == 0 and len(e_pos) == 0 and day_len > 0:
+                dhw_gas_kw_th[s_idx:e_idx] = q_day / (day_len * DT_HOURS)
+        return dhw_gas_kw_th, dhw_hp_target_kw_th, dhw_leg_el_sched
+
+    # 2. All-Electric WP -> Daily WP boiler charging + weekly COP=1 anti-legionella cycle
+    is_smart_dhw = ems_strategy in ("cost_optimal_mpc", "self_consumption")
+    is_dynamic = tariff_config.tariff_type == "dynamic"
+
+    # Effective marginal electricity cost score per quarter for smart DHW / legionella scheduling
+    pv_surplus = np.maximum(0.0, pv_gen - base_load)
+    if is_dynamic:
+        epex_kwh = epex / 1000.0
+        imp_proxy = (epex_kwh + tariff_config.supplier_markup_eur_kwh + tariff_config.energy_tax_eur_kwh) * (
+            1.0 + tariff_config.vat_rate
+        )
+        exp_proxy = epex_kwh - tariff_config.feed_in_fee_eur_kwh
+        # Prefer PV surplus quarters (opportunity cost = export credit) and low EPEX quarters
+        smart_score = np.where(pv_surplus > 0.5, exp_proxy - 0.02 * np.minimum(pv_surplus, 4.0), imp_proxy)
+    else:
+        is_offpeak = (hours >= 21.0) | (hours < 7.0) | (dow >= 5)
+        smart_score = np.where(pv_surplus > 0.5, -1.0 - 0.1 * pv_surplus, np.where(is_offpeak, 0.1, 0.5))
+
+    # Weekly anti-legionella target weekdays (evenly spaced, always includes Sunday=6 when cycles>=1)
+    cycles = min(7, max(0, int(assumptions.legionella_cycles_per_week)))
+    leg_dows = {int((6 - round(i * 7.0 / cycles)) % 7) for i in range(cycles)} if cycles > 0 else set()
+    e_leg_kwh = (
+        max(0.0, float(assumptions.dhw_tank_liters))
+        * 1.163
+        * max(0.0, float(assumptions.legionella_temp_c) - 50.0)
+        / 1000.0
+    )
+
+    rb_morn = (hours >= 8.0) & (hours < 9.0)
+    rb_eve = (hours >= 20.0) & (hours < 21.0)
+    rb_leg = (hours >= 13.0) & (hours < 14.0)
+
+    for s_idx, e_idx in zip(day_starts, day_ends):
+        day_len = e_idx - s_idx
+        q_day = q_dhw_day_base * float(season_mod[s_idx]) * (day_len / 96.0)
+        if is_smart_dhw:
+            k_slots = min(6, day_len)
+            day_scores = smart_score[s_idx:e_idx]
+            best_rel = np.argpartition(day_scores, k_slots - 1)[:k_slots]
+            dhw_hp_target_kw_th[s_idx + best_rel] = q_day / (k_slots * DT_HOURS)
+        else:
+            m_pos = np.where(rb_morn[s_idx:e_idx])[0] + s_idx
+            e_pos = np.where(rb_eve[s_idx:e_idx])[0] + s_idx
+            if len(m_pos) > 0:
+                dhw_hp_target_kw_th[m_pos] = (0.60 * q_day) / (len(m_pos) * DT_HOURS)
+            if len(e_pos) > 0:
+                dhw_hp_target_kw_th[e_pos] = (0.40 * q_day) / (len(e_pos) * DT_HOURS)
+            if len(m_pos) == 0 and len(e_pos) == 0 and day_len > 0:
+                dhw_hp_target_kw_th[s_idx:e_idx] = q_day / (day_len * DT_HOURS)
+
+        # Anti-legionella 1-hour run (4 consecutive quarters) on scheduled weekdays
+        if e_leg_kwh > 1e-6 and int(dow[s_idx]) in leg_dows and day_len >= 4:
+            if is_smart_dhw:
+                day_scores = smart_score[s_idx:e_idx]
+                # Rolling 4-quarter block sum to find cheapest/sunniest consecutive hour
+                csum = np.cumsum(np.insert(day_scores, 0, 0.0))
+                block_sums = csum[4:] - csum[:-4]
+                best_start = int(np.argmin(block_sums))
+                dhw_leg_el_sched[s_idx + best_start : s_idx + best_start + 4] = e_leg_kwh / (4.0 * DT_HOURS)
+            else:
+                l_pos = np.where(rb_leg[s_idx:e_idx])[0] + s_idx
+                if len(l_pos) > 0:
+                    dhw_leg_el_sched[l_pos] = e_leg_kwh / (len(l_pos) * DT_HOURS)
+                else:
+                    dhw_leg_el_sched[s_idx : s_idx + 4] = e_leg_kwh / (4.0 * DT_HOURS)
+
+    return dhw_gas_kw_th, dhw_hp_target_kw_th, dhw_leg_el_sched
 
 
 def run_house_simulation(
@@ -255,7 +399,7 @@ def run_house_simulation(
     perfect_foresight: bool = False,
     assumptions: SimulationAssumptions = SimulationAssumptions(),
     extra_pv_kwp: float = 0.0,
-    extra_pv_orientation: Literal["south", "east_west"] = "south",
+    extra_pv_orientation: Literal["south", "east_west", "east", "west"] = "south",
     ev_smart_charging: Optional[bool] = None,
 ) -> pd.DataFrame:
     """Simulates a residential dwelling at 15-minute resolution over the given weather/market frame.
@@ -344,6 +488,27 @@ def run_house_simulation(
     supply_temp_actual = compute_supply_temp_array(temp_out, design_supply_temp_c=house_config.supply_temp_c)
     cop_arr = compute_cop_array(temp_out, supply_temp_c=house_config.supply_temp_c, hp_type=house_config.hp_type)
 
+    # Fixed high-temperature Carnot COP for All-Electric DHW boiler charging (no heating-curve drop)
+    t_cond_dhw_k = float(assumptions.dhw_supply_temp_c) + 5.0 + 273.15
+    t_evap_dhw_k = temp_out - 5.0 + 273.15
+    dt_dhw_k = np.maximum(10.0, t_cond_dhw_k - t_evap_dhw_k)
+    frost_dhw = np.clip((2.0 - temp_out) / 7.0, 0.0, 1.0)
+    defrost_dhw = np.where(temp_out < 2.0, 1.0 - 0.08 * frost_dhw, 1.0)
+    cop_dhw_arr = np.clip(0.45 * (t_cond_dhw_k / dt_dhw_k) * defrost_dhw, 1.5, 5.5)
+
+    # DHW (tapwater) and weekly COP=1 anti-legionella schedules
+    dhw_gas_kw_th_sched, dhw_hp_target_kw_th_sched, dhw_leg_el_sched = _build_dhw_and_legionella_schedules(
+        ts_dt=ts_dt,
+        epex=epex,
+        pv_gen=pv_gen,
+        base_load=base_load,
+        tariff_config=tariff_config,
+        ems_strategy=ems_strategy,
+        is_hybrid=(house_config.hp_type == "hybrid"),
+        has_hp=(house_config.hp_max_th_kw > 0.0),
+        assumptions=assumptions,
+    )
+
     # Rolling daily price thresholds for MPC and/or smart EV charging
     is_dynamic = tariff_config.tariff_type == "dynamic"
     is_mpc = ems_strategy == "cost_optimal_mpc" and is_dynamic
@@ -372,6 +537,10 @@ def run_house_simulation(
     hp_th_arr = np.zeros(n, dtype=float)
     hp_el_arr = np.zeros(n, dtype=float)
     hp_backup_el_arr = np.zeros(n, dtype=float)
+    dhw_gas_arr = np.zeros(n, dtype=float)
+    dhw_hp_th_arr = np.zeros(n, dtype=float)
+    dhw_hp_el_arr = np.zeros(n, dtype=float)
+    dhw_leg_el_arr = np.zeros(n, dtype=float)
     batt_charge_arr = np.zeros(n, dtype=float)
     ev_charge_arr = np.zeros(n, dtype=float)
     pv_curtail_arr = np.zeros(n, dtype=float)
@@ -422,7 +591,13 @@ def run_house_simulation(
         # Hybrid (gas boiler backup) vs All-Electric (COP=1 electric backup element) split
         q_hp_th = 0.0
         q_backup_th = 0.0
-        hp_backup_el_kw = 0.0
+        space_backup_el_kw = 0.0
+        dhw_backup_el_kw = 0.0
+        dhw_gas_kw = float(dhw_gas_kw_th_sched[t])
+        dhw_hp_th_kw = 0.0
+        dhw_hp_el_kw = 0.0
+        dhw_leg_el_kw = float(dhw_leg_el_sched[t])
+
         if hp_max_th > 0.0 and q_need_th > 0.0:
             if is_hybrid and (temp_out[t] < bivalent_temp or (is_mpc and epex[t] > 180.0)):
                 # Bivalent switch / peak-price switch: HP supplies partial base, gas boiler covers rest
@@ -435,18 +610,31 @@ def run_house_simulation(
                         q_backup_th = q_need_th - hp_max_th
                     else:
                         # All-electric COP=1 immersion/backup element (0 gas!)
-                        hp_backup_el_kw = min(q_need_th - hp_max_th, ae_backup_max_kw)
+                        space_backup_el_kw = min(q_need_th - hp_max_th, ae_backup_max_kw)
         elif is_hybrid and q_need_th > 0.0:
             q_backup_th = q_need_th
 
+        # All-Electric WP DHW boiler charging shares total WP thermal capacity `hp_max_th`
+        q_dhw_want = float(dhw_hp_target_kw_th_sched[t])
+        if (not is_hybrid) and hp_max_th > 0.0 and q_dhw_want > 0.0:
+            hp_rem_th = max(0.0, hp_max_th - q_hp_th)
+            dhw_hp_th_kw = min(q_dhw_want, hp_rem_th)
+            dhw_hp_el_kw = dhw_hp_th_kw / cop_dhw_arr[t]
+            q_dhw_short = q_dhw_want - dhw_hp_th_kw
+            if q_dhw_short > 1e-6:
+                rem_bk_kw = max(0.0, ae_backup_max_kw - space_backup_el_kw)
+                dhw_backup_el_kw = min(q_dhw_short, rem_bk_kw)
+
+        hp_backup_el_kw = space_backup_el_kw + dhw_backup_el_kw
         hp_el_kw = q_hp_th / cop_arr[t]
+        total_dhw_el_kw = dhw_hp_el_kw + dhw_leg_el_kw
 
         # EV charging decision (supports independent smart price/PV EV charging vs dumb charging)
         ev_charge_kw = 0.0
         if ev_kwh > 0.0 and ev_connected[t] and cur_ev_soc < 0.85:
             max_need_kw = (0.85 - cur_ev_soc) * ev_kwh / (DT_HOURS * 0.92)
             if smart_ev:
-                pv_surplus_ev = max(0.0, pv_gen[t] - base_load[t] - hp_el_kw - hp_backup_el_kw)
+                pv_surplus_ev = max(0.0, pv_gen[t] - base_load[t] - hp_el_kw - hp_backup_el_kw - total_dhw_el_kw)
                 if is_dynamic:
                     if epex[t] <= p_low[t] or cur_ev_soc < 0.35:
                         ev_charge_kw = min(ev_max_kw, max_need_kw)
@@ -466,7 +654,7 @@ def run_house_simulation(
                 ev_charge_kw = min(min(ev_max_kw, 7.4), max_need_kw)
 
         # Battery dispatch decision
-        net_before_batt = base_load[t] + hp_el_kw + hp_backup_el_kw + ev_charge_kw - pv_gen[t]
+        net_before_batt = base_load[t] + hp_el_kw + hp_backup_el_kw + total_dhw_el_kw + ev_charge_kw - pv_gen[t]
         batt_kw = 0.0
         if batt_kwh > 0.0 and batt_max_kw > 0.0:
             if net_before_batt < 0.0 and cur_batt_soc < 0.95:
@@ -491,7 +679,9 @@ def run_house_simulation(
             if ev_charge_kw > 0.0 and excess > 0.0:
                 cut = min(ev_charge_kw, excess)
                 ev_charge_kw -= cut
-            net_attempt = base_load[t] + hp_el_kw + hp_backup_el_kw + ev_charge_kw + batt_kw - pv_gen[t]
+            net_attempt = (
+                base_load[t] + hp_el_kw + hp_backup_el_kw + total_dhw_el_kw + ev_charge_kw + batt_kw - pv_gen[t]
+            )
 
         # Smart PV export curtailment when export credit is negative (avoid paying to feed in)
         pv_curtail = 0.0
@@ -501,7 +691,7 @@ def run_house_simulation(
                 pv_curtail = min(pv_gen[t], -net_attempt)
                 net_attempt += pv_curtail
 
-        # Main 3x25A fuse enforcement (17.25 kW): shed EV -> battery charge -> COP=1 backup element
+        # Main 3x25A fuse enforcement (17.25 kW): shed EV -> battery -> legionella -> COP=1 backup -> DHW HP
         clamped = False
         if net_attempt > fuse_kw:
             clamped = True
@@ -514,13 +704,34 @@ def run_house_simulation(
                 cut = min(batt_kw, excess)
                 batt_kw -= cut
                 excess -= cut
+            if dhw_leg_el_kw > 0.0 and excess > 0.0:
+                cut = min(dhw_leg_el_kw, excess)
+                dhw_leg_el_kw -= cut
+                excess -= cut
             if hp_backup_el_kw > 0.0 and excess > 0.0:
                 cut = min(hp_backup_el_kw, excess)
-                hp_backup_el_kw -= cut
+                # Shed DHW backup portion first, then space backup portion
+                cut_dhw_bk = min(dhw_backup_el_kw, cut)
+                dhw_backup_el_kw -= cut_dhw_bk
+                space_backup_el_kw = max(0.0, space_backup_el_kw - (cut - cut_dhw_bk))
+                hp_backup_el_kw = space_backup_el_kw + dhw_backup_el_kw
                 excess -= cut
+            if dhw_hp_el_kw > 0.0 and excess > 0.0:
+                cut = min(dhw_hp_el_kw, excess)
+                dhw_hp_el_kw -= cut
+                dhw_hp_th_kw = max(0.0, dhw_hp_el_kw * cop_dhw_arr[t])
+                excess -= cut
+            total_dhw_el_kw = dhw_hp_el_kw + dhw_leg_el_kw
             net_attempt = min(
                 fuse_kw,
-                base_load[t] + hp_el_kw + hp_backup_el_kw + ev_charge_kw + batt_kw - pv_gen[t] + pv_curtail,
+                base_load[t]
+                + hp_el_kw
+                + hp_backup_el_kw
+                + total_dhw_el_kw
+                + ev_charge_kw
+                + batt_kw
+                - pv_gen[t]
+                + pv_curtail,
             )
         elif net_attempt < -fuse_kw:
             clamped = True
@@ -529,8 +740,8 @@ def run_house_simulation(
             net_attempt = -fuse_kw
 
         # Integrate 2R2C thermal state (semi-implicit stabilized step)
-        # All-electric backup element delivers heat at COP=1 (hp_backup_el_kw kW_th)
-        q_total_air = q_hp_th + hp_backup_el_kw + q_backup_th + q_solar + q_internal
+        # Note: DHW (gas or boiler) heats tap water and does NOT heat the indoor room air!
+        q_total_air = q_hp_th + space_backup_el_kw + q_backup_th + q_solar + q_internal
         d_air = (DT_HOURS / c_air) * (-q_loss + q_mass + q_total_air)
         d_mass = (DT_HOURS / c_mass) * (-q_mass)
         cur_t_air = float(np.clip(cur_t_air + d_air, 10.0, 32.0))
@@ -551,12 +762,16 @@ def run_house_simulation(
         ev_soc[t] = cur_ev_soc
         grid_import[t] = max(0.0, net_attempt)
         grid_export[t] = max(0.0, -net_attempt)
-        backup_heat[t] = q_backup_th
+        backup_heat[t] = q_backup_th + dhw_gas_kw
         fuse_clamped[t] = clamped
         q_heat_demand[t] = q_need_th
         hp_th_arr[t] = q_hp_th
         hp_el_arr[t] = hp_el_kw
         hp_backup_el_arr[t] = hp_backup_el_kw
+        dhw_gas_arr[t] = dhw_gas_kw
+        dhw_hp_th_arr[t] = dhw_hp_th_kw
+        dhw_hp_el_arr[t] = dhw_hp_el_kw
+        dhw_leg_el_arr[t] = dhw_leg_el_kw
         batt_charge_arr[t] = batt_kw
         ev_charge_arr[t] = ev_charge_kw
         pv_curtail_arr[t] = pv_curtail
@@ -581,6 +796,10 @@ def run_house_simulation(
             "hp_th_kw": np.round(hp_th_arr, 3),
             "hp_el_kw": np.round(hp_el_arr, 3),
             "hp_backup_el_kw": np.round(hp_backup_el_arr, 3),
+            "dhw_gas_kw_th": np.round(dhw_gas_arr, 3),
+            "dhw_hp_th_kw": np.round(dhw_hp_th_arr, 3),
+            "dhw_hp_el_kw": np.round(dhw_hp_el_arr, 3),
+            "dhw_legionella_el_kw": np.round(dhw_leg_el_arr, 3),
             "cop": np.round(cop_arr, 3),
             "supply_temp_actual_c": np.round(supply_temp_actual, 2),
             "battery_charge_kw": np.round(batt_charge_arr, 3),

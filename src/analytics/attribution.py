@@ -33,6 +33,7 @@ from src.analytics.simulation_runner import (
 )
 from src.analytics.tariffs import (
     AnnualBillBreakdown,
+    GAS_GCV_KWH_PER_M3,
     TariffCalculator,
     estimate_consumer_gas_price_eur_m3,
 )
@@ -74,9 +75,12 @@ class MeasureAttribution:
     delta_peak_heat_kw_th: float = 0.0
     delta_gas_m3: float = 0.0
     delta_import_kwh: float = 0.0
-    # Heat pump
+    # Heat pump & DHW (tapwater + weekly COP=1 legionella)
     delta_hp_el_kwh: float = 0.0
     hp_backup_el_kwh: float = 0.0
+    dhw_gas_saved_m3: float = 0.0
+    dhw_hp_el_kwh: float = 0.0
+    dhw_legionella_el_kwh: float = 0.0
     realized_scop: Optional[float] = None
     avg_hp_import_price_eur_kwh: Optional[float] = None
     # Extra PV
@@ -309,35 +313,47 @@ def _build_measure_attribution(
     delta_import_kwh = round(after_bill.total_import_kwh - before_bill.total_import_kwh, 1)
     delta_peak_import_kw = round(after_bill.peak_grid_import_kw - before_bill.peak_grid_import_kw, 2)
 
-    # Heat pump metrics (including optional all-electric COP=1 backup element in system SCOP)
-    hp_el_before_arr = before_sim["hp_el_kw"].to_numpy(dtype=float)
-    hp_bk_before_arr = (
-        before_sim["hp_backup_el_kw"].to_numpy(dtype=float)
-        if "hp_backup_el_kw" in before_sim.columns
-        else np.zeros_like(hp_el_before_arr)
-    )
-    hp_el_after_arr = after_sim["hp_el_kw"].to_numpy(dtype=float)
-    hp_bk_after_arr = (
-        after_sim["hp_backup_el_kw"].to_numpy(dtype=float)
-        if "hp_backup_el_kw" in after_sim.columns
-        else np.zeros_like(hp_el_after_arr)
-    )
-    hp_th_after_arr = after_sim["hp_th_kw"].to_numpy(dtype=float)
+    # Heat pump metrics (including space heating, all-electric COP=1 backup, DHW boiler & COP=1 legionella)
+    def _col(df: pd.DataFrame, name: str) -> np.ndarray:
+        return df[name].to_numpy(dtype=float) if name in df.columns else np.zeros(len(df), dtype=float)
 
-    hp_el_total_before = float(np.sum(hp_el_before_arr + hp_bk_before_arr) * DT_HOURS)
-    hp_el_total_after = float(np.sum(hp_el_after_arr + hp_bk_after_arr) * DT_HOURS)
+    hp_el_before_arr = _col(before_sim, "hp_el_kw")
+    hp_bk_before_arr = _col(before_sim, "hp_backup_el_kw")
+    dhw_hp_el_before_arr = _col(before_sim, "dhw_hp_el_kw")
+    dhw_leg_before_arr = _col(before_sim, "dhw_legionella_el_kw")
+    dhw_gas_before_arr = _col(before_sim, "dhw_gas_kw_th")
+
+    hp_el_after_arr = _col(after_sim, "hp_el_kw")
+    hp_bk_after_arr = _col(after_sim, "hp_backup_el_kw")
+    hp_th_after_arr = _col(after_sim, "hp_th_kw")
+    dhw_hp_th_after_arr = _col(after_sim, "dhw_hp_th_kw")
+    dhw_hp_el_after_arr = _col(after_sim, "dhw_hp_el_kw")
+    dhw_leg_after_arr = _col(after_sim, "dhw_legionella_el_kw")
+    dhw_gas_after_arr = _col(after_sim, "dhw_gas_kw_th")
+
+    hp_el_all_before = hp_el_before_arr + hp_bk_before_arr + dhw_hp_el_before_arr + dhw_leg_before_arr
+    hp_el_all_after = hp_el_after_arr + hp_bk_after_arr + dhw_hp_el_after_arr + dhw_leg_after_arr
+
+    hp_el_total_before = float(np.sum(hp_el_all_before) * DT_HOURS)
+    hp_el_total_after = float(np.sum(hp_el_all_after) * DT_HOURS)
     hp_backup_el_kwh = round(float(np.sum(hp_bk_after_arr) * DT_HOURS), 1)
-    hp_th_total_after = float(np.sum(hp_th_after_arr + hp_bk_after_arr) * DT_HOURS)
+    dhw_hp_el_kwh = round(float(np.sum(dhw_hp_el_after_arr) * DT_HOURS), 1)
+    dhw_legionella_el_kwh = round(float(np.sum(dhw_leg_after_arr) * DT_HOURS), 1)
+
+    dhw_gas_before_m3 = float(np.sum(dhw_gas_before_arr) * DT_HOURS) / (sim_assumptions.boiler_efficiency * GAS_GCV_KWH_PER_M3)
+    dhw_gas_after_m3 = float(np.sum(dhw_gas_after_arr) * DT_HOURS) / (sim_assumptions.boiler_efficiency * GAS_GCV_KWH_PER_M3)
+    dhw_gas_saved_m3 = round(max(0.0, dhw_gas_before_m3 - dhw_gas_after_m3), 1)
+
+    hp_th_total_after = float(
+        np.sum(hp_th_after_arr + hp_bk_after_arr + dhw_hp_th_after_arr + dhw_leg_after_arr) * DT_HOURS
+    )
 
     delta_hp_el_kwh = round(hp_el_total_after - hp_el_total_before, 1)
     realized_scop: Optional[float] = (
         round(hp_th_total_after / hp_el_total_after, 2) if hp_el_total_after > 1e-6 else None
     )
     avg_hp_price: Optional[float] = (
-        round(
-            float(np.sum((hp_el_after_arr + hp_bk_after_arr) * import_price * DT_HOURS)) / hp_el_total_after,
-            4,
-        )
+        round(float(np.sum(hp_el_all_after * import_price * DT_HOURS)) / hp_el_total_after, 4)
         if hp_el_total_after > 1e-6
         else None
     )
@@ -388,14 +404,17 @@ def _build_measure_attribution(
     elif measure_key == "heat_pump":
         scop_txt = f"{realized_scop:.2f}" if realized_scop is not None else "n.v.t."
         price_txt = f"€ {avg_hp_price:.2f}/kWh" if avg_hp_price is not None else "n.v.t."
-        bk_txt = (
-            f", incl. {hp_backup_el_kwh:,.0f} kWh elektrisch back-up element COP=1"
-            if hp_backup_el_kwh > 0.5
-            else ""
-        )
+        extras: list[str] = []
+        if dhw_hp_el_kwh > 0.5 or dhw_legionella_el_kwh > 0.5:
+            extras.append(
+                f"tapwater -{dhw_gas_saved_m3:,.0f} m³ gas → {dhw_hp_el_kwh:,.0f} kWh WP + {dhw_legionella_el_kwh:,.0f} kWh legionella COP=1"
+            )
+        if hp_backup_el_kwh > 0.5:
+            extras.append(f"{hp_backup_el_kwh:,.0f} kWh back-up element COP=1")
+        extra_txt = f", incl. {'; '.join(extras)}" if extras else ""
         summary = (
             f"Bespaart {abs(delta_gas_m3):,.0f} m³ gas door {delta_hp_el_kwh:+,.0f} kWh WP-elektra "
-            f"(systeem-SCOP {scop_txt}{bk_txt}, gem. stroomprijs {price_txt})."
+            f"(systeem-SCOP {scop_txt}{extra_txt}, gem. stroomprijs {price_txt})."
         )
     elif measure_key == "pv":
         scr_inc = (pv_self_consumed_kwh / delta_pv_gen_kwh * 100.0) if delta_pv_gen_kwh > 1e-6 else 0.0
@@ -453,6 +472,9 @@ def _build_measure_attribution(
         delta_import_kwh=delta_import_kwh,
         delta_hp_el_kwh=delta_hp_el_kwh,
         hp_backup_el_kwh=hp_backup_el_kwh,
+        dhw_gas_saved_m3=dhw_gas_saved_m3,
+        dhw_hp_el_kwh=dhw_hp_el_kwh,
+        dhw_legionella_el_kwh=dhw_legionella_el_kwh,
         realized_scop=realized_scop,
         avg_hp_import_price_eur_kwh=avg_hp_price,
         delta_pv_gen_kwh=delta_pv_gen_kwh,

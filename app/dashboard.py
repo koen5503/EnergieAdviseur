@@ -119,6 +119,12 @@ ASSUMPTION_DEFAULTS: dict[str, float | int] = {
     "battery_one_way_eff_pct": 94.0,
     "hybrid_bivalent_temp_c": 1.5,
     "all_electric_backup_max_kw": 6.0,
+    # Tapwater (DHW) & Weekly Anti-Legionella Cycle (COP = 1)
+    "dhw_gas_m3_year": 280.0,
+    "dhw_tank_liters": 200.0,
+    "dhw_supply_temp_c": 52.0,
+    "legionella_temp_c": 62.0,
+    "legionella_cycles_per_week": 1,
 }
 
 for _k, _v in ASSUMPTION_DEFAULTS.items():
@@ -170,6 +176,11 @@ sim_assumptions = SimulationAssumptions(
     gas_energy_tax_eur_m3=float(st.session_state["gas_energy_tax_eur_m3"]),
     gas_supplier_markup_eur_m3=float(st.session_state["gas_supplier_markup_eur_m3"]),
     all_electric_backup_max_kw=float(st.session_state["all_electric_backup_max_kw"]),
+    dhw_gas_m3_year=float(st.session_state["dhw_gas_m3_year"]),
+    dhw_tank_liters=float(st.session_state["dhw_tank_liters"]),
+    dhw_supply_temp_c=float(st.session_state["dhw_supply_temp_c"]),
+    legionella_temp_c=float(st.session_state["legionella_temp_c"]),
+    legionella_cycles_per_week=int(st.session_state["legionella_cycles_per_week"]),
 )
 
 
@@ -354,7 +365,7 @@ def _cached_pv_orientation_comparison(
     year: int,
     sim_assump: SimulationAssumptions,
 ) -> dict[str, dict]:
-    """Compares adding `compare_extra_kwp` on South vs East-West on top of the current dwelling."""
+    """Compares adding `compare_extra_kwp` across all 4 orientations (South, East-West, East, West)."""
     ex = _deserialize_existing(existing_tok)
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather = _cached_weather(year)
@@ -366,6 +377,7 @@ def _cached_pv_orientation_comparison(
         add_insulation=upgrade.add_insulation,
         hp_upgrade=upgrade.hp_upgrade,
         target_supply_temp_c=upgrade.target_supply_temp_c,
+        target_hp_max_th_kw=upgrade.target_hp_max_th_kw,
         extra_pv_kwp=0.0,
         extra_pv_orientation="south",
         extra_battery_kwh=upgrade.extra_battery_kwh,
@@ -385,13 +397,15 @@ def _cached_pv_orientation_comparison(
         ev_smart_charging=spec_ref.ev_smart_charging,
     )
     bill_ref = calc.evaluate(sim_ref)
+    ref_may_pv = sim_ref["pv_gen_kw"].iloc[127 * 96 : 134 * 96].to_numpy(dtype=float)
 
     results: dict[str, dict] = {}
-    for orient in ("south", "east_west"):
+    for orient in ("south", "east_west", "east", "west"):
         up_o = UpgradePackage(
             add_insulation=upgrade.add_insulation,
             hp_upgrade=upgrade.hp_upgrade,
             target_supply_temp_c=upgrade.target_supply_temp_c,
+            target_hp_max_th_kw=upgrade.target_hp_max_th_kw,
             extra_pv_kwp=compare_extra_kwp,
             extra_pv_orientation=orient,  # type: ignore[arg-type]
             extra_battery_kwh=upgrade.extra_battery_kwh,
@@ -416,16 +430,21 @@ def _cached_pv_orientation_comparison(
             ev_smart_charging=spec_o.ev_smart_charging,
         )
         bill_o = calc.evaluate(sim_o)
+        delta_pv = round(bill_o.total_pv_kwh - bill_ref.total_pv_kwh, 1)
+        delta_sc = round(max(0.0, bill_o.pv_self_consumed_kwh - bill_ref.pv_self_consumed_kwh), 1)
+        # Diurnal average profile across sunny May week (96 quarter-hours: 00:00..23:45) for the added PV array
+        may_added_pv = np.maximum(0.0, sim_o["pv_gen_kw"].iloc[127 * 96 : 134 * 96].to_numpy(dtype=float) - ref_may_pv)
+        diurnal_kw = may_added_pv.reshape(-1, 96).mean(axis=0)
         results[orient] = {
             "bill": bill_o,
             "savings_eur": round(bill_ref.total_annual_bill_eur - bill_o.total_annual_bill_eur, 2),
-            "delta_pv_kwh": round(bill_o.total_pv_kwh - bill_ref.total_pv_kwh, 1),
-            "delta_self_consumed_kwh": round(max(0.0, bill_o.pv_self_consumed_kwh - bill_ref.pv_self_consumed_kwh), 1),
+            "delta_pv_kwh": delta_pv,
+            "delta_self_consumed_kwh": delta_sc,
+            "delta_scr_pct": round((delta_sc / delta_pv * 100.0) if delta_pv > 1e-6 else 0.0, 1),
             "delta_export_kwh": round(max(0.0, bill_o.total_export_kwh - bill_ref.total_export_kwh), 1),
             "delta_feed_in_penalty_eur": round(bill_o.feed_in_penalty_eur - bill_ref.feed_in_penalty_eur, 2),
             "curtailed_kwh": round(float(np.sum(sim_o["pv_curtail_kw"].to_numpy(dtype=float)) * DT_HOURS), 1),
-            "may_pv_kw": sim_o["pv_gen_kw"].iloc[127 * 96 : 134 * 96].to_numpy(dtype=float),
-            "may_ts": sim_o["timestamp"].iloc[127 * 96 : 134 * 96].to_numpy(),
+            "diurnal_kw": diurnal_kw,
         }
     return results
 
@@ -617,14 +636,19 @@ with st.expander(
                 c_hp_el = e2.number_input("Bestaand WP [kWh/jr]", 0, 10000, 0, step=100, key="ex_c_hp_el")
                 c_area_e = e3.number_input("Oppervlak [m²]", 45, 300, 125, step=5, key="ex_c_area_e")
                 ec1, ec2 = st.columns(2)
-                c_sub_dhw = ec1.checkbox("Trek 300 m³ af (tapwater/koken)", value=True, key="ex_c_sub_dhw")
+                dhw_cur_m3 = float(st.session_state["dhw_gas_m3_year"])
+                c_sub_dhw = ec1.checkbox(
+                    f"Trek tapwater ({dhw_cur_m3:.0f} m³) af voor schilkalibratie",
+                    value=True,
+                    key="ex_c_sub_dhw",
+                )
                 c_scop = ec2.slider("SCOP bestaande WP", 2.0, 5.0, 3.5, step=0.1, disabled=(c_hp_el == 0), key="ex_c_scop")
                 custom_house_summary = build_house_from_energy_use(
                     annual_gas_m3=float(c_gas),
                     annual_hp_elec_kwh=float(c_hp_el),
                     existing_hp_scop=float(c_scop),
                     floor_area_m2=float(c_area_e),
-                    subtract_dhw_gas_m3=300.0 if c_sub_dhw else 0.0,
+                    subtract_dhw_gas_m3=dhw_cur_m3 if c_sub_dhw else 0.0,
                     boiler_efficiency=sim_assumptions.boiler_efficiency,
                     weather_df=_cal_weather,
                     target_indoor_temp_c=sim_assumptions.target_indoor_temp_c,
@@ -633,7 +657,7 @@ with st.expander(
                 # Auto-sync existing heating choice when user enters existing HP electricity > 0
                 _prev_hp_el = int(st.session_state.get("_prev_ex_c_hp_el", 0))
                 if c_hp_el > 0 and c_hp_el != _prev_hp_el:
-                    st.session_state["ex_hp_choice"] = "hybrid" if c_gas > 300 else "all_electric"
+                    st.session_state["ex_hp_choice"] = "hybrid" if c_gas > dhw_cur_m3 else "all_electric"
                 st.session_state["_prev_ex_c_hp_el"] = int(c_hp_el)
                 st.caption(
                     f"Gekalibreerde schil: `R_th = {base_envelope.r_th_k_kw:.2f} K/kW` "
@@ -691,17 +715,30 @@ with st.expander(
             else:
                 ex_supply_temp = float(base_envelope.supply_temp_c)
 
+            # Tapwater (DHW) slider — single source of truth for simulation and energy-bill calibration
+            st.slider(
+                "Tapwaterverbruik (gas-equivalent) [m³/jr]",
+                min_value=0.0,
+                max_value=700.0,
+                step=20.0,
+                key="dhw_gas_m3_year",
+                help=(
+                    "Jaarlijks warm tapwater (douchen/bad). Bij CV-ketel en Hybride WP wordt dit op gas geleverd; "
+                    "bij All-Electric via de WP-boiler (52 °C) incl. wekelijkse anti-legionella cyclus op COP = 1."
+                ),
+            )
+
             # Existing PV
-            pv_col1, pv_col2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
+            pv_col1, pv_col2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
             ex_pv_kwp = pv_col1.slider("Huidige PV [kWp]", 0.0, 12.0, 0.0, step=0.5, key="ex_pv_kwp")
             ex_pv_orient = pv_col2.segmented_control(
                 "Huidige PV-oriëntatie",
-                options=["south", "east_west"],
+                options=["south", "east_west", "east", "west"],
                 default="south",
                 required=True,
                 disabled=(ex_pv_kwp <= 0.0),
                 key="ex_pv_orient",
-                format_func=lambda x: "Zuid" if x == "south" else "Oost-West",
+                format_func=lambda x: {"south": "Zuid", "east_west": "Oost-West", "east": "Oost", "west": "West"}[x],
             )
 
             # Existing battery
@@ -816,18 +853,18 @@ with st.expander(
                 st.caption(f"Bestaande WP behouden · {_heating_curve_caption(eff_sup)}")
 
             # Extra PV
-            upv1, upv2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
+            upv1, upv2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
             up_extra_pv = upv1.slider(
                 "Extra zonnepanelen [+kWp]", 0.0, 12.0, 4.0, step=0.5, key="up_extra_pv"
             )
             up_extra_pv_orient = upv2.segmented_control(
-                "Oriëntatie uitbreiding",
-                options=["south", "east_west"],
+                "Oriëntatie extra PV",
+                options=["south", "east_west", "east", "west"],
                 default="east_west",
                 required=True,
                 disabled=(up_extra_pv <= 0.0),
                 key="up_extra_pv_orient",
-                format_func=lambda x: "Zuid" if x == "south" else "Oost-West",
+                format_func=lambda x: {"south": "Zuid", "east_west": "Oost-West", "east": "Oost", "west": "West"}[x],
             )
 
             # Extra Battery
@@ -1081,18 +1118,40 @@ if tab_overview.open:
             height="stretch",
         )
 
+        cand_sim_df = attribution_report.candidate_sim_df
         cand_backup_el_kwh = (
-            float(attribution_report.candidate_sim_df["hp_backup_el_kw"].sum() * DT_HOURS)
-            if "hp_backup_el_kw" in attribution_report.candidate_sim_df.columns
+            float(cand_sim_df["hp_backup_el_kw"].sum() * DT_HOURS)
+            if "hp_backup_el_kw" in cand_sim_df.columns
             else 0.0
         )
-        if cand_backup_el_kwh > 0.5:
+        cand_dhw_hp_el_kwh = (
+            float(cand_sim_df["dhw_hp_el_kw"].sum() * DT_HOURS)
+            if "dhw_hp_el_kw" in cand_sim_df.columns
+            else 0.0
+        )
+        cand_dhw_leg_el_kwh = (
+            float(cand_sim_df["dhw_legionella_el_kw"].sum() * DT_HOURS)
+            if "dhw_legionella_el_kw" in cand_sim_df.columns
+            else 0.0
+        )
+        if cand_backup_el_kwh > 0.5 or cand_dhw_hp_el_kwh > 0.5 or cand_dhw_leg_el_kwh > 0.5:
+            info_parts: list[str] = []
+            if cand_dhw_hp_el_kwh > 0.5 or cand_dhw_leg_el_kwh > 0.5:
+                info_parts.append(
+                    f"**Tapwater (DHW, All-Electric):** `{sim_assumptions.dhw_gas_m3_year:.0f} m³` tapwatergas "
+                    f"vervangen door `{cand_dhw_hp_el_kwh:,.0f} kWh/jr` WP-boilerlading "
+                    f"(@ `{sim_assumptions.dhw_supply_temp_c:.0f} °C`) + `{cand_dhw_leg_el_kwh:,.0f} kWh/jr` "
+                    f"wekelijkse anti-legionella run (`{sim_assumptions.legionella_temp_c:.0f} °C`, `COP = 1`, "
+                    f"`{sim_assumptions.dhw_tank_liters:.0f} L` vat)."
+                )
+            if cand_backup_el_kwh > 0.5:
+                info_parts.append(
+                    f"**Elektrisch back-up element (`COP = 1`):** `{cand_backup_el_kwh:,.0f} kWh/jr` bijstook "
+                    f"op de koudste uren (max `{sim_assumptions.all_electric_backup_max_kw:.1f} kW`, gas blijft `0 m³`)."
+                )
             st.info(
-                f"De all-electric warmtepomp (`{candidate_cfg.hp_max_th_kw:.1f} kW_th`) wordt tijdens de koudste "
-                f"uren ondersteund door het elektrische back-up element (`COP = 1`, max `{sim_assumptions.all_electric_backup_max_kw:.1f} kW`): "
-                f"**{cand_backup_el_kwh:,.0f} kWh/jr**. Dit telt mee in de elektriciteitsrekening, de 3×25A hoofdzekering "
-                f"en de systeem-SCOP, terwijl het gasverbruik op `0 m³` blijft.",
-                title="Elektrisch back-up element (COP = 1) actief",
+                " ".join(info_parts),
+                title="All-Electric tapwater, legionella & elektrisch back-up element",
             )
 
         # ---- Waterfall Ordering Selector & Chart ----
@@ -1227,6 +1286,7 @@ if tab_overview.open:
                             "Δ Gas [m³]": a.delta_gas_m3,
                             "Systeem-SCOP [-]": f"{a.realized_scop:.2f}" if a.realized_scop is not None else "—",
                             "Back-up COP=1 [kWh]": a.hp_backup_el_kwh,
+                            "Tapwater WP+leg [kWh]": round(a.dhw_hp_el_kwh + a.dhw_legionella_el_kwh, 1),
                             "Δ PV [kWh]": a.delta_pv_gen_kwh,
                             "PV eigen / exp [kWh]": f"{a.pv_self_consumed_kwh:,.0f} / {a.pv_exported_kwh:,.0f}",
                             "Batt. verschoven [kWh]": a.battery_discharged_kwh,
@@ -1572,11 +1632,14 @@ if tab_zoom.open:
             )
 
             # Build resampled plotting frame
-            hp_bk_series = (
-                n_p["hp_backup_el_kw"].to_numpy(dtype=float)
-                if "hp_backup_el_kw" in n_p.columns
-                else np.zeros(len(n_p), dtype=float)
-            )
+            def _opt_arr(df_src: pd.DataFrame, col_name: str) -> np.ndarray:
+                return df_src[col_name].to_numpy(dtype=float) if col_name in df_src.columns else np.zeros(len(df_src), dtype=float)
+
+            hp_bk_series = _opt_arr(n_p, "hp_backup_el_kw")
+            dhw_gas_series = _opt_arr(n_p, "dhw_gas_kw_th")
+            dhw_hp_th_series = _opt_arr(n_p, "dhw_hp_th_kw")
+            dhw_hp_el_series = _opt_arr(n_p, "dhw_hp_el_kw")
+            dhw_leg_el_series = _opt_arr(n_p, "dhw_legionella_el_kw")
             plot_df = pd.DataFrame(
                 {
                     "timestamp": pd.to_datetime(n_p["timestamp"]),
@@ -1587,7 +1650,11 @@ if tab_zoom.open:
                     "q_heat_new": n_p["q_heat_demand_kw_th"].to_numpy(dtype=float),
                     "hp_th_kw": n_p["hp_th_kw"].to_numpy(dtype=float),
                     "hp_backup_el_kw": hp_bk_series,
-                    "backup_heat_kw": n_p["backup_heat_kw"].to_numpy(dtype=float),
+                    "dhw_gas_kw_th": dhw_gas_series,
+                    "dhw_hp_th_kw": dhw_hp_th_series,
+                    "dhw_hp_el_kw": dhw_hp_el_series,
+                    "dhw_legionella_el_kw": dhw_leg_el_series,
+                    "backup_heat_kw": np.maximum(0.0, n_p["backup_heat_kw"].to_numpy(dtype=float) - dhw_gas_series),
                     "t_air_c": n_p["t_air_c"].to_numpy(dtype=float),
                     "temp_out_c": w_p["temp_out_c"].to_numpy(dtype=float),
                     "supply_temp_actual_c": n_p["supply_temp_actual_c"].to_numpy(dtype=float),
@@ -1702,6 +1769,16 @@ if tab_zoom.open:
                         go.Scatter(x=ts_x, y=plot_df["hp_backup_el_kw"], name="Back-up element COP=1 [kW_th]", line=dict(color="#d62728", dash="dashdot", width=1.8)),
                         secondary_y=False,
                     )
+                if plot_df["dhw_hp_th_kw"].max() > 0.0:
+                    fig_p2.add_trace(
+                        go.Scatter(x=ts_x, y=plot_df["dhw_hp_th_kw"], name="WP-boiler tapwater [kW_th]", line=dict(color="#17a2b8", width=1.6)),
+                        secondary_y=False,
+                    )
+                if plot_df["dhw_gas_kw_th"].max() > 0.0:
+                    fig_p2.add_trace(
+                        go.Scatter(x=ts_x, y=plot_df["dhw_gas_kw_th"], name="Tapwater gas [kW_th]", line=dict(color="#8c564b", dash="dot", width=1.4)),
+                        secondary_y=False,
+                    )
                 fig_p2.add_trace(
                     go.Scatter(x=ts_x, y=plot_df["t_air_c"], name="Binnentemp T_air [°C]", line=dict(color="#9467bd", width=1.6)),
                     secondary_y=True,
@@ -1748,6 +1825,14 @@ if tab_zoom.open:
                 if plot_df["hp_backup_el_kw"].max() > 0.0:
                     fig_p3.add_trace(
                         go.Scatter(x=ts_x, y=plot_df["hp_backup_el_kw"], name="Back-up element COP=1 (+) [kW]", line=dict(color="#d62728", dash="dashdot", width=1.8))
+                    )
+                if plot_df["dhw_hp_el_kw"].max() > 0.0:
+                    fig_p3.add_trace(
+                        go.Scatter(x=ts_x, y=plot_df["dhw_hp_el_kw"], name="WP-boiler tapwater (+) [kW]", line=dict(color="#17a2b8", width=1.7))
+                    )
+                if plot_df["dhw_legionella_el_kw"].max() > 0.0:
+                    fig_p3.add_trace(
+                        go.Scatter(x=ts_x, y=plot_df["dhw_legionella_el_kw"], name="Legionella 60+ °C COP=1 (+) [kW]", line=dict(color="#e377c2", dash="dash", width=1.9))
                     )
                 fig_p3.add_trace(
                     go.Scatter(x=ts_x, y=plot_df["ev_charge_kw"], name="EV laden (+) [kW]", line=dict(color="#9467bd", width=1.8))
@@ -1919,72 +2004,64 @@ if tab_sizing.open:
 
         with st.container(border=True):
             compare_kwp = upgrade_package.extra_pv_kwp if upgrade_package.extra_pv_kwp > 0.0 else 4.0
-            st.markdown(f"#### Directe PV-oriëntatievergelijking: +{compare_kwp:.1f} kWp Zuid vs. Oost-West")
-            with st.spinner("Zuid vs. Oost-West PV-vergelijking berekenen..."):
+            st.markdown(f"#### Directe PV-oriëntatievergelijking: +{compare_kwp:.1f} kWp Zuid vs. Oost-West vs. Oost vs. West")
+            with st.spinner("Alle 4 PV-oriëntaties (Zuid, Oost-West, Oost, West) doorrekenen..."):
                 pv_comp = _cached_pv_orientation_comparison(
                     existing_tok, upgrade_package, compare_kwp, scenario_json, tariff_json, gas_price_m3, scenario_config.year, sim_assumptions
                 )
-            pv_s = pv_comp["south"]
-            pv_ew = pv_comp["east_west"]
-            pv_table = pd.DataFrame(
-                [
+            orient_meta = [
+                ("south", "Zuid", "#f39c12", "solid"),
+                ("east_west", "Oost-West", "#1f77b4", "solid"),
+                ("east", "Oost", "#2ca02c", "dash"),
+                ("west", "West", "#9467bd", "dot"),
+            ]
+            pv_rows = []
+            for o_key, o_lbl, _, _ in orient_meta:
+                d = pv_comp[o_key]
+                pv_rows.append(
                     {
-                        "Kengetal": "Extra jaaropwek [kWh/jr]",
-                        "Zuid": f"{pv_s['delta_pv_kwh']:,.0f}",
-                        "Oost-West": f"{pv_ew['delta_pv_kwh']:,.0f}",
-                        "Verschil (O-W − Zuid)": f"{pv_ew['delta_pv_kwh'] - pv_s['delta_pv_kwh']:+,.0f}",
-                    },
-                    {
-                        "Kengetal": "Extra direct eigenverbruik [kWh/jr]",
-                        "Zuid": f"{pv_s['delta_self_consumed_kwh']:,.0f}",
-                        "Oost-West": f"{pv_ew['delta_self_consumed_kwh']:,.0f}",
-                        "Verschil (O-W − Zuid)": f"{pv_ew['delta_self_consumed_kwh'] - pv_s['delta_self_consumed_kwh']:+,.0f}",
-                    },
-                    {
-                        "Kengetal": "Extra export naar net [kWh/jr]",
-                        "Zuid": f"{pv_s['delta_export_kwh']:,.0f}",
-                        "Oost-West": f"{pv_ew['delta_export_kwh']:,.0f}",
-                        "Verschil (O-W − Zuid)": f"{pv_ew['delta_export_kwh'] - pv_s['delta_export_kwh']:+,.0f}",
-                    },
-                    {
-                        "Kengetal": "Extra terugleverkosten [€/jr]",
-                        "Zuid": f"€ {pv_s['delta_feed_in_penalty_eur']:,.0f}",
-                        "Oost-West": f"€ {pv_ew['delta_feed_in_penalty_eur']:,.0f}",
-                        "Verschil (O-W − Zuid)": f"€ {pv_ew['delta_feed_in_penalty_eur'] - pv_s['delta_feed_in_penalty_eur']:+,.0f}",
-                    },
-                    {
-                        "Kengetal": "Piekteruglevering [kW]",
-                        "Zuid": f"{pv_s['bill'].peak_grid_export_kw:.2f}",
-                        "Oost-West": f"{pv_ew['bill'].peak_grid_export_kw:.2f}",
-                        "Verschil (O-W − Zuid)": f"{pv_ew['bill'].peak_grid_export_kw - pv_s['bill'].peak_grid_export_kw:+.2f}",
-                    },
-                    {
-                        "Kengetal": "Netto extra jaarbesparing [€/jr]",
-                        "Zuid": f"€ {pv_s['savings_eur']:,.0f}",
-                        "Oost-West": f"€ {pv_ew['savings_eur']:,.0f}",
-                        "Verschil (O-W − Zuid)": f"€ {pv_ew['savings_eur'] - pv_s['savings_eur']:+,.0f}",
-                    },
-                ]
+                        "Oriëntatie": o_lbl,
+                        "Extra opwek [kWh/jr]": d["delta_pv_kwh"],
+                        "Eigenverbruik [kWh/jr]": d["delta_self_consumed_kwh"],
+                        "Eigenverbruik [%]": f"{d['delta_scr_pct']:.1f}%",
+                        "Export [kWh/jr]": d["delta_export_kwh"],
+                        "Terugleverkosten [€/jr]": d["delta_feed_in_penalty_eur"],
+                        "Piekexport [kW]": d["bill"].peak_grid_export_kw,
+                        "Netto besparing [€/jr]": d["savings_eur"],
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(pv_rows),
+                width="stretch",
+                hide_index=True,
+                alt="Vergelijking van alle vier PV-oriëntaties Zuid, Oost-West, Oost en West",
             )
-            pvc1, pvc2 = st.columns([1.15, 1.0], gap="medium")
-            with pvc1:
-                st.dataframe(pv_table, width="stretch", hide_index=True, alt="Vergelijking Zuid vs Oost-West PV-oriëntatie")
-            with pvc2:
-                fig_pv = go.Figure()
+
+            tod_labels = [f"{q // 4:02d}:{(q % 4) * 15:02d}" for q in range(96)]
+            fig_pv = go.Figure()
+            for o_key, o_lbl, o_col, o_dash in orient_meta:
                 fig_pv.add_trace(
-                    go.Scatter(x=pv_s["may_ts"], y=pv_s["may_pv_kw"], name="Zuid [kW]", line=dict(color="#f39c12", width=2.0))
+                    go.Scatter(
+                        x=tod_labels,
+                        y=pv_comp[o_key]["diurnal_kw"],
+                        name=f"{o_lbl} (+{compare_kwp:.1f} kWp) [kW]",
+                        line=dict(color=o_col, width=2.2, dash=o_dash),
+                    )
                 )
-                fig_pv.add_trace(
-                    go.Scatter(x=pv_ew["may_ts"], y=pv_ew["may_pv_kw"], name="Oost-West [kW]", line=dict(color="#1f77b4", width=2.0, dash="dash"))
-                )
-                fig_pv.update_layout(
-                    title="Dagprofiel zonnige Mei-week (8–14 mei)",
-                    yaxis_title="Totale PV-opwek [kW]",
-                    height=310,
-                    margin=dict(t=42, b=20),
-                    legend=dict(orientation="h", y=-0.25),
-                )
-                st.plotly_chart(fig_pv, width="stretch", alt="Dagprofiel PV-opwek Zuid versus Oost-West in mei")
+            fig_pv.update_layout(
+                title="Daggemiddeld opwekprofiel zonnige Mei-week (8–14 mei): alle 4 oriëntaties",
+                xaxis_title="Tijdstip van de dag",
+                yaxis_title="Gem. extra PV-opwek [kW]",
+                xaxis=dict(nticks=12),
+                height=340,
+                margin=dict(t=42, b=24),
+                legend=dict(orientation="h", y=-0.24),
+            )
+            st.plotly_chart(
+                fig_pv,
+                width="stretch",
+                alt="Daggemiddeld opwekprofiel van Zuid, Oost-West, Oost en West PV in de mei-week",
+            )
 
 
 # ===========================================================================
@@ -2251,7 +2328,7 @@ if tab_assumptions.open:
             b5.slider("Batterij one-way rendement [%]", 85.0, 98.0, step=1.0, key="battery_one_way_eff_pct")
             b6.slider("Hybride bivalent-temperatuur [°C]", -5.0, 8.0, step=0.5, key="hybrid_bivalent_temp_c")
 
-            b7, _, _ = st.columns(3)
+            b7, b8, b9 = st.columns(3)
             b7.slider(
                 "All-Electric back-up element COP=1 [kW]",
                 0.0,
@@ -2259,6 +2336,40 @@ if tab_assumptions.open:
                 step=0.5,
                 key="all_electric_backup_max_kw",
                 help="Maximaal elektrisch vermogen (kW_el = kW_th bij COP=1) van het ingebouwde back-up element bij all-electric WP tijdens piekkou.",
+            )
+            b8.slider(
+                "Tapwater boilervat [liter]",
+                100.0,
+                400.0,
+                step=25.0,
+                key="dhw_tank_liters",
+                help="Volume van het all-electric tapwater-boilervat (bepaalt energiebehoefte voor anti-legionella run).",
+            )
+            b9.slider(
+                "WP tapwater-aanvoertemp [°C]",
+                45.0,
+                58.0,
+                step=1.0,
+                key="dhw_supply_temp_c",
+                help="Vaste hoge condensatietemperatuur voor dagelijkse WP-boilerlading (zonder stooklijn-verlaging).",
+            )
+
+            b10, b11, _ = st.columns(3)
+            b10.slider(
+                "Anti-legionella doeltemp (COP=1) [°C]",
+                60.0,
+                68.0,
+                step=1.0,
+                key="legionella_temp_c",
+                help="Doeltemperatuur (>= 60 °C) waar het boilervat wekelijks door het COP=1 element naartoe wordt verwarmd.",
+            )
+            b11.slider(
+                "Anti-legionella runs per week [-]",
+                0,
+                3,
+                step=1,
+                key="legionella_cycles_per_week",
+                help="Aantal wekelijkse 60+ °C anti-legionella cycli op het elektrische element (standaard 1×/week).",
             )
 
         with st.container(border=True):
