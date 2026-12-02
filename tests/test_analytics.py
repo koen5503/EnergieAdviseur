@@ -716,3 +716,66 @@ def test_measure_scenario_matrix_all_seven_scenarios_finite() -> None:
         assert np.isfinite(matrix.min_savings_eur[k])
         assert np.isfinite(matrix.mean_savings_eur[k])
         assert 0.0 <= matrix.no_regret_score[k] <= 10.0
+
+
+def test_heating_curve_in_runner_and_explicit_hp_capacity_overrides() -> None:
+    """Verifies WP4 runner logs supply_temp_actual_c matching WP2/WP3 heating curve,
+    and explicit hp_max_th_kw / target_hp_max_th_kw propagate cleanly through build_step_spec."""
+    from src.analytics import build_step_spec
+    from src.house_twin.physics import calculate_heat_pump_cop, calculate_supply_temp_c
+
+    weather_full = generate_synthetic_weather_profile(year=2030, seed=42)
+    market_full = run_market_simulation(MARKET_PRESETS["2030"], weather_full)
+    # 2 cold winter days + 2 mild May days
+    w_mix = pd.concat(
+        [weather_full.iloc[15 * 96 : 17 * 96], weather_full.iloc[128 * 96 : 130 * 96]],
+        ignore_index=True,
+    )
+    m_mix = pd.concat(
+        [market_full.iloc[15 * 96 : 17 * 96], market_full.iloc[128 * 96 : 130 * 96]],
+        ignore_index=True,
+    )
+    tariff = TariffConfig(tariff_type="dynamic")
+
+    # 1. Explicit existing HP power (5.0 kW_th) vs upgraded HP power (12.0 kW_th)
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"],
+        hp_choice="hybrid",
+        hp_max_th_kw=5.0,
+        supply_temp_c=55.0,
+    )
+    upgrade = UpgradePackage(
+        hp_upgrade="all_electric",
+        target_hp_max_th_kw=12.0,
+        target_supply_temp_c=40.0,
+    )
+    base_cfg, _, cand_cfg, _, active_keys = resolve_baseline_and_candidate(existing, upgrade)
+    assert active_keys == ["heat_pump"]
+    assert base_cfg.hp_max_th_kw == 5.0
+    assert cand_cfg.hp_max_th_kw == 12.0
+    assert cand_cfg.supply_temp_c == 40.0
+
+    step_base = build_step_spec(existing, upgrade, applied_keys=())
+    step_cand = build_step_spec(existing, upgrade, applied_keys=("heat_pump",))
+    assert step_base.house_config.hp_max_th_kw == 5.0
+    assert step_cand.house_config.hp_max_th_kw == 12.0
+
+    sim_base = run_house_simulation(step_base.house_config, w_mix, m_mix, tariff)
+    sim_cand = run_house_simulation(step_cand.house_config, w_mix, m_mix, tariff)
+
+    # Check supply_temp_actual_c and COP exact match with WP2 heating curve
+    assert "supply_temp_actual_c" in sim_base.columns
+    assert sim_base["hp_th_kw"].max() <= 5.0 + 1e-3
+    assert sim_cand["hp_th_kw"].max() > 5.0  # 12 kW_th HP delivers higher peak thermal output in cold weather
+    assert sim_cand["hp_th_kw"].max() <= 12.0 + 1e-3
+
+    # Mild days have strictly lower actual supply temperature & higher COP than cold winter days
+    cold_sup = float(sim_base["supply_temp_actual_c"].iloc[: 2 * 96].mean())
+    mild_sup = float(sim_base["supply_temp_actual_c"].iloc[2 * 96 :].mean())
+    assert mild_sup < cold_sup - 5.0
+    assert float(sim_base["cop"].iloc[2 * 96 :].mean()) > float(sim_base["cop"].iloc[: 2 * 96].mean()) + 0.8
+
+    # Pointwise agreement with WP2 physics
+    t0 = float(w_mix["temp_out_c"].iloc[0])
+    assert sim_base["supply_temp_actual_c"].iloc[0] == pytest.approx(calculate_supply_temp_c(t0, 55.0), abs=0.02)
+    assert sim_base["cop"].iloc[0] == pytest.approx(calculate_heat_pump_cop(t0, 55.0), abs=0.01)

@@ -447,3 +447,42 @@ def test_house_digital_twin_backwards_compatible_adapter() -> None:
     assert state.fuse_clamped is False
     assert state.backup_heat_kw == 0.0
     assert pytest.approx(state.net_grid_kw, abs=1e-6) == state.grid_import_kw - state.grid_export_kw
+
+
+def test_dynamic_weather_compensated_heating_curve_and_cop_sync() -> None:
+    """Heating curve lowers supply temp at +10 C vs -10 C, boosts mild-weather radiator COP,
+    and matches WP3 compute_cop / compute_cop_array identically."""
+    from src.ems_controller.physics import compute_cop, compute_cop_array, compute_supply_temp_c
+    from src.house_twin.physics import calculate_supply_temp_c
+
+    # Floor heating (<= 40 C): footpoint 25 C at +18 C, design 35 C at -10 C
+    assert calculate_supply_temp_c(-10.0, 35.0) == pytest.approx(35.0, abs=1e-6)
+    assert calculate_supply_temp_c(-15.0, 35.0) == pytest.approx(35.0, abs=1e-6)
+    assert calculate_supply_temp_c(18.0, 35.0) == pytest.approx(25.0, abs=1e-6)
+    assert calculate_supply_temp_c(10.0, 35.0) < calculate_supply_temp_c(-10.0, 35.0)
+
+    # Radiators (> 40 C): footpoint 28 C at +18 C, design 55 C at -10 C
+    t_rad_p10 = calculate_supply_temp_c(10.0, 55.0)
+    t_rad_0 = calculate_supply_temp_c(0.0, 55.0)
+    t_rad_m10 = calculate_supply_temp_c(-10.0, 55.0)
+    assert t_rad_m10 == pytest.approx(55.0, abs=1e-6)
+    assert t_rad_p10 == pytest.approx(28.0 + 27.0 * (8.0 / 28.0), abs=1e-4)
+    assert t_rad_p10 < t_rad_0 < t_rad_m10
+
+    # Mild-weather radiator COP (+10 C, 55 C design) is much higher than constant-55 C Carnot (~2.74)
+    cop_rad_mild = calculate_heat_pump_cop(10.0, supply_temp_c=55.0)
+    const_55_carnot = 0.45 * ((55.0 + 5.0 + 273.15) / ((55.0 + 5.0) - (10.0 - 5.0)))
+    assert cop_rad_mild > const_55_carnot + 0.5
+
+    # Exact synchronization across WP2 and WP3 scalar & vectorized implementations
+    temps = np.array([-12.0, -5.0, 0.0, 2.0, 7.0, 10.0, 18.0, 22.0])
+    for design_t in (35.0, 45.0, 55.0):
+        vec_cop = compute_cop_array(temps, supply_temp_c=design_t)
+        for i, t_out in enumerate(temps):
+            assert calculate_supply_temp_c(float(t_out), design_t) == pytest.approx(
+                compute_supply_temp_c(float(t_out), design_t), abs=1e-9
+            )
+            wp2_cop = calculate_heat_pump_cop(float(t_out), supply_temp_c=design_t)
+            wp3_cop = compute_cop(float(t_out), supply_temp_c=design_t)
+            assert wp2_cop == pytest.approx(wp3_cop, abs=1e-9)
+            assert wp2_cop == pytest.approx(float(vec_cop[i]), abs=1e-9)

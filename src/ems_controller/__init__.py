@@ -6,6 +6,8 @@ from src.ems_controller.mpc import MpcConfig, MpcEMS
 from src.ems_controller.physics import (
     compute_cop,
     compute_cop_array,
+    compute_supply_temp_array,
+    compute_supply_temp_c,
     default_ev_commute_schedule,
     discretize_2r2c,
     enforce_action_limits,
@@ -22,6 +24,8 @@ __all__ = [
     "RuleBasedEMS",
     "compute_cop",
     "compute_cop_array",
+    "compute_supply_temp_array",
+    "compute_supply_temp_c",
     "default_ev_commute_schedule",
     "discretize_2r2c",
     "enforce_action_limits",

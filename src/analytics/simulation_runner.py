@@ -23,6 +23,7 @@ from src.analytics.tariffs import (
     estimate_consumer_gas_price_eur_m3,
 )
 from src.ems_controller import EMSConfig, MpcConfig, MpcEMS, RuleBasedEMS
+from src.ems_controller.physics import compute_cop_array, compute_supply_temp_array
 from src.house_twin import (
     HouseTwin,
     create_1970s_corner_house,
@@ -337,10 +338,10 @@ def run_house_simulation(
     if extra_pv_kwp > 0.0:
         pv_gen = pv_gen + _pv_generation_profile(ghi, hours, extra_pv_kwp, extra_pv_orientation)
 
-    # Supply-temperature-adjusted heat pump COP curve
-    # Lower supply_temp_c (35 C floor heating) has higher COP than 55 C radiators
-    supply_penalty = max(0.0, (house_config.supply_temp_c - 35.0) * 0.035)
-    cop_arr = np.clip(2.9 + 0.08 * temp_out + 0.001 * (temp_out ** 2) - supply_penalty, 1.5, 5.4)
+    # Weather-compensated heating curve + Carnot COP with frost/defrost derating (< 2 C),
+    # 100% synchronized with WP2 (`calculate_heat_pump_cop`) & WP3 (`compute_cop_array`).
+    supply_temp_actual = compute_supply_temp_array(temp_out, design_supply_temp_c=house_config.supply_temp_c)
+    cop_arr = compute_cop_array(temp_out, supply_temp_c=house_config.supply_temp_c, hp_type=house_config.hp_type)
 
     # Rolling daily price thresholds for MPC and/or smart EV charging
     is_dynamic = tariff_config.tariff_type == "dynamic"
@@ -563,6 +564,7 @@ def run_house_simulation(
             "hp_th_kw": np.round(hp_th_arr, 3),
             "hp_el_kw": np.round(hp_el_arr, 3),
             "cop": np.round(cop_arr, 3),
+            "supply_temp_actual_c": np.round(supply_temp_actual, 2),
             "battery_charge_kw": np.round(batt_charge_arr, 3),
             "ev_charge_kw": np.round(ev_charge_arr, 3),
             "pv_curtail_kw": np.round(pv_curtail_arr, 3),

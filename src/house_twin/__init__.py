@@ -14,6 +14,7 @@ from src.house_twin.assets import (
 )
 from src.house_twin.physics import (
     calculate_heat_pump_cop,
+    calculate_supply_temp_c,
     step_2r2c_thermal,
 )
 from src.house_twin.profiles import (
@@ -36,6 +37,7 @@ __all__ = [
     "battery_one_way_efficiency",
     "calculate_heat_pump_cop",
     "calculate_pv_generation_kw",
+    "calculate_supply_temp_c",
     "create_1970s_corner_house",
     "create_1990s_terraced_house",
     "create_nom_newbuild_house",

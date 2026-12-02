@@ -76,6 +76,7 @@ from src.analytics.upgrade_model import (
     measure_label,
     resolve_baseline_and_candidate,
 )
+from src.house_twin.physics import calculate_supply_temp_c
 from src.shared.contracts import DT_HOURS, HouseConfig, MarketScenarioConfig, TariffConfig
 from src.shared.weather_loader import generate_synthetic_weather_profile
 
@@ -210,6 +211,7 @@ def _serialize_existing(ex: ExistingHouseProfile) -> tuple:
         ex.battery_kwh,
         ex.ev_mode,
         ex.ems_strategy,
+        ex.hp_max_th_kw,
     )
 
 
@@ -223,7 +225,16 @@ def _deserialize_existing(tok: tuple) -> ExistingHouseProfile:
         battery_kwh=tok[5],
         ev_mode=tok[6],
         ems_strategy=tok[7],
+        hp_max_th_kw=tok[8],
     )
+
+
+def _heating_curve_caption(design_supply_c: float) -> str:
+    """Formats a 1-line summary of the ISSO 51 weather-compensated heating curve."""
+    t_p10 = calculate_supply_temp_c(10.0, design_supply_c)
+    t_0 = calculate_supply_temp_c(0.0, design_supply_c)
+    t_m10 = calculate_supply_temp_c(-10.0, design_supply_c)
+    return f"Stooklijn: +10 °C → {t_p10:.0f} °C · 0 °C → {t_0:.0f} °C · -10 °C → {t_m10:.0f} °C"
 
 
 @st.cache_data(show_spinner=False, max_entries=32)
@@ -546,16 +557,18 @@ with st.expander(
     with col_existing:
         with st.container(border=True):
             st.markdown("#### :material/home: Bestaande situatie *(Huidige woning — € 0 CapEx)*")
+            st.markdown("##### Stap 1a — Gebouwschil *(kies één methode om isolatiewaarde `R_th` te bepalen)*")
             input_mode = st.segmented_control(
-                "Invoermethode gebouwschil",
+                "Methode gebouwschil",
                 options=["archetype", "custom_specs", "custom_energy"],
                 default="archetype",
                 required=True,
+                label_visibility="collapsed",
                 key="ex_input_mode",
                 format_func=lambda x: {
                     "archetype": "Standaard archetype",
-                    "custom_specs": "Bouwkenmerken",
-                    "custom_energy": "Energieverbruik",
+                    "custom_specs": "Eigen bouwkenmerken",
+                    "custom_energy": "Kalibreren op jaarrekening",
                 }[x],
             )
             if input_mode == "archetype":
@@ -593,7 +606,8 @@ with st.expander(
                 st.caption(
                     f"Afgeleide schil: `R_th = {base_envelope.r_th_k_kw:.2f} K/kW` "
                     f"(`UA = {custom_house_summary.ua_w_k:.0f} W/K`), warmtevraag ≈ "
-                    f"`{custom_house_summary.estimated_annual_heat_kwh_th:,.0f} kWh_th/jr`."
+                    f"`{custom_house_summary.estimated_annual_heat_kwh_th:,.0f} kWh_th/jr`, "
+                    f"richtvermogen WP `{custom_house_summary.recommended_hp_kw_th:.1f} kW_th`."
                 )
             else:
                 e1, e2, e3 = st.columns(3)
@@ -614,25 +628,66 @@ with st.expander(
                     target_indoor_temp_c=sim_assumptions.target_indoor_temp_c,
                 )
                 base_envelope = custom_house_summary.house_config
+                # Auto-sync existing heating choice when user enters existing HP electricity > 0
+                _prev_hp_el = int(st.session_state.get("_prev_ex_c_hp_el", 0))
+                if c_hp_el > 0 and c_hp_el != _prev_hp_el:
+                    st.session_state["ex_hp_choice"] = "hybrid" if c_gas > 300 else "all_electric"
+                st.session_state["_prev_ex_c_hp_el"] = int(c_hp_el)
                 st.caption(
                     f"Gekalibreerde schil: `R_th = {base_envelope.r_th_k_kw:.2f} K/kW` "
                     f"(`UA = {custom_house_summary.ua_w_k:.0f} W/K`), ruimteverwarming ≈ "
-                    f"`{custom_house_summary.estimated_annual_heat_kwh_th:,.0f} kWh_th/jr`."
+                    f"`{custom_house_summary.estimated_annual_heat_kwh_th:,.0f} kWh_th/jr`, "
+                    f"richtvermogen WP `{custom_house_summary.recommended_hp_kw_th:.1f} kW_th`."
                 )
 
+            derived_hp_kw = float(np.clip(round(base_envelope.hp_max_th_kw * 2.0) / 2.0, 3.0, 18.0))
+            _prev_derived_hp = st.session_state.get("_prev_derived_hp_kw")
+            if _prev_derived_hp != derived_hp_kw:
+                st.session_state["ex_hp_max_th_kw"] = derived_hp_kw
+                st.session_state["up_target_hp_kw"] = derived_hp_kw
+                st.session_state["_prev_derived_hp_kw"] = derived_hp_kw
+
+            st.divider()
+            st.markdown("##### Stap 1b — Bestaande installaties")
+
             # Existing heating
-            h_col1, h_col2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
-            ex_hp_choice = h_col1.segmented_control(
+            st.session_state.setdefault("ex_hp_choice", "none")
+            ex_hp_choice = st.segmented_control(
                 "Huidige verwarming",
                 options=["none", "hybrid", "all_electric"],
-                default="none",
                 required=True,
                 key="ex_hp_choice",
-                format_func=lambda x: {"none": "CV-ketel", "hybrid": "Hybride WP", "all_electric": "All-Electric"}[x],
+                format_func=lambda x: {"none": "CV-ketel", "hybrid": "Hybride WP", "all_electric": "All-Electric WP"}[x],
             )
-            ex_supply_temp = h_col2.slider(
-                "Huidige aanvoertemp [°C]", 30.0, 65.0, 55.0, step=5.0, key="ex_supply_temp"
-            )
+            ex_hp_max_th_kw: Optional[float] = None
+            if ex_hp_choice in ("hybrid", "all_electric"):
+                st.session_state.setdefault("ex_hp_max_th_kw", derived_hp_kw)
+                st.session_state.setdefault(
+                    "ex_supply_temp",
+                    float(np.clip(round(base_envelope.supply_temp_c / 5.0) * 5.0, 30.0, 65.0)),
+                )
+                hc1, hc2 = st.columns(2)
+                ex_hp_max_th_kw = float(
+                    hc1.slider(
+                        "Vermogen bestaande WP [kW_th]",
+                        min_value=3.0,
+                        max_value=18.0,
+                        step=0.5,
+                        key="ex_hp_max_th_kw",
+                    )
+                )
+                ex_supply_temp = float(
+                    hc2.slider(
+                        "Ontwerp-aanvoertemp bij -10 °C (stooklijn) [°C]",
+                        min_value=30.0,
+                        max_value=65.0,
+                        step=5.0,
+                        key="ex_supply_temp",
+                    )
+                )
+                st.caption(_heating_curve_caption(ex_supply_temp))
+            else:
+                ex_supply_temp = float(base_envelope.supply_temp_c)
 
             # Existing PV
             pv_col1, pv_col2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
@@ -681,6 +736,7 @@ with st.expander(
         battery_kwh=float(ex_batt_kwh),
         ev_mode=str(ex_ev_mode or "none"),  # type: ignore[arg-type]
         ems_strategy=str(ex_ems_strategy or "rule_based"),  # type: ignore[arg-type]
+        hp_max_th_kw=ex_hp_max_th_kw,
     )
 
     # ---- RIGHT COLUMN: POTENTIAL UPGRADES (Incremental CapEx only) ----
@@ -711,9 +767,8 @@ with st.expander(
             if st.session_state.get("up_hp_upgrade") not in hp_opts:
                 st.session_state["up_hp_upgrade"] = hp_default
 
-            uh1, uh2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
             if len(hp_opts) > 1:
-                up_hp_upgrade = uh1.segmented_control(
+                up_hp_upgrade = st.segmented_control(
                     "Verwarming-upgrade",
                     options=hp_opts,
                     required=True,
@@ -726,21 +781,37 @@ with st.expander(
                 )
             else:
                 up_hp_upgrade = "keep"
-                uh1.caption(":material/check_circle: All-Electric warmtepomp is al aanwezig.")
+                st.caption(":material/check_circle: All-Electric warmtepomp is al aanwezig.")
 
             target_supply_temp: Optional[float] = None
-            if up_hp_upgrade != "keep":
+            target_hp_max_th_kw: Optional[float] = None
+            if up_hp_upgrade in ("hybrid", "all_electric"):
+                st.session_state.setdefault("up_target_hp_kw", derived_hp_kw)
                 default_t_sup = 35.0 if (up_hp_upgrade == "all_electric" or up_insulation) else 45.0
-                target_supply_temp = uh2.slider(
-                    "Nieuwe aanvoertemp [°C]",
-                    min_value=30.0,
-                    max_value=60.0,
-                    value=default_t_sup,
-                    step=5.0,
-                    key="up_target_supply_temp",
+                st.session_state.setdefault("up_target_supply_temp", default_t_sup)
+                uh1, uh2 = st.columns(2)
+                target_hp_max_th_kw = float(
+                    uh1.slider(
+                        "Vermogen nieuwe WP [kW_th]",
+                        min_value=3.0,
+                        max_value=18.0,
+                        step=0.5,
+                        key="up_target_hp_kw",
+                    )
                 )
-            else:
-                uh2.caption(f"Aanvoertemp: {max(35.0, existing_profile.supply_temp_c - (10.0 if up_insulation else 0.0)):.0f} °C")
+                target_supply_temp = float(
+                    uh2.slider(
+                        "Ontwerp-aanvoertemp bij -10 °C (stooklijn) [°C]",
+                        min_value=30.0,
+                        max_value=60.0,
+                        step=5.0,
+                        key="up_target_supply_temp",
+                    )
+                )
+                st.caption(_heating_curve_caption(target_supply_temp))
+            elif existing_profile.hp_choice != "none":
+                eff_sup = max(35.0, existing_profile.supply_temp_c - (10.0 if up_insulation else 0.0))
+                st.caption(f"Bestaande WP behouden · {_heating_curve_caption(eff_sup)}")
 
             # Extra PV
             upv1, upv2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
@@ -813,6 +884,7 @@ with st.expander(
         extra_battery_kwh=float(up_extra_batt),
         ev_upgrade=str(up_ev_upgrade or "keep"),  # type: ignore[arg-type]
         upgrade_ems_mpc=bool(up_ems_mpc),
+        target_hp_max_th_kw=float(target_hp_max_th_kw) if target_hp_max_th_kw is not None else None,
     )
 
 # Resolve consistent baseline & candidate configs (single source of truth)
@@ -826,7 +898,7 @@ total_upgrade_capex = estimate_upgrade_capex_eur(existing_profile, upgrade_packa
 def _fmt_hp(cfg: HouseConfig) -> str:
     if cfg.hp_max_th_kw <= 1e-6:
         return "CV-ketel"
-    return f"{'All-Electric' if cfg.hp_type == 'all_electric' else 'Hybride'} WP ({cfg.supply_temp_c:.0f} °C)"
+    return f"{'All-Electric' if cfg.hp_type == 'all_electric' else 'Hybride'} WP ({cfg.hp_max_th_kw:.1f} kW_th · max {cfg.supply_temp_c:.0f} °C)"
 
 
 def _fmt_ev(has_ev: bool, smart: bool) -> str:
@@ -1495,6 +1567,7 @@ if tab_zoom.open:
                     "backup_heat_kw": n_p["backup_heat_kw"].to_numpy(dtype=float),
                     "t_air_c": n_p["t_air_c"].to_numpy(dtype=float),
                     "temp_out_c": w_p["temp_out_c"].to_numpy(dtype=float),
+                    "supply_temp_actual_c": n_p["supply_temp_actual_c"].to_numpy(dtype=float),
                     "base_load_kw": n_p["base_load_kw"].to_numpy(dtype=float),
                     "hp_el_kw": n_p["hp_el_kw"].to_numpy(dtype=float),
                     "ev_charge_kw": n_p["ev_charge_kw"].to_numpy(dtype=float),
@@ -1586,6 +1659,16 @@ if tab_zoom.open:
                 go.Scatter(x=ts_x, y=plot_df["temp_out_c"], name="T_out [°C]", line=dict(color="#17becf", dash="dash", width=1.4)),
                 row=2, col=1, secondary_y=True,
             )
+            if plot_df["hp_th_kw"].max() > 0.0:
+                fig_z.add_trace(
+                    go.Scatter(
+                        x=ts_x,
+                        y=plot_df["supply_temp_actual_c"],
+                        name="T_aanvoer stooklijn [°C]",
+                        line=dict(color="#bcbd22", dash="dot", width=1.4),
+                    ),
+                    row=2, col=1, secondary_y=True,
+                )
 
             # Panel 3: Per-asset electrical power flows
             fig_z.add_trace(
@@ -1645,6 +1728,16 @@ if tab_zoom.open:
                 legend=dict(orientation="h", y=-0.06),
                 margin=dict(t=40, b=24),
             )
+            if n_p["hp_th_kw"].max() > 0.0:
+                hp_active_mask = n_p["hp_th_kw"].to_numpy(dtype=float) > 1e-3
+                avg_sup = float(n_p.loc[hp_active_mask, "supply_temp_actual_c"].mean())
+                max_sup = float(n_p.loc[hp_active_mask, "supply_temp_actual_c"].max())
+                avg_cop = float(n_p.loc[hp_active_mask, "cop"].mean())
+                st.caption(
+                    f"**Stooklijn in gekozen periode ({new_label}):** gem. aanvoertemperatuur `{avg_sup:.1f} °C` "
+                    f"(piek `{max_sup:.1f} °C`, ontwerp `{candidate_cfg.supply_temp_c:.0f} °C` bij -10 °C) · "
+                    f"gem. momentane WP-COP `{avg_cop:.2f}`."
+                )
             st.plotly_chart(
                 fig_z,
                 width="stretch",
@@ -2108,7 +2201,7 @@ if tab_assumptions.open:
                     {"Categorie": "Tijdresolutie", "Waarde / Regel": "15 minuten (DT_HOURS = 0,25 h), 35.040 kwartieren/jaar, Europe/Amsterdam."},
                     {"Categorie": "Hoofdzekering", "Waarde / Regel": "Standaard Nederlandse 3x25A aansluiting = 17,25 kW (import & export geclampt)."},
                     {"Categorie": "Gas bovenwaarde", "Waarde / Regel": "9,77 kWh_th per m³ aardgas (Groningen/H-gas referentie)."},
-                    {"Categorie": "Warmtepomp-COP", "Waarde / Regel": "COP(T_out, T_supply) = clip(2,9 + 0,08·T_out + 0,001·T_out² − 0,035·max(0, T_supply − 35), 1,5, 5,4)."},
+                    {"Categorie": "Warmtepomp-COP & Stooklijn", "Waarde / Regel": "ISSO 51 stooklijn T_aanvoer(T_out) = T_min + (T_design − T_min)·clip((18 − T_out)/28, 0, 1) (T_min = 25 °C bij ≤40 °C, 28 °C bij >40 °C) + Carnot-COP (η=0,45, pinch 5 K/5 K, ontdooiverlies onder 2 °C, [1,5–5,5])."},
                     {"Categorie": "EV-aanwezigheid", "Waarde / Regel": "Thuis aangesloten van 18:00–07:30 op werkdagen en hele weekend; vertrek 07:30, doel-SoC 85%, η = 92%."},
                     {"Categorie": "Batterij-venster", "Waarde / Regel": "Bruikbare SoC 10–95%; omvormervermogen = min(5,0 kW, max(1,5 kW, 0,5 × kWh))."},
                     {"Categorie": "Wijktransformator", "Waarde / Regel": "50 heterogene woningen achter één 250 kVA trafo met cos(φ) = 0,95 (237,5 kW actief nominaal)."},

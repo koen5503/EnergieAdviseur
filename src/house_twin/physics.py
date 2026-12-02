@@ -25,10 +25,27 @@ HYBRID_EMERGENCY_FLOOR_C: float = 18.0
 HYBRID_MAX_BACKUP_KW_TH: float = 20.0
 
 
-def calculate_heat_pump_cop(temp_out_c: float, supply_temp_c: float = 35.0) -> float:
-    """Computes air-to-water heat pump COP as a function of ambient and supply temperatures.
+def calculate_supply_temp_c(
+    temp_out_c: float,
+    design_supply_temp_c: float = 35.0,
+) -> float:
+    """Computes weather-compensated heating-curve supply temperature [deg C] (ISSO 51).
 
-    Uses a Carnot-based formulation with condenser/evaporator pinch temperatures
+    `design_supply_temp_c` is the design supply temperature at `temp_out_c = -10.0 C`.
+    Footpoint is `25.0 C` for low-temperature emitters (`<= 40.0 C`, e.g. floor heating)
+    and `28.0 C` for radiators (`> 40.0 C`). Always bounded by `<= design_supply_temp_c`.
+    """
+    t_design = float(design_supply_temp_c)
+    t_min = min(t_design, 25.0 if t_design <= 40.0 else 28.0)
+    slope_frac = max(0.0, min(1.0, (18.0 - float(temp_out_c)) / 28.0))
+    return float(min(t_design, t_min + (t_design - t_min) * slope_frac))
+
+
+def calculate_heat_pump_cop(temp_out_c: float, supply_temp_c: float = 35.0) -> float:
+    """Computes air-to-water heat pump COP using a weather-compensated heating curve.
+
+    Uses a Carnot-based formulation with condenser/evaporator pinch temperatures,
+    weather-compensated supply temperature (`supply_temp_c` = design temperature at -10 C),
     and a frost/defrost derating factor below 2.0 deg C.
 
     Parameters
@@ -36,14 +53,16 @@ def calculate_heat_pump_cop(temp_out_c: float, supply_temp_c: float = 35.0) -> f
     temp_out_c : float
         Ambient outdoor dry-bulb temperature [deg C].
     supply_temp_c : float, default 35.0
-        Space-heating water supply temperature [deg C] (e.g. 32-35 C floor heating, 55 C radiators).
+        Design space-heating water supply temperature at -10 C [deg C]
+        (e.g. 32-35 C floor heating, 55 C radiators).
 
     Returns
     -------
     float
         Coefficient of Performance (COP) bounded in [1.5, 5.5].
     """
-    t_cond_k = supply_temp_c + CONDENSER_PINCH_K + 273.15
+    actual_supply_c = calculate_supply_temp_c(temp_out_c=temp_out_c, design_supply_temp_c=supply_temp_c)
+    t_cond_k = actual_supply_c + CONDENSER_PINCH_K + 273.15
     t_evap_k = temp_out_c - EVAPORATOR_PINCH_K + 273.15
     delta_t_lift = max(10.0, t_cond_k - t_evap_k)
 

@@ -46,6 +46,7 @@ class ExistingHouseProfile:
     battery_kwh: float = 0.0
     ev_mode: EvMode = "none"
     ems_strategy: EmsStrategy = "rule_based"
+    hp_max_th_kw: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.pv_kwp < 0.0:
@@ -54,6 +55,8 @@ class ExistingHouseProfile:
             raise ValueError(f"existing battery_kwh must be >= 0.0, got {self.battery_kwh}")
         if not (25.0 <= self.supply_temp_c <= 75.0):
             raise ValueError(f"existing supply_temp_c must be in [25, 75], got {self.supply_temp_c}")
+        if self.hp_max_th_kw is not None and self.hp_max_th_kw < 0.0:
+            raise ValueError(f"existing hp_max_th_kw must be >= 0.0, got {self.hp_max_th_kw}")
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,7 @@ class UpgradePackage:
     extra_battery_kwh: float = 0.0
     ev_upgrade: EvUpgradeChoice = "keep"
     upgrade_ems_mpc: bool = False
+    target_hp_max_th_kw: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.extra_pv_kwp < 0.0:
@@ -79,6 +83,10 @@ class UpgradePackage:
         if self.target_supply_temp_c is not None and not (25.0 <= self.target_supply_temp_c <= 75.0):
             raise ValueError(
                 f"target_supply_temp_c must be in [25, 75], got {self.target_supply_temp_c}"
+            )
+        if self.target_hp_max_th_kw is not None and self.target_hp_max_th_kw < 0.0:
+            raise ValueError(
+                f"target_hp_max_th_kw must be >= 0.0, got {self.target_hp_max_th_kw}"
             )
 
 
@@ -96,6 +104,8 @@ class ResolvedStepSpec:
 
 
 def _rated_hp_kw_th(existing: ExistingHouseProfile) -> float:
+    if existing.hp_max_th_kw is not None and existing.hp_max_th_kw > 0.0:
+        return float(existing.hp_max_th_kw)
     base_hp = float(existing.base_house_config.hp_max_th_kw)
     return base_hp if base_hp > 0.0 else 8.0
 
@@ -178,9 +188,15 @@ def build_step_spec(
         elif not insulation_applied:
             # Sensible default supply temperature for upgraded heat pump when not explicitly overridden
             supply_temp = min(supply_temp, 40.0 if hp_state == "all_electric" else 50.0)
+        if upgrade.target_hp_max_th_kw is not None and upgrade.target_hp_max_th_kw > 0.0:
+            rated_hp = float(upgrade.target_hp_max_th_kw)
+        else:
+            rated_hp = _rated_hp_kw_th(existing)
+    else:
+        rated_hp = _rated_hp_kw_th(existing)
 
     hp_type: Literal["all_electric", "hybrid"] = "all_electric" if hp_state == "all_electric" else "hybrid"
-    hp_max_th_kw = 0.0 if hp_state == "none" else _rated_hp_kw_th(existing)
+    hp_max_th_kw = 0.0 if hp_state == "none" else rated_hp
 
     # 3. PV (supports split orientations when existing PV + expansion differ)
     extra_pv = float(upgrade.extra_pv_kwp) if "pv" in effective else 0.0

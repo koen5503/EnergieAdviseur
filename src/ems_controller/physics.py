@@ -44,18 +44,42 @@ DEFAULT_EV_RETURN_MINUTE: int = 17 * 60 + 30  # 17:30
 DEFAULT_EV_TRIP_SOC_DROP: float = 0.20
 
 
+def compute_supply_temp_c(
+    temp_out_c: float,
+    design_supply_temp_c: float = 35.0,
+) -> float:
+    """Weather-compensated heating curve [deg C] matching WP2 `calculate_supply_temp_c`."""
+    t_design = float(design_supply_temp_c)
+    t_min = min(t_design, 25.0 if t_design <= 40.0 else 28.0)
+    slope_frac = max(0.0, min(1.0, (18.0 - float(temp_out_c)) / 28.0))
+    return float(min(t_design, t_min + (t_design - t_min) * slope_frac))
+
+
+def compute_supply_temp_array(
+    temp_out_c: np.ndarray,
+    design_supply_temp_c: float = 35.0,
+) -> np.ndarray:
+    """Vectorized weather-compensated heating curve [deg C] matching WP2 `calculate_supply_temp_c`."""
+    temp_arr = np.asarray(temp_out_c, dtype=float)
+    t_design = float(design_supply_temp_c)
+    t_min = min(t_design, 25.0 if t_design <= 40.0 else 28.0)
+    slope_frac = np.clip((18.0 - temp_arr) / 28.0, 0.0, 1.0)
+    return np.minimum(t_design, t_min + (t_design - t_min) * slope_frac)
+
+
 def compute_cop(
     temp_out_c: float,
     supply_temp_c: float = 35.0,
     hp_type: Literal["all_electric", "hybrid"] = "all_electric",
 ) -> float:
-    """Computes air-to-water heat pump COP as a function of ambient & supply temperature.
+    """Computes air-to-water heat pump COP as a function of ambient & design supply temperature.
 
-    Matches WP2 ``calculate_heat_pump_cop``: Carnot-based lift with condenser/evaporator
-    pinch temperatures and frost/defrost derating below 2.0 C.
+    Matches WP2 ``calculate_heat_pump_cop``: weather-compensated heating curve, Carnot-based lift
+    with condenser/evaporator pinch temperatures, and frost/defrost derating below 2.0 C.
     """
     _ = hp_type  # Physical heat pump cycle follows the same lift physics; hybrid differs in backup boiler
-    t_cond_k = float(supply_temp_c) + CONDENSER_PINCH_K + 273.15
+    actual_supply_c = compute_supply_temp_c(temp_out_c=temp_out_c, design_supply_temp_c=supply_temp_c)
+    t_cond_k = actual_supply_c + CONDENSER_PINCH_K + 273.15
     t_evap_k = float(temp_out_c) - EVAPORATOR_PINCH_K + 273.15
     delta_t_k = max(10.0, t_cond_k - t_evap_k)
     cop_carnot = CARNOT_EFFICIENCY_FACTOR * (t_cond_k / delta_t_k)
@@ -75,7 +99,8 @@ def compute_cop_array(
     """Vectorized version of :func:`compute_cop` over a temperature horizon array."""
     _ = hp_type
     temp_arr = np.asarray(temp_out_c, dtype=float)
-    t_cond_k = float(supply_temp_c) + CONDENSER_PINCH_K + 273.15
+    actual_supply_arr = compute_supply_temp_array(temp_out_c=temp_arr, design_supply_temp_c=supply_temp_c)
+    t_cond_k = actual_supply_arr + CONDENSER_PINCH_K + 273.15
     t_evap_k = temp_arr - EVAPORATOR_PINCH_K + 273.15
     delta_t_k = np.maximum(10.0, t_cond_k - t_evap_k)
     cop_carnot = CARNOT_EFFICIENCY_FACTOR * (t_cond_k / delta_t_k)
