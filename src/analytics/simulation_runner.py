@@ -58,6 +58,7 @@ class SimulationAssumptions:
     boiler_efficiency: float = DEFAULT_BOILER_EFFICIENCY  # Condensing gas boiler efficiency [-]
     gas_energy_tax_eur_m3: float = DEFAULT_GAS_ENERGY_TAX_EUR_M3  # Dutch gas tax excl. VAT [EUR/m^3]
     gas_supplier_markup_eur_m3: float = DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3  # Gas markup excl. VAT [EUR/m^3]
+    all_electric_backup_max_kw: float = 6.0  # Max COP=1 electric backup heater for all-electric HP [kW_el = kW_th]
 
 # ---------------------------------------------------------------------------
 # Official 2026 / 2030 / 2032 / 2050 Market Scenario Presets (docs/architecture.md)
@@ -370,6 +371,7 @@ def run_house_simulation(
     q_heat_demand = np.zeros(n, dtype=float)
     hp_th_arr = np.zeros(n, dtype=float)
     hp_el_arr = np.zeros(n, dtype=float)
+    hp_backup_el_arr = np.zeros(n, dtype=float)
     batt_charge_arr = np.zeros(n, dtype=float)
     ev_charge_arr = np.zeros(n, dtype=float)
     pv_curtail_arr = np.zeros(n, dtype=float)
@@ -396,6 +398,7 @@ def run_house_simulation(
     rte = assumptions.battery_one_way_eff
     bivalent_temp = assumptions.hybrid_bivalent_temp_c
     base_t_target = assumptions.target_indoor_temp_c
+    ae_backup_max_kw = max(0.0, assumptions.all_electric_backup_max_kw)
 
     for t in range(n):
         # EV commute depletion
@@ -416,9 +419,10 @@ def run_house_simulation(
         q_internal = 0.25
         q_need_th = max(0.0, q_loss - q_mass - q_solar - q_internal + (t_target - cur_t_air) * c_air / DT_HOURS)
 
-        # Hybrid vs All-Electric split
+        # Hybrid (gas boiler backup) vs All-Electric (COP=1 electric backup element) split
         q_hp_th = 0.0
         q_backup_th = 0.0
+        hp_backup_el_kw = 0.0
         if hp_max_th > 0.0 and q_need_th > 0.0:
             if is_hybrid and (temp_out[t] < bivalent_temp or (is_mpc and epex[t] > 180.0)):
                 # Bivalent switch / peak-price switch: HP supplies partial base, gas boiler covers rest
@@ -426,8 +430,12 @@ def run_house_simulation(
                 q_backup_th = max(0.0, q_need_th - q_hp_th)
             else:
                 q_hp_th = min(q_need_th, hp_max_th)
-                if is_hybrid and q_need_th > hp_max_th:
-                    q_backup_th = q_need_th - hp_max_th
+                if q_need_th > hp_max_th:
+                    if is_hybrid:
+                        q_backup_th = q_need_th - hp_max_th
+                    else:
+                        # All-electric COP=1 immersion/backup element (0 gas!)
+                        hp_backup_el_kw = min(q_need_th - hp_max_th, ae_backup_max_kw)
         elif is_hybrid and q_need_th > 0.0:
             q_backup_th = q_need_th
 
@@ -438,7 +446,7 @@ def run_house_simulation(
         if ev_kwh > 0.0 and ev_connected[t] and cur_ev_soc < 0.85:
             max_need_kw = (0.85 - cur_ev_soc) * ev_kwh / (DT_HOURS * 0.92)
             if smart_ev:
-                pv_surplus_ev = max(0.0, pv_gen[t] - base_load[t] - hp_el_kw)
+                pv_surplus_ev = max(0.0, pv_gen[t] - base_load[t] - hp_el_kw - hp_backup_el_kw)
                 if is_dynamic:
                     if epex[t] <= p_low[t] or cur_ev_soc < 0.35:
                         ev_charge_kw = min(ev_max_kw, max_need_kw)
@@ -458,7 +466,7 @@ def run_house_simulation(
                 ev_charge_kw = min(min(ev_max_kw, 7.4), max_need_kw)
 
         # Battery dispatch decision
-        net_before_batt = base_load[t] + hp_el_kw + ev_charge_kw - pv_gen[t]
+        net_before_batt = base_load[t] + hp_el_kw + hp_backup_el_kw + ev_charge_kw - pv_gen[t]
         batt_kw = 0.0
         if batt_kwh > 0.0 and batt_max_kw > 0.0:
             if net_before_batt < 0.0 and cur_batt_soc < 0.95:
@@ -483,7 +491,7 @@ def run_house_simulation(
             if ev_charge_kw > 0.0 and excess > 0.0:
                 cut = min(ev_charge_kw, excess)
                 ev_charge_kw -= cut
-            net_attempt = base_load[t] + hp_el_kw + ev_charge_kw + batt_kw - pv_gen[t]
+            net_attempt = base_load[t] + hp_el_kw + hp_backup_el_kw + ev_charge_kw + batt_kw - pv_gen[t]
 
         # Smart PV export curtailment when export credit is negative (avoid paying to feed in)
         pv_curtail = 0.0
@@ -493,7 +501,7 @@ def run_house_simulation(
                 pv_curtail = min(pv_gen[t], -net_attempt)
                 net_attempt += pv_curtail
 
-        # Main 3x25A fuse enforcement (17.25 kW)
+        # Main 3x25A fuse enforcement (17.25 kW): shed EV -> battery charge -> COP=1 backup element
         clamped = False
         if net_attempt > fuse_kw:
             clamped = True
@@ -506,7 +514,14 @@ def run_house_simulation(
                 cut = min(batt_kw, excess)
                 batt_kw -= cut
                 excess -= cut
-            net_attempt = min(fuse_kw, base_load[t] + hp_el_kw + ev_charge_kw + batt_kw - pv_gen[t] + pv_curtail)
+            if hp_backup_el_kw > 0.0 and excess > 0.0:
+                cut = min(hp_backup_el_kw, excess)
+                hp_backup_el_kw -= cut
+                excess -= cut
+            net_attempt = min(
+                fuse_kw,
+                base_load[t] + hp_el_kw + hp_backup_el_kw + ev_charge_kw + batt_kw - pv_gen[t] + pv_curtail,
+            )
         elif net_attempt < -fuse_kw:
             clamped = True
             extra_curtail = min(max(0.0, pv_gen[t] - pv_curtail), -fuse_kw - net_attempt)
@@ -514,7 +529,8 @@ def run_house_simulation(
             net_attempt = -fuse_kw
 
         # Integrate 2R2C thermal state (semi-implicit stabilized step)
-        q_total_air = q_hp_th + q_backup_th + q_solar + q_internal
+        # All-electric backup element delivers heat at COP=1 (hp_backup_el_kw kW_th)
+        q_total_air = q_hp_th + hp_backup_el_kw + q_backup_th + q_solar + q_internal
         d_air = (DT_HOURS / c_air) * (-q_loss + q_mass + q_total_air)
         d_mass = (DT_HOURS / c_mass) * (-q_mass)
         cur_t_air = float(np.clip(cur_t_air + d_air, 10.0, 32.0))
@@ -540,6 +556,7 @@ def run_house_simulation(
         q_heat_demand[t] = q_need_th
         hp_th_arr[t] = q_hp_th
         hp_el_arr[t] = hp_el_kw
+        hp_backup_el_arr[t] = hp_backup_el_kw
         batt_charge_arr[t] = batt_kw
         ev_charge_arr[t] = ev_charge_kw
         pv_curtail_arr[t] = pv_curtail
@@ -563,6 +580,7 @@ def run_house_simulation(
             "q_heat_demand_kw_th": np.round(q_heat_demand, 3),
             "hp_th_kw": np.round(hp_th_arr, 3),
             "hp_el_kw": np.round(hp_el_arr, 3),
+            "hp_backup_el_kw": np.round(hp_backup_el_arr, 3),
             "cop": np.round(cop_arr, 3),
             "supply_temp_actual_c": np.round(supply_temp_actual, 2),
             "battery_charge_kw": np.round(batt_charge_arr, 3),

@@ -76,6 +76,7 @@ class MeasureAttribution:
     delta_import_kwh: float = 0.0
     # Heat pump
     delta_hp_el_kwh: float = 0.0
+    hp_backup_el_kwh: float = 0.0
     realized_scop: Optional[float] = None
     avg_hp_import_price_eur_kwh: Optional[float] = None
     # Extra PV
@@ -308,15 +309,36 @@ def _build_measure_attribution(
     delta_import_kwh = round(after_bill.total_import_kwh - before_bill.total_import_kwh, 1)
     delta_peak_import_kw = round(after_bill.peak_grid_import_kw - before_bill.peak_grid_import_kw, 2)
 
-    # Heat pump metrics
-    hp_el_before = float(np.sum(before_sim["hp_el_kw"].to_numpy(dtype=float)) * DT_HOURS)
-    hp_el_after = float(np.sum(after_sim["hp_el_kw"].to_numpy(dtype=float)) * DT_HOURS)
-    hp_th_after = float(np.sum(after_sim["hp_th_kw"].to_numpy(dtype=float)) * DT_HOURS)
-    delta_hp_el_kwh = round(hp_el_after - hp_el_before, 1)
-    realized_scop: Optional[float] = round(hp_th_after / hp_el_after, 2) if hp_el_after > 1e-6 else None
+    # Heat pump metrics (including optional all-electric COP=1 backup element in system SCOP)
+    hp_el_before_arr = before_sim["hp_el_kw"].to_numpy(dtype=float)
+    hp_bk_before_arr = (
+        before_sim["hp_backup_el_kw"].to_numpy(dtype=float)
+        if "hp_backup_el_kw" in before_sim.columns
+        else np.zeros_like(hp_el_before_arr)
+    )
+    hp_el_after_arr = after_sim["hp_el_kw"].to_numpy(dtype=float)
+    hp_bk_after_arr = (
+        after_sim["hp_backup_el_kw"].to_numpy(dtype=float)
+        if "hp_backup_el_kw" in after_sim.columns
+        else np.zeros_like(hp_el_after_arr)
+    )
+    hp_th_after_arr = after_sim["hp_th_kw"].to_numpy(dtype=float)
+
+    hp_el_total_before = float(np.sum(hp_el_before_arr + hp_bk_before_arr) * DT_HOURS)
+    hp_el_total_after = float(np.sum(hp_el_after_arr + hp_bk_after_arr) * DT_HOURS)
+    hp_backup_el_kwh = round(float(np.sum(hp_bk_after_arr) * DT_HOURS), 1)
+    hp_th_total_after = float(np.sum(hp_th_after_arr + hp_bk_after_arr) * DT_HOURS)
+
+    delta_hp_el_kwh = round(hp_el_total_after - hp_el_total_before, 1)
+    realized_scop: Optional[float] = (
+        round(hp_th_total_after / hp_el_total_after, 2) if hp_el_total_after > 1e-6 else None
+    )
     avg_hp_price: Optional[float] = (
-        round(float(np.sum(after_sim["hp_el_kw"].to_numpy(dtype=float) * import_price * DT_HOURS)) / hp_el_after, 4)
-        if hp_el_after > 1e-6
+        round(
+            float(np.sum((hp_el_after_arr + hp_bk_after_arr) * import_price * DT_HOURS)) / hp_el_total_after,
+            4,
+        )
+        if hp_el_total_after > 1e-6
         else None
     )
 
@@ -366,9 +388,14 @@ def _build_measure_attribution(
     elif measure_key == "heat_pump":
         scop_txt = f"{realized_scop:.2f}" if realized_scop is not None else "n.v.t."
         price_txt = f"€ {avg_hp_price:.2f}/kWh" if avg_hp_price is not None else "n.v.t."
+        bk_txt = (
+            f", incl. {hp_backup_el_kwh:,.0f} kWh elektrisch back-up element COP=1"
+            if hp_backup_el_kwh > 0.5
+            else ""
+        )
         summary = (
             f"Bespaart {abs(delta_gas_m3):,.0f} m³ gas door {delta_hp_el_kwh:+,.0f} kWh WP-elektra "
-            f"(gerealiseerde SCOP {scop_txt}, gem. stroomprijs {price_txt})."
+            f"(systeem-SCOP {scop_txt}{bk_txt}, gem. stroomprijs {price_txt})."
         )
     elif measure_key == "pv":
         scr_inc = (pv_self_consumed_kwh / delta_pv_gen_kwh * 100.0) if delta_pv_gen_kwh > 1e-6 else 0.0
@@ -425,6 +452,7 @@ def _build_measure_attribution(
         delta_gas_m3=delta_gas_m3,
         delta_import_kwh=delta_import_kwh,
         delta_hp_el_kwh=delta_hp_el_kwh,
+        hp_backup_el_kwh=hp_backup_el_kwh,
         realized_scop=realized_scop,
         avg_hp_import_price_eur_kwh=avg_hp_price,
         delta_pv_gen_kwh=delta_pv_gen_kwh,

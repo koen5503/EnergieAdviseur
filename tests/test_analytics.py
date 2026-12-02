@@ -779,3 +779,63 @@ def test_heating_curve_in_runner_and_explicit_hp_capacity_overrides() -> None:
     t0 = float(w_mix["temp_out_c"].iloc[0])
     assert sim_base["supply_temp_actual_c"].iloc[0] == pytest.approx(calculate_supply_temp_c(t0, 55.0), abs=0.02)
     assert sim_base["cop"].iloc[0] == pytest.approx(calculate_heat_pump_cop(t0, 55.0), abs=0.01)
+
+
+def test_all_electric_backup_element_cop1_activation_scop_and_fuse() -> None:
+    """An undersized all-electric HP (4 kW_th) on a 1970s corner house during Dunkelflaute
+    engages the COP=1 electric backup element, keeps gas strictly 0, lowers system SCOP
+    relative to a 14 kW_th all-electric HP, and respects the 3x25A main fuse."""
+    weather_dunkel = generate_synthetic_weather_profile(year=2030, seed=42).iloc[14 * 96 : 21 * 96].reset_index(
+        drop=True
+    )
+    market_dunkel = run_market_simulation(MARKET_PRESETS["2030"], weather_dunkel)
+    tariff = TariffConfig(tariff_type="dynamic")
+    gas_price = estimate_consumer_gas_price_eur_m3(MARKET_PRESETS["2030"].ttf_gas_eur_mwh)
+
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"],
+        hp_choice="none",
+        supply_temp_c=55.0,
+        ev_mode="dumb",
+    )
+    up_small = UpgradePackage(
+        hp_upgrade="all_electric",
+        target_hp_max_th_kw=4.0,
+        target_supply_temp_c=45.0,
+    )
+    up_large = UpgradePackage(
+        hp_upgrade="all_electric",
+        target_hp_max_th_kw=14.0,
+        target_supply_temp_c=45.0,
+    )
+
+    rep_small = compute_measure_attribution(
+        existing=existing,
+        upgrade=up_small,
+        weather_df=weather_dunkel,
+        market_df=market_dunkel,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+    )
+    rep_large = compute_measure_attribution(
+        existing=existing,
+        upgrade=up_large,
+        weather_df=weather_dunkel,
+        market_df=market_dunkel,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+    )
+
+    sim_small = rep_small.candidate_sim_df
+    assert "hp_backup_el_kw" in sim_small.columns
+    assert sim_small["hp_backup_el_kw"].max() > 0.0
+    assert (sim_small["backup_heat_kw"] == 0.0).all()
+    assert rep_small.candidate_bill.gas_consumption_m3 == 0.0
+    assert (sim_small["grid_import_kw"] <= existing.base_house_config.main_fuse_kw + 1e-6).all()
+
+    attr_small = rep_small.standalone_effects[0]
+    attr_large = rep_large.standalone_effects[0]
+    assert attr_small.hp_backup_el_kwh > 0.0
+    assert attr_small.realized_scop is not None and attr_large.realized_scop is not None
+    assert attr_small.realized_scop < attr_large.realized_scop
+    assert "COP=1" in attr_small.physical_summary
