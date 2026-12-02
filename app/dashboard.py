@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import sys
-from typing import Literal, Optional
+from typing import Any, Literal, Mapping, Optional
 
 # Ensure repository root is importable when launched via `streamlit run app/dashboard.py`
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
@@ -56,6 +56,18 @@ from src.analytics.mca import (
     MCAWeights,
     MultiCriteriaAnalyzer,
     evaluate_battery_sizing_curve,
+)
+from src.analytics.profile_store import (
+    delete_house_profile,
+    export_profile_json,
+    extract_profile_values,
+    get_active_profile_name,
+    list_profile_names,
+    load_active_house_profile,
+    load_house_profile,
+    parse_imported_profile_json,
+    save_house_profile,
+    set_active_profile,
 )
 from src.analytics.simulation_runner import (
     HOUSE_ARCHETYPES,
@@ -130,16 +142,142 @@ ASSUMPTION_DEFAULTS: dict[str, float | int] = {
     "legionella_cycles_per_week": 1,
 }
 
+PROFILE_DEFAULT_OPTION = "Standaard (niet opgeslagen)"
+
+WIDGET_DEFAULTS: dict[str, Any] = {
+    # Step 1a: building envelope
+    "ex_input_mode": "archetype",
+    "ex_archetype": list(HOUSE_ARCHETYPES.keys())[0],
+    "ex_c_type": list(DWELLING_TYPE_FACTORS.keys())[1],
+    "ex_c_period": list(BUILD_PERIOD_U_W_M2_K.keys())[2],
+    "ex_c_area": 125,
+    "ex_c_measures": ["Dakisolatie", "HR++ / Triple glas"],
+    "ex_c_gas": 1400,
+    "ex_c_hp_el": 0,
+    "ex_c_area_e": 125,
+    "ex_c_sub_dhw": True,
+    "ex_c_scop": 3.5,
+    # Step 1b: existing installations
+    "ex_hp_choice": "none",
+    "ex_hp_max_th_kw": 8.0,
+    "ex_supply_temp": 55.0,
+    "ex_pv_kwp": 0.0,
+    "ex_pv_orient": "south",
+    "ex_batt_kwh": 0.0,
+    "ex_ev_mode": "dumb",
+    "ex_ems_strategy": "rule_based",
+    # Right column: potential upgrades
+    "up_insulation": True,
+    "up_hp_upgrade": "hybrid",
+    "up_target_hp_kw": 8.0,
+    "up_target_supply_temp": 35.0,
+    "keep_gas_connection": False,
+    "up_extra_pv": 4.0,
+    "up_extra_pv_orient": "east_west",
+    "up_extra_batt": 10.0,
+    "up_ev_upgrade": "upgrade_to_smart",
+    "up_ems_mpc": True,
+    # Sidebar: tariff & market scenario
+    "sb_tariff_type": "dynamic",
+    "sb_fixed_price": 0.14,
+    "sb_feed_in_fee": 0.05,
+    "sb_capacity_tariff": 0.0,
+    "sb_market_year": "2030",
+    "sb_ttf_gas": float(MARKET_PRESETS["2030"].ttf_gas_eur_mwh),
+    "sb_co2_price": float(MARKET_PRESETS["2030"].co2_eur_ton),
+}
+
+_INT_PROFILE_KEYS = frozenset({"ex_c_area", "ex_c_gas", "ex_c_hp_el", "ex_c_area_e"})
+_FLOAT_PROFILE_KEYS = frozenset(
+    {
+        "ex_c_scop",
+        "dhw_gas_m3_year",
+        "ex_hp_max_th_kw",
+        "ex_supply_temp",
+        "ex_pv_kwp",
+        "ex_batt_kwh",
+        "up_target_hp_kw",
+        "up_target_supply_temp",
+        "up_extra_pv",
+        "up_extra_batt",
+        "sb_fixed_price",
+        "sb_feed_in_fee",
+        "sb_capacity_tariff",
+        "sb_ttf_gas",
+        "sb_co2_price",
+    }
+)
+_BOOL_PROFILE_KEYS = frozenset({"ex_c_sub_dhw", "up_insulation", "keep_gas_connection", "up_ems_mpc"})
+_VALID_PROFILE_OPTIONS: dict[str, set[str]] = {
+    "ex_input_mode": {"archetype", "custom_specs", "custom_energy"},
+    "ex_archetype": set(HOUSE_ARCHETYPES.keys()),
+    "ex_c_type": set(DWELLING_TYPE_FACTORS.keys()),
+    "ex_c_period": set(BUILD_PERIOD_U_W_M2_K.keys()),
+    "ex_hp_choice": {"none", "hybrid", "all_electric"},
+    "ex_pv_orient": {"south", "east_west", "east", "west"},
+    "ex_ev_mode": {"none", "dumb", "smart"},
+    "ex_ems_strategy": {"rule_based", "self_consumption", "cost_optimal_mpc"},
+    "up_hp_upgrade": {"keep", "hybrid", "all_electric"},
+    "up_extra_pv_orient": {"south", "east_west", "east", "west"},
+    "up_ev_upgrade": {"keep", "add_ev_smart", "add_ev_dumb", "upgrade_to_smart"},
+    "sb_tariff_type": {"dynamic", "fixed", "time_of_use"},
+    "sb_market_year": set(MARKET_PRESETS.keys()),
+}
+_VALID_INSULATION_MEASURES = set(INSULATION_MEASURE_REDUCTIONS.keys())
+
+
+def _apply_profile_values_to_state(values: Mapping[str, Any]) -> None:
+    """Applies validated profile key-values into st.session_state (bootstrap or callback only)."""
+    for key, raw in values.items():
+        if raw is None:
+            continue
+        try:
+            if key in _BOOL_PROFILE_KEYS:
+                st.session_state[key] = bool(raw)
+            elif key in _INT_PROFILE_KEYS:
+                st.session_state[key] = int(round(float(raw)))
+            elif key in _FLOAT_PROFILE_KEYS:
+                st.session_state[key] = float(raw)
+            elif key == "ex_c_measures":
+                if isinstance(raw, (list, tuple)):
+                    st.session_state[key] = [str(m) for m in raw if str(m) in _VALID_INSULATION_MEASURES]
+            elif key in _VALID_PROFILE_OPTIONS:
+                sval = str(raw)
+                if sval in _VALID_PROFILE_OPTIONS[key]:
+                    st.session_state[key] = sval
+        except (TypeError, ValueError):
+            continue
+
+    # Preserve loaded explicit HP capacities & avoid auto-overwriting ex_hp_choice on load
+    st.session_state["_preserve_loaded_hp_kw"] = True
+    if "ex_c_hp_el" in values:
+        try:
+            st.session_state["_prev_ex_c_hp_el"] = int(round(float(values["ex_c_hp_el"])))
+        except (TypeError, ValueError):
+            pass
+
+
 for _k, _v in ASSUMPTION_DEFAULTS.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
-if "sb_market_year" not in st.session_state:
-    st.session_state["sb_market_year"] = "2030"
-if "sb_ttf_gas" not in st.session_state:
-    st.session_state["sb_ttf_gas"] = float(MARKET_PRESETS["2030"].ttf_gas_eur_mwh)
-if "sb_co2_price" not in st.session_state:
-    st.session_state["sb_co2_price"] = float(MARKET_PRESETS["2030"].co2_eur_ton)
+for _wk, _wv in WIDGET_DEFAULTS.items():
+    if _wk not in st.session_state:
+        st.session_state[_wk] = list(_wv) if isinstance(_wv, list) else _wv
+
+st.session_state.setdefault("prof_save_with_upgrades", True)
+
+# Auto-load persisted active dwelling profile once at the start of every new Streamlit session
+if not st.session_state.get("_profile_initialized", False):
+    _active_prof_name, _active_prof_vals = load_active_house_profile()
+    if _active_prof_name and _active_prof_vals:
+        _apply_profile_values_to_state(_active_prof_vals)
+        st.session_state["prof_selected"] = _active_prof_name
+        st.session_state["prof_name_input"] = _active_prof_name
+    else:
+        st.session_state.setdefault("prof_selected", PROFILE_DEFAULT_OPTION)
+        st.session_state.setdefault("prof_name_input", "Mijn woning")
+    st.session_state["_profile_initialized"] = True
 
 
 def _on_market_year_change() -> None:
@@ -152,6 +290,98 @@ def _on_market_year_change() -> None:
 def _reset_assumptions() -> None:
     for k, v in ASSUMPTION_DEFAULTS.items():
         st.session_state[k] = v
+
+
+def _on_load_profile() -> None:
+    selected = str(st.session_state.get("prof_selected") or PROFILE_DEFAULT_OPTION)
+    if selected == PROFILE_DEFAULT_OPTION:
+        _apply_profile_values_to_state(WIDGET_DEFAULTS)
+        st.session_state["dhw_gas_m3_year"] = float(ASSUMPTION_DEFAULTS["dhw_gas_m3_year"])
+        st.session_state["prof_name_input"] = "Mijn woning"
+        set_active_profile(None)
+        st.session_state["prof_status_msg"] = ("info", "Standaardinstellingen hersteld (geen standaardprofiel actief).")
+        return
+
+    loaded = load_house_profile(selected)
+    if not loaded:
+        st.session_state["prof_status_msg"] = ("warning", f"Profiel '{selected}' kon niet worden geladen.")
+        return
+
+    _apply_profile_values_to_state(loaded)
+    set_active_profile(selected)
+    st.session_state["prof_name_input"] = selected
+    st.session_state["prof_status_msg"] = (
+        "success",
+        f"Profiel '{selected}' geladen en als standaard ingesteld voor volgende sessies.",
+    )
+
+
+def _on_save_profile() -> None:
+    raw_name = str(st.session_state.get("prof_name_input") or "").strip()
+    name = raw_name if raw_name and raw_name != PROFILE_DEFAULT_OPTION else "Mijn woning"
+    include_up = bool(st.session_state.get("prof_save_with_upgrades", True))
+    vals = extract_profile_values(st.session_state, include_upgrades_and_contract=include_up)
+    saved_name = save_house_profile(
+        name=name,
+        values=vals,
+        set_active=True,
+        include_upgrades_and_contract=include_up,
+    )
+    st.session_state["prof_selected"] = saved_name
+    st.session_state["prof_name_input"] = saved_name
+    scope_txt = "woning + verbeteringen & contract" if include_up else "alleen bestaande woning"
+    st.session_state["prof_status_msg"] = (
+        "success",
+        f"Profiel '{saved_name}' opgeslagen ({scope_txt}) en ingesteld als standaard bij herstart.",
+    )
+
+
+def _on_delete_profile() -> None:
+    selected = str(st.session_state.get("prof_selected") or PROFILE_DEFAULT_OPTION)
+    if selected == PROFILE_DEFAULT_OPTION:
+        return
+    deleted = delete_house_profile(selected)
+    st.session_state["prof_selected"] = PROFILE_DEFAULT_OPTION
+    if deleted:
+        st.session_state["prof_status_msg"] = ("info", f"Profiel '{selected}' verwijderd.")
+
+
+def _on_import_profile_json() -> None:
+    uploaded = st.session_state.get("prof_import_file")
+    pasted = str(st.session_state.get("prof_import_json_text") or "").strip()
+    raw_text = ""
+    if uploaded is not None:
+        try:
+            raw_text = uploaded.getvalue().decode("utf-8")
+        except Exception:
+            st.session_state["prof_status_msg"] = ("warning", "Geüpload bestand kon niet als UTF-8 JSON worden gelezen.")
+            return
+    elif pasted:
+        raw_text = pasted
+    else:
+        st.session_state["prof_status_msg"] = ("warning", "Upload een JSON-bestand of plak geldige profiel-JSON.")
+        return
+
+    try:
+        imp_name, imp_vals = parse_imported_profile_json(raw_text)
+    except Exception as exc:
+        st.session_state["prof_status_msg"] = ("warning", f"Ongeldige profiel-JSON: {exc}")
+        return
+
+    _apply_profile_values_to_state(imp_vals)
+    saved_name = save_house_profile(
+        name=imp_name,
+        values=imp_vals,
+        set_active=True,
+        include_upgrades_and_contract=True,
+    )
+    st.session_state["prof_selected"] = saved_name
+    st.session_state["prof_name_input"] = saved_name
+    st.session_state["prof_import_json_text"] = ""
+    st.session_state["prof_status_msg"] = (
+        "success",
+        f"Profiel '{saved_name}' geïmporteerd, toegepast en als standaard opgeslagen.",
+    )
 
 
 capex_assumptions = CapExAssumptions(
@@ -498,7 +728,6 @@ with st.sidebar:
     tariff_type = st.selectbox(
         "Contractvorm (geen saldering)",
         options=["dynamic", "fixed", "time_of_use"],
-        index=0,
         key="sb_tariff_type",
         format_func=lambda x: {
             "dynamic": "Dynamisch (EPEX-kwartierprijs)",
@@ -506,16 +735,17 @@ with st.sidebar:
             "time_of_use": "Variabel (Piek / Dal)",
         }[x],
     )
-    fixed_price_input = 0.14
+    fixed_price_input = float(st.session_state.get("sb_fixed_price", WIDGET_DEFAULTS["sb_fixed_price"]))
     if tariff_type in ("fixed", "time_of_use"):
+        st.session_state.setdefault("sb_fixed_price", float(WIDGET_DEFAULTS["sb_fixed_price"]))
         fixed_price_input = st.slider(
-            "Kale leveringsprijs [€/kWh]", 0.08, 0.30, 0.14, step=0.01, key="sb_fixed_price"
+            "Kale leveringsprijs [€/kWh]", 0.08, 0.30, step=0.01, key="sb_fixed_price"
         )
     feed_in_fee = st.slider(
-        "Terugleverkosten [€/kWh]", 0.00, 0.12, 0.05, step=0.01, key="sb_feed_in_fee"
+        "Terugleverkosten [€/kWh]", 0.00, 0.12, step=0.01, key="sb_feed_in_fee"
     )
     capacity_tariff = st.slider(
-        "kW-capaciteitstarief [€/kW_piek/mnd]", 0.0, 8.0, 0.0, step=0.5, key="sb_capacity_tariff"
+        "kW-capaciteitstarief [€/kW_piek/mnd]", 0.0, 8.0, step=0.5, key="sb_capacity_tariff"
     )
 
     st.divider()
@@ -582,6 +812,103 @@ with st.expander(
     "🏠 Woningconfiguratie: Bestaande situatie vs. Potentiële verbeteringen",
     expanded=True,
 ):
+    # ---- Compact Dwelling Profile Persistence Bar (data/user_houses.json) ----
+    _saved_profile_names = list_profile_names()
+    _profile_options = [PROFILE_DEFAULT_OPTION, *_saved_profile_names]
+    if st.session_state.get("prof_selected") not in _profile_options:
+        st.session_state["prof_selected"] = PROFILE_DEFAULT_OPTION
+
+    with st.container(border=True):
+        pf1, pf2, pf3, pf4, pf5, pf6 = st.columns([2.0, 0.8, 1.6, 1.5, 0.9, 1.1], vertical_alignment="bottom")
+        pf1.selectbox(
+            "Opgeslagen woningprofiel",
+            options=_profile_options,
+            key="prof_selected",
+        )
+        pf2.button(
+            "📂 Laden",
+            on_click=_on_load_profile,
+            width="stretch",
+            key="btn_prof_load",
+        )
+        pf3.text_input(
+            "Profielnaam",
+            placeholder="Bijv. Mijn woning",
+            key="prof_name_input",
+        )
+        pf4.button(
+            "💾 Opslaan als standaard",
+            type="primary",
+            on_click=_on_save_profile,
+            width="stretch",
+            key="btn_prof_save",
+        )
+        pf5.button(
+            "🗑️ Verwijder",
+            on_click=_on_delete_profile,
+            disabled=(st.session_state["prof_selected"] == PROFILE_DEFAULT_OPTION),
+            width="stretch",
+            key="btn_prof_delete",
+        )
+        with pf6:
+            with st.popover("⇄ JSON", width="stretch"):
+                _cur_export_name = str(st.session_state.get("prof_name_input") or "Mijn woning").strip() or "Mijn woning"
+                _cur_export_json = export_profile_json(
+                    name=_cur_export_name,
+                    values=st.session_state,
+                    include_upgrades_and_contract=bool(st.session_state.get("prof_save_with_upgrades", True)),
+                )
+                st.download_button(
+                    "⬇️ Download profiel (.json)",
+                    data=_cur_export_json,
+                    file_name=f"{_cur_export_name.lower().replace(' ', '_')}.json",
+                    mime="application/json",
+                    width="stretch",
+                    key="btn_prof_download",
+                )
+                st.divider()
+                st.file_uploader(
+                    "Importeer profiel (.json)",
+                    type=["json"],
+                    key="prof_import_file",
+                )
+                st.text_area(
+                    "Of plak profiel-JSON",
+                    height=110,
+                    key="prof_import_json_text",
+                )
+                st.button(
+                    "⬆️ Importeer & pas toe",
+                    on_click=_on_import_profile_json,
+                    width="stretch",
+                    key="btn_prof_import",
+                )
+
+        pr_l, pr_r = st.columns([1.4, 2.6], vertical_alignment="center")
+        pr_l.checkbox(
+            "Sla ook gekozen verbeteringen & contract mee op",
+            key="prof_save_with_upgrades",
+        )
+        _active_on_disk = get_active_profile_name()
+        _prof_msg = st.session_state.pop("prof_status_msg", None)
+        if _prof_msg is not None:
+            _lvl, _txt = _prof_msg
+            if _lvl == "success":
+                pr_r.caption(f":material/check_circle: {_txt}")
+            elif _lvl == "warning":
+                pr_r.caption(f":material/warning: {_txt}")
+            else:
+                pr_r.caption(f":material/info: {_txt}")
+        elif _active_on_disk:
+            pr_r.caption(
+                f":material/bookmark_check: Actief standaardprofiel op schijf: **{_active_on_disk}** "
+                "(wordt automatisch geladen bij refresh of herstart)."
+            )
+        else:
+            pr_r.caption(
+                "Tip: klik op **💾 Opslaan als standaard** om uw woningconfiguratie lokaal te bewaren tussen sessies."
+            )
+
     col_existing, col_upgrade = st.columns(2, gap="medium")
 
     # ---- LEFT COLUMN: EXISTING HOUSE (€ 0 CapEx) ----
@@ -592,7 +919,6 @@ with st.expander(
             input_mode = st.segmented_control(
                 "Methode gebouwschil",
                 options=["archetype", "custom_specs", "custom_energy"],
-                default="archetype",
                 required=True,
                 label_visibility="collapsed",
                 key="ex_input_mode",
@@ -603,10 +929,10 @@ with st.expander(
                 }[x],
             )
             if input_mode == "archetype":
+                st.session_state.setdefault("ex_archetype", WIDGET_DEFAULTS["ex_archetype"])
                 archetype_label = st.selectbox(
                     "Woningarchetype",
                     options=list(HOUSE_ARCHETYPES.keys()),
-                    index=0,
                     key="ex_archetype",
                 )
                 base_envelope = HOUSE_ARCHETYPES[archetype_label]
@@ -616,14 +942,17 @@ with st.expander(
                     f"richtvermogen WP `{base_envelope.hp_max_th_kw:.1f} kW_th`."
                 )
             elif input_mode == "custom_specs":
+                st.session_state.setdefault("ex_c_type", WIDGET_DEFAULTS["ex_c_type"])
+                st.session_state.setdefault("ex_c_period", WIDGET_DEFAULTS["ex_c_period"])
+                st.session_state.setdefault("ex_c_area", WIDGET_DEFAULTS["ex_c_area"])
+                st.session_state.setdefault("ex_c_measures", list(WIDGET_DEFAULTS["ex_c_measures"]))
                 s1, s2, s3 = st.columns([1.2, 1.2, 1.0])
-                c_type = s1.selectbox("Type woning", options=list(DWELLING_TYPE_FACTORS.keys()), index=1, key="ex_c_type")
-                c_period = s2.selectbox("Bouwperiode", options=list(BUILD_PERIOD_U_W_M2_K.keys()), index=2, key="ex_c_period")
-                c_area = s3.number_input("Oppervlak [m²]", min_value=45, max_value=300, value=125, step=5, key="ex_c_area")
+                c_type = s1.selectbox("Type woning", options=list(DWELLING_TYPE_FACTORS.keys()), key="ex_c_type")
+                c_period = s2.selectbox("Bouwperiode", options=list(BUILD_PERIOD_U_W_M2_K.keys()), key="ex_c_period")
+                c_area = s3.number_input("Oppervlak [m²]", min_value=45, max_value=300, step=5, key="ex_c_area")
                 c_measures = st.multiselect(
                     "Reeds aanwezige isolatiemaatregelen",
                     options=list(INSULATION_MEASURE_REDUCTIONS.keys()),
-                    default=["Dakisolatie", "HR++ / Triple glas"],
                     key="ex_c_measures",
                 )
                 custom_house_summary = build_house_from_specs(
@@ -641,18 +970,22 @@ with st.expander(
                     f"richtvermogen WP `{custom_house_summary.recommended_hp_kw_th:.1f} kW_th`."
                 )
             else:
+                st.session_state.setdefault("ex_c_gas", WIDGET_DEFAULTS["ex_c_gas"])
+                st.session_state.setdefault("ex_c_hp_el", WIDGET_DEFAULTS["ex_c_hp_el"])
+                st.session_state.setdefault("ex_c_area_e", WIDGET_DEFAULTS["ex_c_area_e"])
+                st.session_state.setdefault("ex_c_sub_dhw", WIDGET_DEFAULTS["ex_c_sub_dhw"])
+                st.session_state.setdefault("ex_c_scop", WIDGET_DEFAULTS["ex_c_scop"])
                 e1, e2, e3 = st.columns(3)
-                c_gas = e1.number_input("Gasverbruik [m³/jr]", 0, 5000, 1400, step=50, key="ex_c_gas")
-                c_hp_el = e2.number_input("Bestaand WP [kWh/jr]", 0, 10000, 0, step=100, key="ex_c_hp_el")
-                c_area_e = e3.number_input("Oppervlak [m²]", 45, 300, 125, step=5, key="ex_c_area_e")
+                c_gas = e1.number_input("Gasverbruik [m³/jr]", 0, 5000, step=50, key="ex_c_gas")
+                c_hp_el = e2.number_input("Bestaand WP [kWh/jr]", 0, 10000, step=100, key="ex_c_hp_el")
+                c_area_e = e3.number_input("Oppervlak [m²]", 45, 300, step=5, key="ex_c_area_e")
                 ec1, ec2 = st.columns(2)
                 dhw_cur_m3 = float(st.session_state["dhw_gas_m3_year"])
                 c_sub_dhw = ec1.checkbox(
                     f"Trek tapwater ({dhw_cur_m3:.0f} m³) af voor schilkalibratie",
-                    value=True,
                     key="ex_c_sub_dhw",
                 )
-                c_scop = ec2.slider("SCOP bestaande WP", 2.0, 5.0, 3.5, step=0.1, disabled=(c_hp_el == 0), key="ex_c_scop")
+                c_scop = ec2.slider("SCOP bestaande WP", 2.0, 5.0, step=0.1, disabled=(c_hp_el == 0), key="ex_c_scop")
                 custom_house_summary = build_house_from_energy_use(
                     annual_gas_m3=float(c_gas),
                     annual_hp_elec_kwh=float(c_hp_el),
@@ -678,7 +1011,15 @@ with st.expander(
 
             derived_hp_kw = float(np.clip(round(base_envelope.hp_max_th_kw * 2.0) / 2.0, 3.0, 18.0))
             _prev_derived_hp = st.session_state.get("_prev_derived_hp_kw")
-            if _prev_derived_hp != derived_hp_kw:
+            if st.session_state.pop("_preserve_loaded_hp_kw", False):
+                st.session_state["_prev_derived_hp_kw"] = derived_hp_kw
+                st.session_state.setdefault("ex_hp_max_th_kw", derived_hp_kw)
+                st.session_state.setdefault("up_target_hp_kw", derived_hp_kw)
+            elif _prev_derived_hp is None:
+                st.session_state["_prev_derived_hp_kw"] = derived_hp_kw
+                st.session_state.setdefault("ex_hp_max_th_kw", derived_hp_kw)
+                st.session_state.setdefault("up_target_hp_kw", derived_hp_kw)
+            elif _prev_derived_hp != derived_hp_kw:
                 st.session_state["ex_hp_max_th_kw"] = derived_hp_kw
                 st.session_state["up_target_hp_kw"] = derived_hp_kw
                 st.session_state["_prev_derived_hp_kw"] = derived_hp_kw
@@ -740,11 +1081,10 @@ with st.expander(
 
             # Existing PV
             pv_col1, pv_col2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
-            ex_pv_kwp = pv_col1.slider("Huidige PV [kWp]", 0.0, 12.0, 0.0, step=0.5, key="ex_pv_kwp")
+            ex_pv_kwp = pv_col1.slider("Huidige PV [kWp]", 0.0, 12.0, step=0.5, key="ex_pv_kwp")
             ex_pv_orient = pv_col2.segmented_control(
                 "Huidige PV-oriëntatie",
                 options=["south", "east_west", "east", "west"],
-                default="south",
                 required=True,
                 disabled=(ex_pv_kwp <= 0.0),
                 key="ex_pv_orient",
@@ -752,14 +1092,13 @@ with st.expander(
             )
 
             # Existing battery
-            ex_batt_kwh = st.slider("Huidige thuisbatterij [kWh]", 0.0, 30.0, 0.0, step=2.5, key="ex_batt_kwh")
+            ex_batt_kwh = st.slider("Huidige thuisbatterij [kWh]", 0.0, 30.0, step=2.5, key="ex_batt_kwh")
 
             # Existing EV & EMS
             ev_col1, ev_col2 = st.columns([1.3, 1.0], vertical_alignment="bottom")
             ex_ev_mode = ev_col1.segmented_control(
                 "Huidige EV",
                 options=["none", "dumb", "smart"],
-                default="dumb",
                 required=True,
                 key="ex_ev_mode",
                 format_func=lambda x: {"none": "Geen", "dumb": "EV dom", "smart": "EV slim"}[x],
@@ -767,7 +1106,6 @@ with st.expander(
             ex_ems_strategy = ev_col2.selectbox(
                 "Huidige EMS-sturing",
                 options=["rule_based", "self_consumption", "cost_optimal_mpc"],
-                index=0,
                 key="ex_ems_strategy",
                 format_func=lambda x: {
                     "rule_based": "Regelgebaseerd",
@@ -797,7 +1135,6 @@ with st.expander(
             ins_red_pct = (1.0 - 1.0 / sim_assumptions.insulation_r_th_factor) * 100.0
             up_insulation = st.checkbox(
                 f"Extra schilisolatie (+{ins_pct:.0f}% R_th ≈ -{ins_red_pct:.0f}% warmteverlies · € {capex_assumptions.insulation_upgrade_eur:,.0f})",
-                value=True,
                 key="up_insulation",
             )
 
@@ -863,9 +1200,9 @@ with st.expander(
                 st.caption(f"Bestaande WP behouden · {_heating_curve_caption(eff_sup)}")
 
             if up_hp_upgrade == "all_electric" or existing_profile.hp_choice == "all_electric":
+                st.session_state.setdefault("keep_gas_connection", False)
                 keep_gas_conn = st.checkbox(
                     "Behoud gasaansluiting (bijv. koken op gas — geen besparing gasvastrecht)",
-                    value=False,
                     key="keep_gas_connection",
                     help=(
                         f"Standaard vervalt bij een volledig gasloze All-Electric woning het jaarlijkse gasvastrecht "
@@ -879,12 +1216,11 @@ with st.expander(
             # Extra PV
             upv1, upv2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
             up_extra_pv = upv1.slider(
-                "Extra zonnepanelen [+kWp]", 0.0, 12.0, 4.0, step=0.5, key="up_extra_pv"
+                "Extra zonnepanelen [+kWp]", 0.0, 12.0, step=0.5, key="up_extra_pv"
             )
             up_extra_pv_orient = upv2.segmented_control(
                 "Oriëntatie extra PV",
                 options=["south", "east_west", "east", "west"],
-                default="east_west",
                 required=True,
                 disabled=(up_extra_pv <= 0.0),
                 key="up_extra_pv_orient",
@@ -893,7 +1229,7 @@ with st.expander(
 
             # Extra Battery
             up_extra_batt = st.slider(
-                "Extra thuisbatterij [+kWh]", 0.0, 30.0, 10.0, step=2.5, key="up_extra_batt"
+                "Extra thuisbatterij [+kWh]", 0.0, 30.0, step=2.5, key="up_extra_batt"
             )
 
             # EV / Smart Charging upgrade (filtered dynamically by existing_profile.ev_mode)
@@ -929,9 +1265,9 @@ with st.expander(
                 uev1.caption(":material/check_circle: Slimme EV-lader is al aanwezig.")
 
             if existing_profile.ems_strategy != "cost_optimal_mpc":
+                st.session_state.setdefault("up_ems_mpc", True)
                 up_ems_mpc = uev2.checkbox(
                     f"Slim EMS (MPC · € {capex_assumptions.smart_ems_eur:,.0f})",
-                    value=True,
                     key="up_ems_mpc",
                 )
             else:

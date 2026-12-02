@@ -31,18 +31,28 @@ from src.analytics import (
     build_house_from_specs,
     compute_load_duration_curve,
     compute_measure_attribution,
+    delete_house_profile,
     estimate_capex_breakdown,
     estimate_capex_eur,
     estimate_consumer_gas_price_eur_m3,
     estimate_upgrade_capex_eur,
     evaluate_battery_sizing_curve,
     evaluate_robustness,
+    export_profile_json,
+    extract_profile_values,
+    get_active_profile_name,
+    list_profile_names,
+    load_active_house_profile,
+    load_house_profile,
     measure_capex_eur,
+    parse_imported_profile_json,
     resolve_baseline_and_candidate,
     run_house_simulation,
     run_market_simulation,
     run_measure_scenario_matrix,
     run_robustness_stresstest,
+    save_house_profile,
+    set_active_profile,
     simulate_neighborhood_regimes,
 )
 from src.shared.contracts import DT_HOURS, TariffConfig
@@ -1024,4 +1034,90 @@ def test_gas_fixed_standing_charges_waived_for_gas_free_all_electric():
 
     # Waterfall savings difference between gas-free and keep-gas-connection is exact EUR 310/yr
     assert (rep_ae_free.total_savings_eur - rep_ae_keep.total_savings_eur) == pytest.approx(310.0, abs=0.02)
+
+
+def test_profile_store_save_load_active_delete_and_json_roundtrip(tmp_path: Path):
+    """Verifies persistent dwelling profile storage (save, load, active_profile, delete, JSON export/import)."""
+    store_file = tmp_path / "user_houses.json"
+
+    # Empty store behaves cleanly
+    assert list_profile_names(store_file) == []
+    assert get_active_profile_name(store_file) is None
+    assert load_active_house_profile(store_file) == (None, None)
+
+    sample_state = {
+        "ex_input_mode": "custom_specs",
+        "ex_c_type": "Hoekwoning / 2-onder-1-kap",
+        "ex_c_period": "1975–1991 (Matig geïsoleerd)",
+        "ex_c_area": 145,
+        "ex_c_measures": ["Dakisolatie", "Spouwmuurisolatie"],
+        "dhw_gas_m3_year": 320.0,
+        "ex_hp_choice": "hybrid",
+        "ex_hp_max_th_kw": 6.5,
+        "ex_supply_temp": 45.0,
+        "ex_pv_kwp": 4.5,
+        "ex_pv_orient": "east",
+        "ex_batt_kwh": 5.0,
+        "ex_ev_mode": "dumb",
+        "ex_ems_strategy": "rule_based",
+        "up_insulation": True,
+        "up_hp_upgrade": "all_electric",
+        "up_extra_pv": 3.5,
+        "up_extra_pv_orient": "west",
+        "sb_tariff_type": "dynamic",
+        "sb_market_year": "2030",
+        "unrelated_internal_key": "must_be_ignored",
+    }
+
+    # Save profile 1 (existing + upgrades/contract) and set active
+    vals_full = extract_profile_values(sample_state, include_upgrades_and_contract=True)
+    assert "unrelated_internal_key" not in vals_full
+    assert "up_hp_upgrade" in vals_full
+    save_house_profile("Mijn Hoekwoning", vals_full, set_active=True, store_path=store_file)
+
+    assert list_profile_names(store_file) == ["Mijn Hoekwoning"]
+    assert get_active_profile_name(store_file) == "Mijn Hoekwoning"
+
+    active_name, active_vals = load_active_house_profile(store_file)
+    assert active_name == "Mijn Hoekwoning"
+    assert active_vals is not None
+    assert active_vals["ex_input_mode"] == "custom_specs"
+    assert active_vals["ex_hp_max_th_kw"] == pytest.approx(6.5)
+    assert active_vals["ex_pv_kwp"] == pytest.approx(4.5)
+    assert active_vals["ex_pv_orient"] == "east"
+    assert active_vals["up_hp_upgrade"] == "all_electric"
+
+    # Save profile 2 (existing house ONLY, do not overwrite active)
+    vals_existing_only = extract_profile_values(sample_state, include_upgrades_and_contract=False)
+    assert "up_hp_upgrade" not in vals_existing_only
+    assert "sb_tariff_type" not in vals_existing_only
+    save_house_profile(
+        "Alleen Basiswoning",
+        vals_existing_only,
+        set_active=False,
+        include_upgrades_and_contract=False,
+        store_path=store_file,
+    )
+    assert list_profile_names(store_file) == ["Alleen Basiswoning", "Mijn Hoekwoning"]
+    assert get_active_profile_name(store_file) == "Mijn Hoekwoning"
+
+    # Switch active_profile explicitly
+    set_active_profile("Alleen Basiswoning", store_path=store_file)
+    assert get_active_profile_name(store_file) == "Alleen Basiswoning"
+    loaded_p2 = load_house_profile("Alleen Basiswoning", store_path=store_file)
+    assert loaded_p2 is not None and "up_hp_upgrade" not in loaded_p2
+
+    # Export & import JSON roundtrip
+    exported = export_profile_json("Deelprofiel", sample_state, include_upgrades_and_contract=True)
+    imp_name, imp_vals = parse_imported_profile_json(exported)
+    assert imp_name == "Deelprofiel"
+    assert imp_vals["ex_hp_max_th_kw"] == pytest.approx(6.5)
+    assert imp_vals["ex_pv_orient"] == "east"
+
+    # Delete active profile -> clears active_profile cleanly
+    assert delete_house_profile("Alleen Basiswoning", store_path=store_file) is True
+    assert get_active_profile_name(store_file) is None
+    assert list_profile_names(store_file) == ["Mijn Hoekwoning"]
+    assert delete_house_profile("Bestaat Niet", store_path=store_file) is False
+
 
