@@ -1366,7 +1366,7 @@ if tab_overview.open:
         # ---- 5-Axis MCA Radar + Post-2027 Bill Comparison (Bestaand vs Nieuw) ----
         col_radar, col_bill = st.columns(2, gap="medium")
         with col_radar:
-            with st.container(border=True):
+            with st.container(border=True, height="stretch"):
                 axes = mca_res.axis_scores()
                 labels = list(axes.keys())
                 values = list(axes.values())
@@ -1383,13 +1383,13 @@ if tab_overview.open:
                     title="5-Assige MCA-Scorekaart (0–10)",
                     polar=dict(radialaxis=dict(visible=True, range=[0, 10])),
                     showlegend=False,
-                    height=390,
-                    margin=dict(t=48, b=24),
+                    height=410,
+                    margin=dict(l=48, r=24, t=52, b=72),
                 )
                 st.plotly_chart(fig_radar, width="stretch", alt="5-assige MCA radarscore")
 
         with col_bill:
-            with st.container(border=True):
+            with st.container(border=True, height="stretch"):
                 comp_labels = [
                     "Stroom kaal",
                     "Opslag",
@@ -1437,9 +1437,9 @@ if tab_overview.open:
                     title="Post-2027 Rekeningopbouw: Bestaand vs. Nieuw (€/jr)",
                     barmode="group",
                     yaxis_title="EUR / jaar",
-                    height=390,
-                    margin=dict(t=48, b=24),
-                    legend=dict(orientation="h", y=-0.22),
+                    height=410,
+                    margin=dict(l=48, r=24, t=52, b=72),
+                    legend=dict(orientation="h", y=-0.24),
                 )
                 st.plotly_chart(
                     fig_bill,
@@ -1779,27 +1779,107 @@ if tab_zoom.open:
 
             ts_x = plot_df["timestamp"]
 
-            # ---- Card 1: Marktprijs & Consumententarief ----
-            with st.container(border=True):
-                st.markdown("#### Grafiek 1 — Marktprijs & Consumententarief (`€/kWh`)")
-                st.caption(
-                    "**Leeswijzer:** Vergelijkt de kale EPEX-groothandelsprijs met uw daadwerkelijke importprijs "
-                    "(incl. energiebelasting, opslag en 21% btw) en de netto exportvergoeding zonder saldering. "
-                    "Licht negatieve EPEX-uren (groen gearceerd) geven door de belastingwig vaak toch een positieve "
-                    "importprijs, terwijl terugleveren dan geld kost — precies het moment om zelf te laden of te verbruiken."
+            # ---- Compact 2×2 Leeswijzer Grid directly above the 4-row linked figure ----
+            period_bk_el_kwh = float(hp_bk_series.sum() * DT_HOURS)
+            stooklijn_note = ""
+            if n_p["hp_th_kw"].max() > 0.0:
+                hp_active_mask = n_p["hp_th_kw"].to_numpy(dtype=float) > 1e-3
+                avg_sup = float(n_p.loc[hp_active_mask, "supply_temp_actual_c"].mean())
+                max_sup = float(n_p.loc[hp_active_mask, "supply_temp_actual_c"].max())
+                avg_cop = float(n_p.loc[hp_active_mask, "cop"].mean())
+                bk_note = (
+                    f" · back-up `COP = 1`: `{period_bk_el_kwh:,.1f} kWh`"
+                    if period_bk_el_kwh > 0.1
+                    else ""
                 )
-                fig_p1 = go.Figure()
-                fig_p1.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["epex_eur_kwh"], name="EPEX groothandel [€/kWh]", line=dict(color="#1f77b4", width=1.8))
+                stooklijn_note = (
+                    f"\n\n**Stooklijn ({new_label}):** gem. `{avg_sup:.1f} °C` (piek `{max_sup:.1f} °C`, "
+                    f"ontwerp `{candidate_cfg.supply_temp_c:.0f} °C` bij -10 °C) · gem. WP-COP `{avg_cop:.2f}`{bk_note}."
                 )
-                fig_p1.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["import_price_eur_kwh"], name="Importprijs incl. bel./btw [€/kWh]", line=dict(color="#d62728", width=2.0))
-                )
-                fig_p1.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["export_credit_eur_kwh"], name="Netto exportvergoeding [€/kWh]", line=dict(color="#2ca02c", dash="dot", width=1.8))
-                )
-                fig_p1.add_hline(y=0.0, line_dash="dash", line_color="rgba(90,90,90,0.45)")
 
+            lw_r1c1, lw_r1c2 = st.columns(2, gap="small")
+            with lw_r1c1:
+                with st.container(border=True, height="stretch"):
+                    st.markdown("**1. Marktprijs & Consumententarief (`€/kWh`)**")
+                    st.caption(
+                        "Vergelijkt de kale EPEX-groothandelsprijs met de importprijs (incl. energiebelasting, "
+                        "opslag & 21% btw) en netto exportvergoeding zonder saldering. Groene verticale banden "
+                        "markeren negatieve EPEX-uren over alle 4 panelen."
+                    )
+            with lw_r1c2:
+                with st.container(border=True, height="stretch"):
+                    st.markdown(f"**2. Warmtebalans, Stooklijn & Comfort (`kW_th` & `°C`)**")
+                    st.caption(
+                        "Stippellijn = warmtevraag *Bestaand*, oranje = *Nieuw* (isolatie-effect), groen vlak = WP-opwek, "
+                        "aangevuld met CV-bijstook / `COP = 1` back-up & tapwater. Rechteras: weersafhankelijke "
+                        "stooklijn (`T_aanvoer`) en `T_air` t.o.v. comfortband (`19,5–22,5 °C`)."
+                        + stooklijn_note
+                    )
+
+            lw_r2c1, lw_r2c2 = st.columns(2, gap="small")
+            with lw_r2c1:
+                with st.container(border=True, height="stretch"):
+                    st.markdown("**3. Elektrische Vermogens per Asset (`kW`)**")
+                    st.caption(
+                        "Tekenconventie: positief (`+`) = afname of laden (basislast, WP, tapwater/legionella, "
+                        "`COP = 1` back-up, EV, batterij laden); negatief (`-`) = lokale stroomlevering "
+                        "(PV-opwek of batterij ontladen)."
+                    )
+            with lw_r2c2:
+                with st.container(border=True, height="stretch"):
+                    st.markdown("**4. Netuitwisseling & Laadstatus (`kW` & `%`)**")
+                    st.caption(
+                        f"Netto vermogen op de slimme meter (`+` = import, `-` = export) voor *Bestaand* vs. *{new_label}* "
+                        f"t.o.v. de `±{candidate_cfg.main_fuse_kw:.2f} kW` (3×25A) hoofdzekering. Rechteras: "
+                        "laadstatus (SoC in `%`) van thuisbatterij en EV."
+                    )
+
+            # ---- Linked 4-row subplot with pixel-exact aligned x-axis & per-row legends ----
+            with st.container(border=True):
+                fig_zoom = make_subplots(
+                    rows=4,
+                    cols=1,
+                    shared_xaxes=True,
+                    vertical_spacing=0.055,
+                    specs=[
+                        [{"secondary_y": True}],
+                        [{"secondary_y": True}],
+                        [{"secondary_y": True}],
+                        [{"secondary_y": True}],
+                    ],
+                    subplot_titles=(
+                        "1. Marktprijs & Consumententarief (€/kWh)",
+                        f"2. Warmtebalans, Stooklijn & Comfort — Bestaand vs. {new_label}",
+                        f"3. Elektrische Vermogens per Asset (kW) — {new_label}",
+                        f"4. Netuitwisseling (Bestaand vs. {new_label}) & Laadstatus",
+                    ),
+                )
+
+                # Row 1: Market prices & retail tariff (legend)
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["epex_eur_kwh"], name="EPEX groothandel",
+                        line=dict(color="#1f77b4", width=1.8), legend="legend",
+                    ),
+                    row=1, col=1, secondary_y=False,
+                )
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["import_price_eur_kwh"], name="Importprijs incl. bel./btw",
+                        line=dict(color="#d62728", width=2.0), legend="legend",
+                    ),
+                    row=1, col=1, secondary_y=False,
+                )
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["export_credit_eur_kwh"], name="Netto exportvergoeding",
+                        line=dict(color="#2ca02c", dash="dot", width=1.8), legend="legend",
+                    ),
+                    row=1, col=1, secondary_y=False,
+                )
+                fig_zoom.add_hline(y=0.0, line_dash="dash", line_color="rgba(90,90,90,0.45)", row=1, col=1, secondary_y=False)
+
+                # Subtle green shading for negative EPEX hours across all 4 rows
                 neg_mask = plot_df["epex_eur_kwh"].to_numpy(dtype=float) < 0.0
                 if neg_mask.any() and len(plot_df) <= 3000:
                     idx_neg = np.where(neg_mask)[0]
@@ -1809,201 +1889,238 @@ if tab_zoom.open:
                         x1 = ts_x.iloc[int(grp[-1])]
                         if x0 == x1 and int(grp[-1]) + 1 < len(ts_x):
                             x1 = ts_x.iloc[int(grp[-1]) + 1]
-                        fig_p1.add_vrect(x0=x0, x1=x1, fillcolor="rgba(44,160,44,0.12)", line_width=0)
+                        fig_zoom.add_vrect(
+                            x0=x0, x1=x1, fillcolor="rgba(44,160,44,0.07)", line_width=0, row="all", col=1
+                        )
 
-                fig_p1.update_layout(
-                    yaxis_title="€/kWh",
-                    height=310,
-                    margin=dict(t=16, b=24),
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+                # Row 2: Heat balance, heating curve & indoor comfort (legend2)
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["q_heat_base"], name="Warmtevraag Bestaand",
+                        line=dict(color="#7f7f7f", dash="dot", width=1.8), legend="legend2",
+                    ),
+                    row=2, col=1, secondary_y=False,
                 )
-                st.plotly_chart(
-                    fig_p1,
-                    width="stretch",
-                    alt="Kwartierverloop van EPEX-prijs, consumenten-importprijs en netto exportvergoeding",
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["q_heat_new"], name=f"Warmtevraag {new_label}",
+                        line=dict(color="#e6550d", width=2.0), legend="legend2",
+                    ),
+                    row=2, col=1, secondary_y=False,
                 )
-
-            # ---- Card 2: Warmtebalans, Stooklijn & Comfort ----
-            with st.container(border=True):
-                st.markdown(f"#### Grafiek 2 — Warmtebalans, Stooklijn & Comfort (`kW_th` & `°C`) — Bestaand vs. {new_label}")
-                st.caption(
-                    "**Leeswijzer:** De stippellijn toont de warmtevraag van de *bestaande* woning en de doorgetrokken "
-                    "oranje lijn die van de *nieuwe* situatie (het verschil is direct het isolatie-effect). "
-                    "Het groene vlak is de warmtepomp-opwek, aangevuld door CV-bijstook (hybride) of het elektrische "
-                    "back-up element (`COP = 1`, all-electric). Op de rechteras ziet u de weersafhankelijke stooklijn "
-                    "(`T_aanvoer`) en de binnentemperatuur (`T_air`) t.o.v. de comfortband (`19,5–22,5 °C`)."
-                )
-                period_bk_el_kwh = float(hp_bk_series.sum() * DT_HOURS)
-                if n_p["hp_th_kw"].max() > 0.0:
-                    hp_active_mask = n_p["hp_th_kw"].to_numpy(dtype=float) > 1e-3
-                    avg_sup = float(n_p.loc[hp_active_mask, "supply_temp_actual_c"].mean())
-                    max_sup = float(n_p.loc[hp_active_mask, "supply_temp_actual_c"].max())
-                    avg_cop = float(n_p.loc[hp_active_mask, "cop"].mean())
-                    bk_note = (
-                        f" · back-up element `COP = 1`: `{period_bk_el_kwh:,.1f} kWh`"
-                        if period_bk_el_kwh > 0.1
-                        else ""
-                    )
-                    st.caption(
-                        f"**Stooklijn in gekozen periode ({new_label}):** gem. aanvoertemperatuur `{avg_sup:.1f} °C` "
-                        f"(piek `{max_sup:.1f} °C`, ontwerp `{candidate_cfg.supply_temp_c:.0f} °C` bij -10 °C) · "
-                        f"gem. momentane WP-COP `{avg_cop:.2f}`{bk_note}."
-                    )
-
-                fig_p2 = make_subplots(specs=[[{"secondary_y": True}]])
-                fig_p2.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["q_heat_base"], name="Warmtevraag Bestaand [kW_th]", line=dict(color="#7f7f7f", dash="dot", width=1.8)),
-                    secondary_y=False,
-                )
-                fig_p2.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["q_heat_new"], name=f"Warmtevraag {new_label} [kW_th]", line=dict(color="#e6550d", width=2.0)),
-                    secondary_y=False,
-                )
-                fig_p2.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["hp_th_kw"], name="WP thermisch [kW_th]", line=dict(color="#31a354", width=1.6), fill="tozeroy", fillcolor="rgba(49,163,84,0.14)"),
-                    secondary_y=False,
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["hp_th_kw"], name="WP thermisch [kW_th]",
+                        line=dict(color="#31a354", width=1.6), fill="tozeroy",
+                        fillcolor="rgba(49,163,84,0.14)", legend="legend2",
+                    ),
+                    row=2, col=1, secondary_y=False,
                 )
                 if plot_df["backup_heat_kw"].max() > 0.0:
-                    fig_p2.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["backup_heat_kw"], name="CV-bijstook gas [kW_th]", line=dict(color="#c0392b", dash="dash", width=1.7)),
-                        secondary_y=False,
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["backup_heat_kw"], name="CV-bijstook gas",
+                            line=dict(color="#c0392b", dash="dash", width=1.7), legend="legend2",
+                        ),
+                        row=2, col=1, secondary_y=False,
                     )
                 if plot_df["hp_backup_el_kw"].max() > 0.0:
-                    fig_p2.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["hp_backup_el_kw"], name="Back-up element COP=1 [kW_th]", line=dict(color="#d62728", dash="dashdot", width=1.8)),
-                        secondary_y=False,
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["hp_backup_el_kw"], name="Back-up COP=1",
+                            line=dict(color="#d62728", dash="dashdot", width=1.8), legend="legend2",
+                        ),
+                        row=2, col=1, secondary_y=False,
                     )
                 if plot_df["dhw_hp_th_kw"].max() > 0.0:
-                    fig_p2.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["dhw_hp_th_kw"], name="WP-boiler tapwater [kW_th]", line=dict(color="#17a2b8", width=1.6)),
-                        secondary_y=False,
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["dhw_hp_th_kw"], name="WP-boiler tapwater",
+                            line=dict(color="#17a2b8", width=1.6), legend="legend2",
+                        ),
+                        row=2, col=1, secondary_y=False,
                     )
                 if plot_df["dhw_gas_kw_th"].max() > 0.0:
-                    fig_p2.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["dhw_gas_kw_th"], name="Tapwater gas [kW_th]", line=dict(color="#8c564b", dash="dot", width=1.4)),
-                        secondary_y=False,
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["dhw_gas_kw_th"], name="Tapwater gas",
+                            line=dict(color="#8c564b", dash="dot", width=1.4), legend="legend2",
+                        ),
+                        row=2, col=1, secondary_y=False,
                     )
-                fig_p2.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["t_air_c"], name="Binnentemp T_air [°C]", line=dict(color="#9467bd", width=1.6)),
-                    secondary_y=True,
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["t_air_c"], name="T_air [°C] (rechts)",
+                        line=dict(color="#9467bd", width=1.6), legend="legend2",
+                    ),
+                    row=2, col=1, secondary_y=True,
                 )
-                fig_p2.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["temp_out_c"], name="Buitentemp T_out [°C]", line=dict(color="#17becf", dash="dash", width=1.4)),
-                    secondary_y=True,
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["temp_out_c"], name="T_out [°C] (rechts)",
+                        line=dict(color="#17becf", dash="dash", width=1.4), legend="legend2",
+                    ),
+                    row=2, col=1, secondary_y=True,
                 )
                 if plot_df["hp_th_kw"].max() > 0.0:
-                    fig_p2.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["supply_temp_actual_c"], name="Stooklijn T_aanvoer [°C]", line=dict(color="#bcbd22", dash="dot", width=1.5)),
-                        secondary_y=True,
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["supply_temp_actual_c"], name="T_aanvoer [°C] (rechts)",
+                            line=dict(color="#bcbd22", dash="dot", width=1.5), legend="legend2",
+                        ),
+                        row=2, col=1, secondary_y=True,
                     )
-                fig_p2.add_hrect(y0=19.5, y1=22.5, fillcolor="rgba(49,163,84,0.08)", line_width=0, secondary_y=True)
-                fig_p2.update_yaxes(title_text="Thermisch vermogen [kW_th]", secondary_y=False)
-                fig_p2.update_yaxes(title_text="Temperatuur [°C]", secondary_y=True)
-                fig_p2.update_layout(
-                    height=360,
-                    margin=dict(t=16, b=24),
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-                )
-                st.plotly_chart(
-                    fig_p2,
-                    width="stretch",
-                    alt="Warmtebalans bestaand versus nieuw met warmtepomp, back-up, stooklijn en binnentemperatuur",
+                fig_zoom.add_hrect(
+                    y0=19.5, y1=22.5, fillcolor="rgba(49,163,84,0.08)", line_width=0, row=2, col=1, secondary_y=True
                 )
 
-            # ---- Card 3: Elektrische Vermogens per Asset ----
-            with st.container(border=True):
-                st.markdown(f"#### Grafiek 3 — Elektrische Vermogens per Asset (`kW`) — {new_label}")
-                st.caption(
-                    "**Leeswijzer (tekenconventie):** Positief (`+`) = elektrisch verbruik of laden (basislast, WP, "
-                    "eventueel `COP = 1` back-up element, EV laden, batterij laden); negatief (`-`) = lokale stroomlevering "
-                    "(PV-opwek of batterij ontladen). Hier ziet u direct hoe de thuisbatterij zonnestroom/goedkope uren opslaat "
-                    "(`+`) en tijdens dure avonduren ontlaadt (`-`), en hoe een slimme EV-lader naar goedkope kwartieren schuift."
+                # Row 3: Electrical powers per asset (legend3)
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["base_load_kw"], name="Basislast (+)",
+                        line=dict(color="#636363", width=1.4), legend="legend3",
+                    ),
+                    row=3, col=1, secondary_y=False,
                 )
-                fig_p3 = go.Figure()
-                fig_p3.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["base_load_kw"], name="Basislast (+ verbruik) [kW]", line=dict(color="#636363", width=1.4))
-                )
-                fig_p3.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["hp_el_kw"], name="WP elektra (+) [kW]", line=dict(color="#e6550d", width=1.8))
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["hp_el_kw"], name="WP elektra (+)",
+                        line=dict(color="#e6550d", width=1.8), legend="legend3",
+                    ),
+                    row=3, col=1, secondary_y=False,
                 )
                 if plot_df["hp_backup_el_kw"].max() > 0.0:
-                    fig_p3.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["hp_backup_el_kw"], name="Back-up element COP=1 (+) [kW]", line=dict(color="#d62728", dash="dashdot", width=1.8))
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["hp_backup_el_kw"], name="Back-up COP=1 (+)",
+                            line=dict(color="#d62728", dash="dashdot", width=1.8), legend="legend3",
+                        ),
+                        row=3, col=1, secondary_y=False,
                     )
                 if plot_df["dhw_hp_el_kw"].max() > 0.0:
-                    fig_p3.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["dhw_hp_el_kw"], name="WP-boiler tapwater (+) [kW]", line=dict(color="#17a2b8", width=1.7))
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["dhw_hp_el_kw"], name="WP-boiler tapwater (+)",
+                            line=dict(color="#17a2b8", width=1.7), legend="legend3",
+                        ),
+                        row=3, col=1, secondary_y=False,
                     )
                 if plot_df["dhw_legionella_el_kw"].max() > 0.0:
-                    fig_p3.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["dhw_legionella_el_kw"], name="Legionella 60+ °C COP=1 (+) [kW]", line=dict(color="#e377c2", dash="dash", width=1.9))
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["dhw_legionella_el_kw"], name="Legionella COP=1 (+)",
+                            line=dict(color="#e377c2", dash="dash", width=1.9), legend="legend3",
+                        ),
+                        row=3, col=1, secondary_y=False,
                     )
-                fig_p3.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["ev_charge_kw"], name="EV laden (+) [kW]", line=dict(color="#9467bd", width=1.8))
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["ev_charge_kw"], name="EV laden (+)",
+                        line=dict(color="#9467bd", width=1.8), legend="legend3",
+                    ),
+                    row=3, col=1, secondary_y=False,
                 )
-                fig_p3.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["battery_charge_kw"], name="Batterij (+ laden / − ontladen) [kW]", line=dict(color="#1f77b4", width=2.0))
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["battery_charge_kw"], name="Batterij (+ laad / − ontl.)",
+                        line=dict(color="#1f77b4", width=2.0), legend="legend3",
+                    ),
+                    row=3, col=1, secondary_y=False,
                 )
-                fig_p3.add_trace(
-                    go.Scatter(x=ts_x, y=-plot_df["pv_gen_kw"], name="PV-opwek (− opwek) [kW]", line=dict(color="#f39c12", width=1.9), fill="tozeroy", fillcolor="rgba(243,156,18,0.12)")
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=-plot_df["pv_gen_kw"], name="PV-opwek (−)",
+                        line=dict(color="#f39c12", width=1.9), fill="tozeroy",
+                        fillcolor="rgba(243,156,18,0.12)", legend="legend3",
+                    ),
+                    row=3, col=1, secondary_y=False,
                 )
                 if plot_df["pv_curtail_kw"].max() > 0.0:
-                    fig_p3.add_trace(
-                        go.Scatter(x=ts_x, y=plot_df["pv_curtail_kw"], name="PV-curtailment (afgeregeld) [kW]", line=dict(color="#d62728", dash="dot", width=1.5))
+                    fig_zoom.add_trace(
+                        go.Scatter(
+                            x=ts_x, y=plot_df["pv_curtail_kw"], name="PV-curtailment",
+                            line=dict(color="#d62728", dash="dot", width=1.5), legend="legend3",
+                        ),
+                        row=3, col=1, secondary_y=False,
                     )
-                fig_p3.add_hline(y=0.0, line_dash="dash", line_color="rgba(90,90,90,0.45)")
-                fig_p3.update_layout(
-                    yaxis_title="Vermogen [kW] (+ afname / − opwek)",
-                    height=350,
-                    margin=dict(t=16, b=24),
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+                fig_zoom.add_hline(y=0.0, line_dash="dash", line_color="rgba(90,90,90,0.45)", row=3, col=1, secondary_y=False)
+
+                # Row 4: Net grid exchange & Battery / EV SoC (legend4)
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["net_grid_base"], name="Net Bestaand [kW]",
+                        line=dict(color="#9aa0a6", dash="dot", width=1.7), legend="legend4",
+                    ),
+                    row=4, col=1, secondary_y=False,
                 )
-                st.plotly_chart(
-                    fig_p3,
-                    width="stretch",
-                    alt="Elektrische vermogens per asset met positieve afname en negatieve PV-opwek en batterijontlading",
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["net_grid_new"], name=f"Net {new_label} [kW]",
+                        line=dict(color="#2c3e50", width=2.0), fill="tozeroy",
+                        fillcolor="rgba(44,62,80,0.10)", legend="legend4",
+                    ),
+                    row=4, col=1, secondary_y=False,
+                )
+                fig_zoom.add_hline(y=candidate_cfg.main_fuse_kw, line_dash="dash", line_color="red", row=4, col=1, secondary_y=False)
+                fig_zoom.add_hline(y=-candidate_cfg.main_fuse_kw, line_dash="dash", line_color="red", row=4, col=1, secondary_y=False)
+                fig_zoom.add_hline(y=0.0, line_dash="dot", line_color="rgba(90,90,90,0.4)", row=4, col=1, secondary_y=False)
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["battery_soc_pct"], name="Batterij SoC [%] (rechts)",
+                        line=dict(color="#ff7f0e", width=1.6), legend="legend4",
+                    ),
+                    row=4, col=1, secondary_y=True,
+                )
+                fig_zoom.add_trace(
+                    go.Scatter(
+                        x=ts_x, y=plot_df["ev_soc_pct"], name="EV SoC [%] (rechts)",
+                        line=dict(color="#8c564b", dash="dash", width=1.6), legend="legend4",
+                    ),
+                    row=4, col=1, secondary_y=True,
                 )
 
-            # ---- Card 4: Netuitwisseling & Batterij-/EV-laadstatus ----
-            with st.container(border=True):
-                st.markdown(f"#### Grafiek 4 — Netuitwisseling (Bestaand vs. {new_label}) & Laadstatus (`kW` & `%`)")
-                st.caption(
-                    "**Leeswijzer:** Vergelijkt het netto vermogen op de slimme meter (`+` = afname van het net, "
-                    "`-` = teruglevering aan het net) tussen *Bestaand* (grijze stippellijn) en *Nieuw* (donkere lijn) "
-                    f"t.o.v. de `±{candidate_cfg.main_fuse_kw:.2f} kW` (3×25A) hoofdzekering. Op de rechteras volgt u "
-                    "het laadniveau (SoC in `%`) van de thuisbatterij en de elektrische auto."
+                # Axis labels & strict fixed-margin geometry (0 px horizontal drift across all 4 rows)
+                fig_zoom.update_yaxes(title_text="€/kWh", title_standoff=8, row=1, col=1, secondary_y=False)
+                fig_zoom.update_yaxes(visible=False, row=1, col=1, secondary_y=True)
+                fig_zoom.update_yaxes(title_text="Vermogen [kW_th]", title_standoff=8, row=2, col=1, secondary_y=False)
+                fig_zoom.update_yaxes(title_text="Temp [°C]", title_standoff=8, row=2, col=1, secondary_y=True)
+                fig_zoom.update_yaxes(title_text="Vermogen [kW]", title_standoff=8, row=3, col=1, secondary_y=False)
+                fig_zoom.update_yaxes(visible=False, row=3, col=1, secondary_y=True)
+                fig_zoom.update_yaxes(title_text="Net [kW]", title_standoff=8, row=4, col=1, secondary_y=False)
+                fig_zoom.update_yaxes(title_text="SoC [%]", title_standoff=8, range=[0, 105], row=4, col=1, secondary_y=True)
+                fig_zoom.update_yaxes(automargin=False)
+
+                fig_zoom.update_xaxes(
+                    domain=[0.0, 1.0],
+                    showspikes=True,
+                    spikemode="across",
+                    spikesnap="cursor",
+                    spikethickness=1,
+                    spikecolor="rgba(80,80,80,0.5)",
+                    spikedash="dot",
                 )
-                fig_p4 = make_subplots(specs=[[{"secondary_y": True}]])
-                fig_p4.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["net_grid_base"], name="Net Bestaand [kW]", line=dict(color="#9aa0a6", dash="dot", width=1.7)),
-                    secondary_y=False,
+
+                row_tops = [fig_zoom.get_subplot(r, 1).yaxis.domain[1] for r in range(1, 5)]
+                _leg_common = dict(
+                    x=1.08,
+                    xanchor="left",
+                    yanchor="top",
+                    font=dict(size=11),
+                    bgcolor="rgba(0,0,0,0)",
+                    tracegroupgap=2,
                 )
-                fig_p4.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["net_grid_new"], name=f"Net {new_label} [kW]", line=dict(color="#2c3e50", width=2.0), fill="tozeroy", fillcolor="rgba(44,62,80,0.10)"),
-                    secondary_y=False,
-                )
-                fig_p4.add_hline(y=candidate_cfg.main_fuse_kw, line_dash="dash", line_color="red", secondary_y=False)
-                fig_p4.add_hline(y=-candidate_cfg.main_fuse_kw, line_dash="dash", line_color="red", secondary_y=False)
-                fig_p4.add_hline(y=0.0, line_dash="dot", line_color="rgba(90,90,90,0.4)", secondary_y=False)
-                fig_p4.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["battery_soc_pct"], name="Thuisbatterij SoC [%]", line=dict(color="#ff7f0e", width=1.6)),
-                    secondary_y=True,
-                )
-                fig_p4.add_trace(
-                    go.Scatter(x=ts_x, y=plot_df["ev_soc_pct"], name="EV SoC [%]", line=dict(color="#8c564b", dash="dash", width=1.6)),
-                    secondary_y=True,
-                )
-                fig_p4.update_yaxes(title_text="Netuitwisseling [kW] (+ import / − export)", secondary_y=False)
-                fig_p4.update_yaxes(title_text="Laadstatus SoC [%]", range=[0, 105], secondary_y=True)
-                fig_p4.update_layout(
-                    height=350,
-                    margin=dict(t=16, b=24),
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+                fig_zoom.update_layout(
+                    height=1180,
+                    margin=dict(l=76, r=270, t=44, b=38),
+                    legend=dict(y=row_tops[0], **_leg_common),
+                    legend2=dict(y=row_tops[1], **_leg_common),
+                    legend3=dict(y=row_tops[2], **_leg_common),
+                    legend4=dict(y=row_tops[3], **_leg_common),
                 )
                 st.plotly_chart(
-                    fig_p4,
+                    fig_zoom,
                     width="stretch",
-                    alt="Netuitwisseling bestaand versus nieuw ten opzichte van 3x25A hoofdzekering met batterij en EV laadstatus",
+                    alt="Gekoppelde 4-panelen kwartiergrafiek met exact opgelijnde tijdas voor prijzen, warmtebalans, elektrische vermogens en netuitwisseling",
                 )
 
 
@@ -2304,62 +2421,72 @@ if tab_trafo.open:
             "smart_staggered": "#2ca02c",
         }
         with c_t1:
-            fig_bar = go.Figure(
-                data=go.Bar(
-                    x=summary_df["Regime"],
-                    y=summary_df["Max belasting [%]"],
-                    marker_color=["#7f7f7f", "#d62728", "#ff7f0e", "#2ca02c"],
-                    text=summary_df["Max belasting [%]"].map(lambda v: f"{v:.1f}%"),
-                    textposition="outside",
-                )
-            )
-            fig_bar.add_hline(y=100.0, line_dash="dash", line_color="red", annotation_text="250 kVA limiet (100%)")
-            fig_bar.update_layout(title="Maximale trafo-belasting per regime [%]", yaxis_title="% van 250 kVA", height=380)
-            st.plotly_chart(fig_bar, width="stretch", alt="Maximale belasting 250 kVA wijktransformator per regime")
-
-        with c_t2:
-            fig_ldc = go.Figure()
-            for rid, res in regimes.items():
-                ldc = compute_load_duration_curve(res.loading_pct)
-                ldc_top = ldc.iloc[: 1500 * 4 : 4]
-                fig_ldc.add_trace(
-                    go.Scatter(
-                        x=ldc_top["hours"],
-                        y=ldc_top["loading_pct"],
-                        name=res.label,
-                        line=dict(color=ldc_colors[rid], width=2.2),
+            with st.container(border=True, height="stretch"):
+                fig_bar = go.Figure(
+                    data=go.Bar(
+                        x=summary_df["Regime"],
+                        y=summary_df["Max belasting [%]"],
+                        marker_color=["#7f7f7f", "#d62728", "#ff7f0e", "#2ca02c"],
+                        text=summary_df["Max belasting [%]"].map(lambda v: f"{v:.1f}%"),
+                        textposition="outside",
                     )
                 )
-            fig_ldc.add_hline(y=100.0, line_dash="dash", line_color="red")
-            fig_ldc.update_layout(
-                title="Belastingsduurkromme (Top 1.500 uren/jaar)",
-                xaxis_title="Uren per jaar",
-                yaxis_title="Belasting [% van 250 kVA]",
+                fig_bar.add_hline(y=100.0, line_dash="dash", line_color="red", annotation_text="250 kVA limiet (100%)")
+                fig_bar.update_layout(
+                    title="Maximale trafo-belasting per regime [%]",
+                    yaxis_title="% van 250 kVA",
+                    height=400,
+                    margin=dict(l=56, r=24, t=52, b=76),
+                )
+                st.plotly_chart(fig_bar, width="stretch", alt="Maximale belasting 250 kVA wijktransformator per regime")
+
+        with c_t2:
+            with st.container(border=True, height="stretch"):
+                fig_ldc = go.Figure()
+                for rid, res in regimes.items():
+                    ldc = compute_load_duration_curve(res.loading_pct)
+                    ldc_top = ldc.iloc[: 1500 * 4 : 4]
+                    fig_ldc.add_trace(
+                        go.Scatter(
+                            x=ldc_top["hours"],
+                            y=ldc_top["loading_pct"],
+                            name=res.label,
+                            line=dict(color=ldc_colors[rid], width=2.2),
+                        )
+                    )
+                fig_ldc.add_hline(y=100.0, line_dash="dash", line_color="red")
+                fig_ldc.update_layout(
+                    title="Belastingsduurkromme (Top 1.500 uren/jaar)",
+                    xaxis_title="Uren per jaar",
+                    yaxis_title="Belasting [% van 250 kVA]",
+                    height=400,
+                    margin=dict(l=56, r=24, t=52, b=76),
+                    legend=dict(orientation="h", y=-0.24),
+                )
+                st.plotly_chart(fig_ldc, width="stretch", alt="Belastingsduurkromme van de 250 kVA wijktransformator")
+
+        with st.container(border=True):
+            st.markdown("#### Trafo-belasting tijdens Januari-Dunkelflaute (15–21 jan)")
+            sl_d = slice(14 * 96, 21 * 96)
+            ts_d = weather_df["timestamp"].iloc[sl_d]
+            fig_ts = go.Figure()
+            for rid, res in regimes.items():
+                fig_ts.add_trace(
+                    go.Scatter(
+                        x=ts_d,
+                        y=res.loading_kva.iloc[sl_d],
+                        name=res.label,
+                        line=dict(color=ldc_colors[rid], width=2.0),
+                    )
+                )
+            fig_ts.add_hline(y=250.0, line_dash="dash", line_color="red", annotation_text="250 kVA limiet")
+            fig_ts.update_layout(
+                yaxis_title="Schijnbaar vermogen [kVA]",
                 height=380,
+                margin=dict(l=56, r=24, t=24, b=64),
                 legend=dict(orientation="h", y=-0.22),
             )
-            st.plotly_chart(fig_ldc, width="stretch", alt="Belastingsduurkromme van de 250 kVA wijktransformator")
-
-        st.markdown("#### Trafo-belasting tijdens Januari-Dunkelflaute (15–21 jan)")
-        sl_d = slice(14 * 96, 21 * 96)
-        ts_d = weather_df["timestamp"].iloc[sl_d]
-        fig_ts = go.Figure()
-        for rid, res in regimes.items():
-            fig_ts.add_trace(
-                go.Scatter(
-                    x=ts_d,
-                    y=res.loading_kva.iloc[sl_d],
-                    name=res.label,
-                    line=dict(color=ldc_colors[rid], width=2.0),
-                )
-            )
-        fig_ts.add_hline(y=250.0, line_dash="dash", line_color="red", annotation_text="250 kVA limiet")
-        fig_ts.update_layout(
-            yaxis_title="Schijnbaar vermogen [kVA]",
-            height=380,
-            legend=dict(orientation="h", y=-0.22),
-        )
-        st.plotly_chart(fig_ts, width="stretch", alt="Tijdreeks wijktransformatorbelasting tijdens Januari-Dunkelflaute")
+            st.plotly_chart(fig_ts, width="stretch", alt="Tijdreeks wijktransformatorbelasting tijdens Januari-Dunkelflaute")
 
 
 # ===========================================================================
