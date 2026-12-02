@@ -15,6 +15,7 @@ Features:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import sys
 from typing import Literal, Optional
@@ -65,6 +66,7 @@ from src.analytics.simulation_runner import (
     run_market_simulation,
 )
 from src.analytics.tariffs import (
+    DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR,
     TariffCalculator,
     estimate_consumer_gas_price_eur_m3,
 )
@@ -108,6 +110,7 @@ ASSUMPTION_DEFAULTS: dict[str, float | int] = {
     "vat_rate_pct": 21.0,
     "fixed_delivery_eur_year": 80.0,
     "grid_connection_eur_year": 350.0,
+    "gas_fixed_charges_eur_year": DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR,
     "boiler_efficiency_pct": 90.0,
     "gas_energy_tax_eur_m3": 0.58,
     "gas_supplier_markup_eur_m3": 0.12,
@@ -181,6 +184,8 @@ sim_assumptions = SimulationAssumptions(
     dhw_supply_temp_c=float(st.session_state["dhw_supply_temp_c"]),
     legionella_temp_c=float(st.session_state["legionella_temp_c"]),
     legionella_cycles_per_week=int(st.session_state["legionella_cycles_per_week"]),
+    gas_fixed_charges_eur_year=float(st.session_state["gas_fixed_charges_eur_year"]),
+    keep_gas_connection=bool(st.session_state.get("keep_gas_connection", False)),
 )
 
 
@@ -370,7 +375,12 @@ def _cached_pv_orientation_comparison(
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather = _cached_weather(year)
     market = _cached_market(scenario_json, year)
-    calc = TariffCalculator(tariff_cfg, gas_price_eur_m3=gas_price_eur_m3, boiler_efficiency=sim_assump.boiler_efficiency)
+    calc = TariffCalculator(
+        tariff_cfg,
+        gas_price_eur_m3=gas_price_eur_m3,
+        boiler_efficiency=sim_assump.boiler_efficiency,
+        gas_fixed_charges_eur_year=sim_assump.gas_fixed_charges_eur_year,
+    )
 
     # Base without extra PV (keeping other chosen upgrades)
     up_no_pv = UpgradePackage(
@@ -396,7 +406,7 @@ def _cached_pv_orientation_comparison(
         assumptions=sim_assump,
         ev_smart_charging=spec_ref.ev_smart_charging,
     )
-    bill_ref = calc.evaluate(sim_ref)
+    bill_ref = calc.evaluate(sim_ref, keep_gas_connection=sim_assump.keep_gas_connection)
     ref_may_pv = sim_ref["pv_gen_kw"].iloc[127 * 96 : 134 * 96].to_numpy(dtype=float)
 
     results: dict[str, dict] = {}
@@ -429,7 +439,7 @@ def _cached_pv_orientation_comparison(
             extra_pv_orientation=spec_o.extra_pv_orientation,
             ev_smart_charging=spec_o.ev_smart_charging,
         )
-        bill_o = calc.evaluate(sim_o)
+        bill_o = calc.evaluate(sim_o, keep_gas_connection=sim_assump.keep_gas_connection)
         delta_pv = round(bill_o.total_pv_kwh - bill_ref.total_pv_kwh, 1)
         delta_sc = round(max(0.0, bill_o.pv_self_consumed_kwh - bill_ref.pv_self_consumed_kwh), 1)
         # Diurnal average profile across sunny May week (96 quarter-hours: 00:00..23:45) for the added PV array
@@ -852,6 +862,20 @@ with st.expander(
                 eff_sup = max(35.0, existing_profile.supply_temp_c - (10.0 if up_insulation else 0.0))
                 st.caption(f"Bestaande WP behouden · {_heating_curve_caption(eff_sup)}")
 
+            if up_hp_upgrade == "all_electric" or existing_profile.hp_choice == "all_electric":
+                keep_gas_conn = st.checkbox(
+                    "Behoud gasaansluiting (bijv. koken op gas — geen besparing gasvastrecht)",
+                    value=False,
+                    key="keep_gas_connection",
+                    help=(
+                        f"Standaard vervalt bij een volledig gasloze All-Electric woning het jaarlijkse gasvastrecht "
+                        f"(€ {sim_assumptions.gas_fixed_charges_eur_year:,.0f}/jr voor netbeheer + vaste levering gas). "
+                        f"Vink aan als de gasaansluiting behouden blijft."
+                    ),
+                )
+            else:
+                keep_gas_conn = False
+
             # Extra PV
             upv1, upv2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
             up_extra_pv = upv1.slider(
@@ -926,6 +950,8 @@ with st.expander(
         target_hp_max_th_kw=float(target_hp_max_th_kw) if target_hp_max_th_kw is not None else None,
     )
 
+sim_assumptions = replace(sim_assumptions, keep_gas_connection=bool(keep_gas_conn))
+
 # Resolve consistent baseline & candidate configs (single source of truth)
 baseline_cfg, baseline_ems, candidate_cfg, candidate_ems, active_measure_keys = resolve_baseline_and_candidate(
     existing_profile, upgrade_package, assumptions=sim_assumptions
@@ -995,6 +1021,7 @@ tariff_calc = TariffCalculator(
     tariff_config,
     gas_price_eur_m3=gas_price_m3,
     boiler_efficiency=sim_assumptions.boiler_efficiency,
+    gas_fixed_charges_eur_year=sim_assumptions.gas_fixed_charges_eur_year,
 )
 
 # Waterfall ordering controls live in Tab 1, so we read current session state to compute attribution cleanly
@@ -1134,8 +1161,23 @@ if tab_overview.open:
             if "dhw_legionella_el_kw" in cand_sim_df.columns
             else 0.0
         )
-        if cand_backup_el_kwh > 0.5 or cand_dhw_hp_el_kwh > 0.5 or cand_dhw_leg_el_kwh > 0.5:
+        gas_fixed_saved = round(max(0.0, base_bill.gas_fixed_cost_eur - cand_bill.gas_fixed_cost_eur), 2)
+        if (
+            cand_backup_el_kwh > 0.5
+            or cand_dhw_hp_el_kwh > 0.5
+            or cand_dhw_leg_el_kwh > 0.5
+            or gas_fixed_saved > 0.5
+        ):
             info_parts: list[str] = []
+            if gas_fixed_saved > 0.5:
+                info_parts.append(
+                    f"**Gasvastrecht vervallen:** € {base_bill.gas_fixed_cost_eur:,.0f}/jr → € 0/jr "
+                    f"(volledig gasloos; € {gas_fixed_saved:,.0f}/jr extra besparing op netbeheer & vaste levering gas)."
+                )
+            elif candidate_cfg.hp_type == "all_electric" and sim_assumptions.keep_gas_connection:
+                info_parts.append(
+                    f"**Gasaansluiting behouden:** gasvastrecht (€ {cand_bill.gas_fixed_cost_eur:,.0f}/jr) blijft doorlopen."
+                )
             if cand_dhw_hp_el_kwh > 0.5 or cand_dhw_leg_el_kwh > 0.5:
                 info_parts.append(
                     f"**Tapwater (DHW, All-Electric):** `{sim_assumptions.dhw_gas_m3_year:.0f} m³` tapwatergas "
@@ -1151,7 +1193,7 @@ if tab_overview.open:
                 )
             st.info(
                 " ".join(info_parts),
-                title="All-Electric tapwater, legionella & elektrisch back-up element",
+                title="All-Electric: gasvastrecht, tapwater, legionella & elektrisch back-up element",
             )
 
         # ---- Waterfall Ordering Selector & Chart ----
@@ -1354,9 +1396,10 @@ if tab_overview.open:
                     "Energiebel.",
                     "BTW (21%)",
                     "Teruglever.",
-                    "Vaste kosten",
+                    "Vastrecht elektra",
                     "Cap.tarief",
-                    "Gas",
+                    "Gasverbruik",
+                    "Gasvastrecht",
                     "Export-opbr.",
                 ]
                 base_vals = [
@@ -1368,6 +1411,7 @@ if tab_overview.open:
                     base_bill.fixed_standing_charges_eur,
                     base_bill.capacity_tariff_eur,
                     base_bill.gas_cost_eur,
+                    base_bill.gas_fixed_cost_eur,
                     -base_bill.export_commodity_revenue_eur,
                 ]
                 cand_vals = [
@@ -1379,6 +1423,7 @@ if tab_overview.open:
                     cand_bill.fixed_standing_charges_eur,
                     cand_bill.capacity_tariff_eur,
                     cand_bill.gas_cost_eur,
+                    cand_bill.gas_fixed_cost_eur,
                     -cand_bill.export_commodity_revenue_eur,
                 ]
                 fig_bill = go.Figure()
@@ -1399,8 +1444,67 @@ if tab_overview.open:
                 st.plotly_chart(
                     fig_bill,
                     width="stretch",
-                    alt="Vergelijking van post-2027 energierekeningcomponenten tussen bestaand en nieuw",
+                    alt="Vergelijking van post-2027 energierekeningcomponenten inclusief gasvastrecht tussen bestaand en nieuw",
                 )
+
+        with st.container(border=True):
+            st.markdown("#### Vergelijkingstabel jaarrekening: Bestaand vs. Nieuw (€/jaar)")
+            bill_table_rows = [
+                {
+                    "Rekeningcomponent": "Stroomverbruik (kaal + opslag + energiebel. + btw)",
+                    "Bestaand [€/jr]": round(base_bill.gross_import_cost_eur, 2),
+                    "Nieuw [€/jr]": round(cand_bill.gross_import_cost_eur, 2),
+                    "Verschil [€/jr]": round(cand_bill.gross_import_cost_eur - base_bill.gross_import_cost_eur, 2),
+                },
+                {
+                    "Rekeningcomponent": "Export-opbrengst (kaal, min = opbrengst)",
+                    "Bestaand [€/jr]": round(-base_bill.export_commodity_revenue_eur, 2),
+                    "Nieuw [€/jr]": round(-cand_bill.export_commodity_revenue_eur, 2),
+                    "Verschil [€/jr]": round(-cand_bill.export_commodity_revenue_eur + base_bill.export_commodity_revenue_eur, 2),
+                },
+                {
+                    "Rekeningcomponent": "Terugleverkosten (post-2027)",
+                    "Bestaand [€/jr]": round(base_bill.feed_in_penalty_eur, 2),
+                    "Nieuw [€/jr]": round(cand_bill.feed_in_penalty_eur, 2),
+                    "Verschil [€/jr]": round(cand_bill.feed_in_penalty_eur - base_bill.feed_in_penalty_eur, 2),
+                },
+                {
+                    "Rekeningcomponent": "Vastrecht elektriciteit (netbeheer + vaste levering)",
+                    "Bestaand [€/jr]": round(base_bill.fixed_standing_charges_eur, 2),
+                    "Nieuw [€/jr]": round(cand_bill.fixed_standing_charges_eur, 2),
+                    "Verschil [€/jr]": round(cand_bill.fixed_standing_charges_eur - base_bill.fixed_standing_charges_eur, 2),
+                },
+                {
+                    "Rekeningcomponent": "kW-capaciteitstarief",
+                    "Bestaand [€/jr]": round(base_bill.capacity_tariff_eur, 2),
+                    "Nieuw [€/jr]": round(cand_bill.capacity_tariff_eur, 2),
+                    "Verschil [€/jr]": round(cand_bill.capacity_tariff_eur - base_bill.capacity_tariff_eur, 2),
+                },
+                {
+                    "Rekeningcomponent": f"Gasverbruik variabel ({base_bill.gas_consumption_m3:,.0f} → {cand_bill.gas_consumption_m3:,.0f} m³)",
+                    "Bestaand [€/jr]": round(base_bill.gas_cost_eur, 2),
+                    "Nieuw [€/jr]": round(cand_bill.gas_cost_eur, 2),
+                    "Verschil [€/jr]": round(cand_bill.gas_cost_eur - base_bill.gas_cost_eur, 2),
+                },
+                {
+                    "Rekeningcomponent": "Gasvastrecht (netbeheer + vaste levering gas)",
+                    "Bestaand [€/jr]": round(base_bill.gas_fixed_cost_eur, 2),
+                    "Nieuw [€/jr]": round(cand_bill.gas_fixed_cost_eur, 2),
+                    "Verschil [€/jr]": round(cand_bill.gas_fixed_cost_eur - base_bill.gas_fixed_cost_eur, 2),
+                },
+                {
+                    "Rekeningcomponent": "Totaal jaarrekening",
+                    "Bestaand [€/jr]": round(base_bill.total_annual_bill_eur, 2),
+                    "Nieuw [€/jr]": round(cand_bill.total_annual_bill_eur, 2),
+                    "Verschil [€/jr]": round(cand_bill.total_annual_bill_eur - base_bill.total_annual_bill_eur, 2),
+                },
+            ]
+            st.dataframe(
+                pd.DataFrame(bill_table_rows),
+                width="stretch",
+                hide_index=True,
+                alt="Vergelijkingstabel jaarrekeningcomponenten inclusief gasvastrecht tussen bestaand en nieuw",
+            )
 
         with st.expander("Hoe worden de 5 MCA-scores (0–10) exact berekend?", expanded=False):
             norm_w = mca_weights.normalized()
@@ -2299,21 +2403,32 @@ if tab_assumptions.open:
             c11.number_input("Discontovoet NPV [%]", 0.0, 12.0, step=0.5, key="discount_rate_pct")
 
         with st.container(border=True):
-            st.markdown("#### 2. Energiebelastingen, opslagen & gas-aannames (Post-2027)")
-            t1, t2, t3, t4 = st.columns(4)
+            st.markdown("#### 2. Energiebelastingen, vastrecht & gas-aannames (Post-2027)")
+            t1, t2, t3 = st.columns(3)
             t1.number_input("Energiebelasting stroom [€/kWh]", 0.0, 0.40, step=0.005, format="%.4f", key="energy_tax_eur_kwh")
             t2.number_input("Inkoopopslag stroom [€/kWh]", 0.0, 0.15, step=0.005, format="%.3f", key="supplier_markup_eur_kwh")
             t3.number_input("BTW-tarief [%]", 0.0, 30.0, step=1.0, key="vat_rate_pct")
-            t4.number_input("Vaste leveringskosten [€/jr]", 0.0, 500.0, step=10.0, key="fixed_delivery_eur_year")
 
-            t5, t6, t7, t8 = st.columns(4)
-            t5.number_input("Netbeheerkosten 3x25A [€/jr]", 0.0, 1200.0, step=10.0, key="grid_connection_eur_year")
-            t6.number_input("CV-ketel rendement [%]", 65.0, 100.0, step=1.0, key="boiler_efficiency_pct")
-            t7.number_input("Energiebelasting gas [€/m³]", 0.0, 1.50, step=0.02, format="%.2f", key="gas_energy_tax_eur_m3")
-            t8.number_input("Leveringsopslag gas [€/m³]", 0.0, 0.50, step=0.02, format="%.2f", key="gas_supplier_markup_eur_m3")
+            t4, t5, t6 = st.columns(3)
+            t4.number_input("Vaste leveringskosten stroom [€/jr]", 0.0, 500.0, step=10.0, key="fixed_delivery_eur_year")
+            t5.number_input("Netbeheerkosten 3x25A stroom [€/jr]", 0.0, 1200.0, step=10.0, key="grid_connection_eur_year")
+            t6.number_input(
+                "Gasvastrecht (netbeheer + levering) [€/jr]",
+                0.0,
+                800.0,
+                step=10.0,
+                key="gas_fixed_charges_eur_year",
+                help="Jaarlijks gasvastrecht (~€ 235 netbeheer gas + ~€ 75 vaste levering gas incl. btw). Vervalt automatisch bij een gasloze All-Electric woning.",
+            )
+
+            t7, t8, t9 = st.columns(3)
+            t7.number_input("CV-ketel rendement [%]", 65.0, 100.0, step=1.0, key="boiler_efficiency_pct")
+            t8.number_input("Energiebelasting gas [€/m³]", 0.0, 1.50, step=0.02, format="%.2f", key="gas_energy_tax_eur_m3")
+            t9.number_input("Leveringsopslag gas [€/m³]", 0.0, 0.50, step=0.02, format="%.2f", key="gas_supplier_markup_eur_m3")
             st.caption(
                 f"Afgeleide consumentengasprijs bij TTF € {scenario_config.ttf_gas_eur_mwh:.0f}/MWh: "
-                f"**€ {gas_price_m3:.2f}/m³** (incl. {st.session_state['vat_rate_pct']:.0f}% btw)."
+                f"**€ {gas_price_m3:.2f}/m³** (incl. {st.session_state['vat_rate_pct']:.0f}% btw) · "
+                f"Gasvastrecht: **€ {st.session_state['gas_fixed_charges_eur_year']:,.0f}/jr** (vervalt bij gasloze All-Electric)."
             )
 
         with st.container(border=True):

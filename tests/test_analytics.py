@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from src.analytics import (
+    DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR,
     DistrictTransformerAnalytics,
     ExistingHouseProfile,
     FinancialAnalytics,
@@ -20,6 +21,7 @@ from src.analytics import (
     MCAWeights,
     MultiCriteriaAnalyzer,
     ScenarioStressEntry,
+    SimulationAssumptions,
     TOTAL_PACKAGE_KEY,
     TariffCalculator,
     UpgradePackage,
@@ -924,3 +926,102 @@ def test_dhw_tapwater_gas_vs_all_electric_boiler_and_legionella() -> None:
     avg_epex_rb = float(np.sum(sim_ae_rb["dhw_hp_el_kw"].to_numpy() * epex) / sim_ae_rb["dhw_hp_el_kw"].sum())
     avg_epex_mpc = float(np.sum(sim_ae_mpc["dhw_hp_el_kw"].to_numpy() * epex) / sim_ae_mpc["dhw_hp_el_kw"].sum())
     assert avg_epex_mpc < avg_epex_rb - 15.0
+
+
+def test_gas_fixed_standing_charges_waived_for_gas_free_all_electric():
+    """Gas standing charges (EUR 310/yr) apply to CV/Hybrid, drop to EUR 0 for gas-free All-Electric,
+    and remain EUR 310/yr when keep_gas_connection=True — reflected identically in waterfall attribution.
+    """
+    assert DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR == pytest.approx(310.0)
+    weather = generate_synthetic_weather_profile(year=2030, seed=42)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    tariff = TariffConfig(tariff_type="dynamic")
+    gas_price = estimate_consumer_gas_price_eur_m3(MARKET_PRESETS["2030"].ttf_gas_eur_mwh)
+
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"],
+        pv_kwp=0.0,
+        hp_choice="none",
+        battery_kwh=0.0,
+        ev_mode="none",
+        ems_strategy="rule_based",
+    )
+    upgrade_ae = UpgradePackage(
+        add_insulation=False,
+        hp_upgrade="all_electric",
+        target_supply_temp_c=35.0,
+        extra_pv_kwp=0.0,
+        extra_battery_kwh=0.0,
+        ev_upgrade="keep",
+        upgrade_ems_mpc=False,
+    )
+    upgrade_hyb = UpgradePackage(
+        add_insulation=False,
+        hp_upgrade="hybrid",
+        target_supply_temp_c=45.0,
+        extra_pv_kwp=0.0,
+        extra_battery_kwh=0.0,
+        ev_upgrade="keep",
+        upgrade_ems_mpc=False,
+    )
+
+    assump_gas_free = SimulationAssumptions(
+        dhw_gas_m3_year=280.0,
+        gas_fixed_charges_eur_year=310.0,
+        keep_gas_connection=False,
+    )
+    assump_keep_gas = SimulationAssumptions(
+        dhw_gas_m3_year=280.0,
+        gas_fixed_charges_eur_year=310.0,
+        keep_gas_connection=True,
+    )
+
+    # 1. Hybrid still uses gas -> both baseline (CV) and candidate (Hybrid) pay EUR 310/yr gas fixed charge
+    rep_hyb = compute_measure_attribution(
+        existing=existing,
+        upgrade=upgrade_hyb,
+        weather_df=weather,
+        market_df=market,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+        assumptions=assump_gas_free,
+    )
+    assert rep_hyb.baseline_bill.gas_consumption_m3 > 0.0
+    assert rep_hyb.baseline_bill.gas_fixed_cost_eur == pytest.approx(310.0)
+    assert rep_hyb.candidate_bill.gas_consumption_m3 > 0.0
+    assert rep_hyb.candidate_bill.gas_fixed_cost_eur == pytest.approx(310.0)
+
+    # 2. All-Electric with keep_gas_connection=False -> gas_consumption_m3 == 0 and gas_fixed_cost_eur == 0.0
+    rep_ae_free = compute_measure_attribution(
+        existing=existing,
+        upgrade=upgrade_ae,
+        weather_df=weather,
+        market_df=market,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+        assumptions=assump_gas_free,
+    )
+    assert rep_ae_free.baseline_bill.gas_fixed_cost_eur == pytest.approx(310.0)
+    assert rep_ae_free.candidate_bill.gas_consumption_m3 == 0.0
+    assert rep_ae_free.candidate_bill.gas_fixed_cost_eur == pytest.approx(0.0)
+    hp_step_free = rep_ae_free.sequential_steps[0]
+    assert hp_step_free.gas_fixed_saved_eur == pytest.approx(310.0)
+    assert "gasvastrecht" in hp_step_free.physical_summary.lower()
+
+    # 3. All-Electric with keep_gas_connection=True -> gas_consumption_m3 == 0, but gas_fixed_cost_eur == 310.0
+    rep_ae_keep = compute_measure_attribution(
+        existing=existing,
+        upgrade=upgrade_ae,
+        weather_df=weather,
+        market_df=market,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+        assumptions=assump_keep_gas,
+    )
+    assert rep_ae_keep.candidate_bill.gas_consumption_m3 == 0.0
+    assert rep_ae_keep.candidate_bill.gas_fixed_cost_eur == pytest.approx(310.0)
+    assert rep_ae_keep.sequential_steps[0].gas_fixed_saved_eur == pytest.approx(0.0)
+
+    # Waterfall savings difference between gas-free and keep-gas-connection is exact EUR 310/yr
+    assert (rep_ae_free.total_savings_eur - rep_ae_keep.total_savings_eur) == pytest.approx(310.0, abs=0.02)
+

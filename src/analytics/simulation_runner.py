@@ -66,6 +66,9 @@ class SimulationAssumptions:
     dhw_supply_temp_c: float = 52.0  # Fixed high condensation temperature for WP DHW charging [deg C]
     legionella_temp_c: float = 62.0  # Anti-legionella target temperature (>= 60 C) [deg C]
     legionella_cycles_per_week: int = 1  # Number of weekly COP=1 anti-legionella tank heating cycles [-]
+    # Fixed gas standing charges (netbeheer + vaste levering gas), waived when gas-free (All-Electric)
+    gas_fixed_charges_eur_year: float = 0.0  # Default 0.0 for low-level test compat; 310.0 in UI [EUR/yr]
+    keep_gas_connection: bool = False  # If True, retain gas standing charge even when gas_consumption_m3 == 0
 
 # ---------------------------------------------------------------------------
 # Official 2026 / 2030 / 2032 / 2050 Market Scenario Presets (docs/architecture.md)
@@ -847,7 +850,12 @@ def run_robustness_stresstest(
             supplier_markup_eur_m3=assumptions.gas_supplier_markup_eur_m3,
             vat_rate=t_cfg.vat_rate,
         )
-        calc = TariffCalculator(t_cfg, gas_price_eur_m3=gas_price, boiler_efficiency=assumptions.boiler_efficiency)
+        calc = TariffCalculator(
+            t_cfg,
+            gas_price_eur_m3=gas_price,
+            boiler_efficiency=assumptions.boiler_efficiency,
+            gas_fixed_charges_eur_year=assumptions.gas_fixed_charges_eur_year,
+        )
 
         base_sim = run_house_simulation(
             ref_house, weather_df, m_df, t_cfg, ems_strategy="rule_based", assumptions=assumptions
@@ -856,8 +864,12 @@ def run_robustness_stresstest(
             house_config, weather_df, m_df, t_cfg, ems_strategy=ems_strategy, assumptions=assumptions
         )
 
-        base_bill = calc.evaluate(base_sim).total_annual_bill_eur
-        cand_bill = calc.evaluate(cand_sim).total_annual_bill_eur
+        base_bill = calc.evaluate(
+            base_sim, keep_gas_connection=assumptions.keep_gas_connection
+        ).total_annual_bill_eur
+        cand_bill = calc.evaluate(
+            cand_sim, keep_gas_connection=assumptions.keep_gas_connection
+        ).total_annual_bill_eur
         entries.append(
             ScenarioStressEntry(
                 scenario_name=name,

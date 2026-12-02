@@ -26,6 +26,7 @@ DEFAULT_BOILER_EFFICIENCY: float = 0.90  # Condensing gas boiler thermal efficie
 DEFAULT_GAS_ENERGY_TAX_EUR_M3: float = 0.58  # Dutch gas energiebelasting (excl. VAT) [EUR/m^3]
 DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3: float = 0.12  # Supplier markup + transport [EUR/m^3]
 DEFAULT_GAS_CONSUMER_PRICE_EUR_M3: float = 1.35  # Typical retail gas price incl. tax & VAT [EUR/m^3]
+DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR: float = 310.0  # Dutch gas netbeheer (~235) + vaste levering (~75) incl. VAT [EUR/yr]
 DEFAULT_FIXED_EXPORT_COMMODITY_EUR_KWH: float = 0.08  # Bare feed-in rate for fixed/ToU contracts [EUR/kWh]
 
 
@@ -73,6 +74,7 @@ class AnnualBillBreakdown:
     negative_import_price_quarters: int
     fuse_clamped_quarters: int
     fuse_clamped_hours: float
+    gas_fixed_cost_eur: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Returns a dictionary representation compatible with FinancialAnalytics."""
@@ -90,17 +92,23 @@ class TariffCalculator:
         fixed_export_commodity_eur_kwh: float = DEFAULT_FIXED_EXPORT_COMMODITY_EUR_KWH,
         tou_peak_multiplier: float = 1.20,
         tou_offpeak_multiplier: float = 0.80,
+        gas_fixed_charges_eur_year: float = 0.0,
     ) -> None:
         if boiler_efficiency <= 0.0 or boiler_efficiency > 1.05:
             raise ValueError(f"boiler_efficiency must be in (0, 1.05], got {boiler_efficiency}")
         if gas_price_eur_m3 < 0.0:
             raise ValueError(f"gas_price_eur_m3 must be non-negative, got {gas_price_eur_m3}")
+        if gas_fixed_charges_eur_year < 0.0:
+            raise ValueError(
+                f"gas_fixed_charges_eur_year must be non-negative, got {gas_fixed_charges_eur_year}"
+            )
         self.tariff = tariff_config
         self.gas_price_eur_m3 = gas_price_eur_m3
         self.boiler_efficiency = boiler_efficiency
         self.fixed_export_commodity_eur_kwh = fixed_export_commodity_eur_kwh
         self.tou_peak_multiplier = tou_peak_multiplier
         self.tou_offpeak_multiplier = tou_offpeak_multiplier
+        self.gas_fixed_charges_eur_year = float(gas_fixed_charges_eur_year)
 
     def _compute_tou_peak_mask(self, simulation_df: pd.DataFrame) -> np.ndarray:
         """Returns boolean array marking Dutch peak hours (weekdays 07:00-21:00)."""
@@ -194,7 +202,11 @@ class TariffCalculator:
 
         return float(overall_peak * rate * 12.0), overall_peak
 
-    def evaluate(self, simulation_df: pd.DataFrame) -> AnnualBillBreakdown:
+    def evaluate(
+        self,
+        simulation_df: pd.DataFrame,
+        keep_gas_connection: bool = False,
+    ) -> AnnualBillBreakdown:
         """Evaluates full post-2027 OpEx breakdown for a 15-minute simulation DataFrame.
 
         Required columns:
@@ -258,12 +270,16 @@ class TariffCalculator:
             gas_consumption_m3 = 0.0
             gas_cost_eur = 0.0
 
+        has_gas = (gas_consumption_m3 > 1e-6) or keep_gas_connection
+        gas_fixed_cost_eur = self.gas_fixed_charges_eur_year if has_gas else 0.0
+
         total_net_bill_eur = (
             gross_import_cost
             - net_export_revenue
             + fixed_costs
             + capacity_tariff_cost
             + gas_cost_eur
+            + gas_fixed_cost_eur
         )
 
         # Self-Consumption Ratio (SCR) & Self-Sufficiency Ratio (SSR)
@@ -315,4 +331,5 @@ class TariffCalculator:
             negative_import_price_quarters=int(np.sum(neg_import_mask)),
             fuse_clamped_quarters=fuse_clamped_quarters,
             fuse_clamped_hours=round(fuse_clamped_quarters * DT_HOURS, 2),
+            gas_fixed_cost_eur=round(gas_fixed_cost_eur, 2),
         )

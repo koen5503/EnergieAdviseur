@@ -81,6 +81,7 @@ class MeasureAttribution:
     dhw_gas_saved_m3: float = 0.0
     dhw_hp_el_kwh: float = 0.0
     dhw_legionella_el_kwh: float = 0.0
+    gas_fixed_saved_eur: float = 0.0
     realized_scop: Optional[float] = None
     avg_hp_import_price_eur_kwh: Optional[float] = None
     # Extra PV
@@ -343,6 +344,7 @@ def _build_measure_attribution(
     dhw_gas_before_m3 = float(np.sum(dhw_gas_before_arr) * DT_HOURS) / (sim_assumptions.boiler_efficiency * GAS_GCV_KWH_PER_M3)
     dhw_gas_after_m3 = float(np.sum(dhw_gas_after_arr) * DT_HOURS) / (sim_assumptions.boiler_efficiency * GAS_GCV_KWH_PER_M3)
     dhw_gas_saved_m3 = round(max(0.0, dhw_gas_before_m3 - dhw_gas_after_m3), 1)
+    gas_fixed_saved_eur = round(max(0.0, before_bill.gas_fixed_cost_eur - after_bill.gas_fixed_cost_eur), 2)
 
     hp_th_total_after = float(
         np.sum(hp_th_after_arr + hp_bk_after_arr + dhw_hp_th_after_arr + dhw_leg_after_arr) * DT_HOURS
@@ -390,7 +392,7 @@ def _build_measure_attribution(
             insulation_applied=after_spec.insulation_applied,
         )
         dumb_sim = _simulate_spec(dumb_spec, weather_df, market_df, tariff_config, sim_assumptions)
-        dumb_bill = tariff_calc.evaluate(dumb_sim)
+        dumb_bill = tariff_calc.evaluate(dumb_sim, keep_gas_connection=sim_assumptions.keep_gas_connection)
         ev_dumb_comp_savings = round(dumb_bill.total_annual_bill_eur - after_bill.total_annual_bill_eur, 2)
         _, ev_dumb_price, _ = _compute_ev_metrics(dumb_sim, prices_after, tariff_config)
 
@@ -411,6 +413,8 @@ def _build_measure_attribution(
             )
         if hp_backup_el_kwh > 0.5:
             extras.append(f"{hp_backup_el_kwh:,.0f} kWh back-up element COP=1")
+        if gas_fixed_saved_eur > 0.5:
+            extras.append(f"€ {gas_fixed_saved_eur:,.0f}/jr bespaard gasvastrecht")
         extra_txt = f", incl. {'; '.join(extras)}" if extras else ""
         summary = (
             f"Bespaart {abs(delta_gas_m3):,.0f} m³ gas door {delta_hp_el_kwh:+,.0f} kWh WP-elektra "
@@ -475,6 +479,7 @@ def _build_measure_attribution(
         dhw_gas_saved_m3=dhw_gas_saved_m3,
         dhw_hp_el_kwh=dhw_hp_el_kwh,
         dhw_legionella_el_kwh=dhw_legionella_el_kwh,
+        gas_fixed_saved_eur=gas_fixed_saved_eur,
         realized_scop=realized_scop,
         avg_hp_import_price_eur_kwh=avg_hp_price,
         delta_pv_gen_kwh=delta_pv_gen_kwh,
@@ -621,10 +626,17 @@ def run_measure_scenario_matrix(
             supplier_markup_eur_m3=assumptions.gas_supplier_markup_eur_m3,
             vat_rate=t_cfg.vat_rate,
         )
-        calc = TariffCalculator(t_cfg, gas_price_eur_m3=gas_price, boiler_efficiency=assumptions.boiler_efficiency)
+        calc = TariffCalculator(
+            t_cfg,
+            gas_price_eur_m3=gas_price,
+            boiler_efficiency=assumptions.boiler_efficiency,
+            gas_fixed_charges_eur_year=assumptions.gas_fixed_charges_eur_year,
+        )
 
         base_sim = _simulate_spec(base_spec, weather_df, m_df, t_cfg, assumptions)
-        base_bill_eur = calc.evaluate(base_sim).total_annual_bill_eur
+        base_bill_eur = calc.evaluate(
+            base_sim, keep_gas_connection=assumptions.keep_gas_connection
+        ).total_annual_bill_eur
 
         for k in all_keys:
             if k == TOTAL_PACKAGE_KEY and len(active_keys) == 0:
@@ -634,7 +646,9 @@ def run_measure_scenario_matrix(
                 cand_bill_eur = base_bill_eur - savings_records[only_k][sc_name]
             else:
                 cand_sim = _simulate_spec(specs_by_key[k], weather_df, m_df, t_cfg, assumptions)
-                cand_bill_eur = calc.evaluate(cand_sim).total_annual_bill_eur
+                cand_bill_eur = calc.evaluate(
+                    cand_sim, keep_gas_connection=assumptions.keep_gas_connection
+                ).total_annual_bill_eur
 
             sav = round(base_bill_eur - cand_bill_eur, 2)
             savings_records[k][sc_name] = sav
@@ -721,12 +735,13 @@ def compute_measure_attribution(
         tariff_config,
         gas_price_eur_m3=gas_price_eur_m3,
         boiler_efficiency=assumptions.boiler_efficiency,
+        gas_fixed_charges_eur_year=assumptions.gas_fixed_charges_eur_year,
     )
     active_keys = get_active_measure_keys(existing, upgrade)
 
     base_spec = build_step_spec(existing, upgrade, applied_keys=(), assumptions=assumptions)
     base_sim = _simulate_spec(base_spec, weather_df, market_df, tariff_config, assumptions)
-    base_bill = calc.evaluate(base_sim)
+    base_bill = calc.evaluate(base_sim, keep_gas_connection=assumptions.keep_gas_connection)
 
     if not active_keys:
         return AttributionReport(
@@ -754,7 +769,7 @@ def compute_measure_attribution(
     for k in active_keys:
         spec_k = build_step_spec(existing, upgrade, applied_keys=(k,), assumptions=assumptions)
         sim_k = _simulate_spec(spec_k, weather_df, market_df, tariff_config, assumptions)
-        bill_k = calc.evaluate(sim_k)
+        bill_k = calc.evaluate(sim_k, keep_gas_connection=assumptions.keep_gas_connection)
         standalone_sim_dfs[k] = sim_k
         standalone_bills[k] = bill_k
         standalone_by_key[k] = _build_measure_attribution(
@@ -814,7 +829,7 @@ def compute_measure_attribution(
         else:
             cur_spec = build_step_spec(existing, upgrade, applied_keys=applied_so_far, assumptions=assumptions)
             cur_sim = _simulate_spec(cur_spec, weather_df, market_df, tariff_config, assumptions)
-            cur_bill = calc.evaluate(cur_sim)
+            cur_bill = calc.evaluate(cur_sim, keep_gas_connection=assumptions.keep_gas_connection)
             step_attr = _build_measure_attribution(
                 measure_key=k,
                 existing=existing,

@@ -51,6 +51,7 @@ from src.analytics.simulation_runner import (
     run_robustness_stresstest,
 )
 from src.analytics.tariffs import (
+    DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR,
     AnnualBillBreakdown,
     TariffCalculator,
     estimate_consumer_gas_price_eur_m3,
@@ -80,6 +81,7 @@ __all__ = [
     "CapExAssumptions",
     "CapExLineItem",
     "CustomHouseSummary",
+    "DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR",
     "DWELLING_TYPE_FACTORS",
     "DistrictTransformerAnalytics",
     "ExistingHouseProfile",
