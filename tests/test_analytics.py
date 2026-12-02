@@ -13,25 +13,33 @@ import pytest
 
 from src.analytics import (
     DistrictTransformerAnalytics,
+    ExistingHouseProfile,
     FinancialAnalytics,
     HOUSE_ARCHETYPES,
     MARKET_PRESETS,
     MCAWeights,
     MultiCriteriaAnalyzer,
     ScenarioStressEntry,
+    TOTAL_PACKAGE_KEY,
     TariffCalculator,
+    UpgradePackage,
     aggregate_house_flows,
     apply_insulation_upgrade,
     build_house_from_energy_use,
     build_house_from_specs,
     compute_load_duration_curve,
+    compute_measure_attribution,
     estimate_capex_breakdown,
     estimate_capex_eur,
     estimate_consumer_gas_price_eur_m3,
+    estimate_upgrade_capex_eur,
     evaluate_battery_sizing_curve,
     evaluate_robustness,
+    measure_capex_eur,
+    resolve_baseline_and_candidate,
     run_house_simulation,
     run_market_simulation,
+    run_measure_scenario_matrix,
     run_robustness_stresstest,
     simulate_neighborhood_regimes,
 )
@@ -443,3 +451,268 @@ def test_dashboard_compiles_cleanly() -> None:
     dashboard_path = Path(__file__).resolve().parent.parent / "app" / "dashboard.py"
     assert dashboard_path.is_file()
     py_compile.compile(str(dashboard_path), doraise=True)
+
+
+# ===========================================================================
+# 5. Existing vs. Upgrades, Per-Asset Logging, Waterfall Attribution & Matrix
+# ===========================================================================
+def test_existing_vs_upgrade_no_downgrades_and_zero_existing_capex() -> None:
+    """Existing assets cost EUR 0 CapEx and illogical downgrades are impossible."""
+    base_arch = HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"]
+    existing = ExistingHouseProfile(
+        base_house_config=base_arch,
+        pv_kwp=4.0,
+        pv_orientation="south",
+        hp_choice="all_electric",
+        supply_temp_c=35.0,
+        battery_kwh=10.0,
+        ev_mode="smart",
+        ems_strategy="rule_based",
+    )
+
+    # Negative extra PV or battery must be rejected immediately
+    with pytest.raises(ValueError, match="extra_pv_kwp"):
+        UpgradePackage(extra_pv_kwp=-1.0)
+    with pytest.raises(ValueError, match="extra_battery_kwh"):
+        UpgradePackage(extra_battery_kwh=-2.5)
+
+    # Requesting a downgrade (all_electric -> hybrid, smart EV -> add_ev_dumb) must be ignored (keep existing)
+    no_op_upgrade = UpgradePackage(
+        add_insulation=False,
+        hp_upgrade="hybrid",
+        extra_pv_kwp=0.0,
+        extra_battery_kwh=0.0,
+        ev_upgrade="add_ev_dumb",
+        upgrade_ems_mpc=False,
+    )
+    base_cfg, base_ems, cand_cfg, cand_ems, active_keys = resolve_baseline_and_candidate(existing, no_op_upgrade)
+    assert active_keys == []
+    assert cand_cfg.pv_kwp == base_cfg.pv_kwp == 4.0
+    assert cand_cfg.battery_kwh == base_cfg.battery_kwh == 10.0
+    assert cand_cfg.hp_type == "all_electric"
+    assert cand_ems == base_ems
+    assert estimate_upgrade_capex_eur(existing, no_op_upgrade) == 0.0
+
+    # Incremental PV & battery additions do NOT charge fixed inverter/install fee a second time
+    inc_upgrade = UpgradePackage(extra_pv_kwp=2.0, extra_pv_orientation="east_west", extra_battery_kwh=5.0)
+    _, _, inc_cand, _, inc_keys = resolve_baseline_and_candidate(existing, inc_upgrade)
+    assert inc_keys == ["pv", "battery"]
+    assert inc_cand.pv_kwp == 6.0
+    assert inc_cand.battery_kwh == 15.0
+    assert measure_capex_eur("pv", existing, inc_upgrade) == pytest.approx(2.0 * 1150.0, abs=1e-2)
+    assert measure_capex_eur("battery", existing, inc_upgrade) == pytest.approx(5.0 * 450.0, abs=1e-2)
+
+
+def test_per_asset_logging_combined_pv_and_incremental_battery_curve() -> None:
+    """Verifies new per-asset columns, dual PV orientation, and incremental battery sizing curve."""
+    weather_may = generate_synthetic_weather_profile(year=2030, seed=42).iloc[127 * 96 : 134 * 96].reset_index(drop=True)
+    market_may = run_market_simulation(MARKET_PRESETS["2030"], weather_may)
+    tariff = TariffConfig(tariff_type="dynamic")
+    house = HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"].model_copy(
+        update={"pv_kwp": 3.0, "pv_orientation": "south", "battery_kwh": 5.0, "battery_max_kw": 2.5}
+    )
+
+    sim_base_pv = run_house_simulation(house, weather_may, market_may, tariff, ems_strategy="cost_optimal_mpc")
+    sim_dual_pv = run_house_simulation(
+        house,
+        weather_may,
+        market_may,
+        tariff,
+        ems_strategy="cost_optimal_mpc",
+        extra_pv_kwp=3.0,
+        extra_pv_orientation="east_west",
+    )
+
+    required_asset_cols = {
+        "q_heat_demand_kw_th",
+        "hp_th_kw",
+        "hp_el_kw",
+        "cop",
+        "battery_charge_kw",
+        "ev_charge_kw",
+        "pv_curtail_kw",
+    }
+    assert required_asset_cols.issubset(set(sim_dual_pv.columns))
+    assert (sim_dual_pv["hp_el_kw"] >= 0.0).all()
+    assert (sim_dual_pv["ev_charge_kw"] >= 0.0).all()
+    assert (sim_dual_pv["pv_curtail_kw"] >= 0.0).all()
+    assert sim_dual_pv["pv_gen_kw"].sum() > sim_base_pv["pv_gen_kw"].sum()
+
+    # Incremental battery sizing curve starting from an existing 5 kWh battery
+    zero_df = run_house_simulation(
+        house.model_copy(update={"battery_kwh": 0.0, "battery_max_kw": 0.0}),
+        weather_may,
+        market_may,
+        tariff,
+        ems_strategy="rule_based",
+    )
+    sizing_inc = evaluate_battery_sizing_curve(
+        zero_df,
+        tariff,
+        capacities_kwh=(0.0, 5.0, 10.0, 15.0),
+        base_battery_kwh=5.0,
+    )
+    assert sizing_inc.points[0].battery_kwh == 0.0
+    assert sizing_inc.points[0].incremental_capex_eur == 0.0
+    assert sizing_inc.points[0].annual_savings_eur == 0.0
+    # +5 kWh extension on existing 5 kWh battery excludes fixed inverter cost (5 * 450 = 2250 EUR)
+    assert sizing_inc.points[1].incremental_capex_eur == pytest.approx(5.0 * 450.0, abs=1e-2)
+
+
+def test_waterfall_exact_additivity_all_ordering_modes_and_physical_attribution() -> None:
+    """Verifies exact waterfall additivity for all 5 ordering modes and physical mechanisms."""
+    # Combine 7 winter days (Jan 14-20) + 7 sunny May days (May 8-14) for fast yet physically rich test
+    weather_full = generate_synthetic_weather_profile(year=2030, seed=42)
+    market_full = run_market_simulation(MARKET_PRESETS["2030"], weather_full)
+    winter_idx = list(range(14 * 96, 21 * 96))
+    may_idx = list(range(127 * 96, 134 * 96))
+    w_slice = pd.concat([weather_full.iloc[winter_idx], weather_full.iloc[may_idx]], ignore_index=True)
+    m_slice = pd.concat([market_full.iloc[winter_idx], market_full.iloc[may_idx]], ignore_index=True)
+
+    tariff = TariffConfig(tariff_type="dynamic", fixed_delivery_eur_year=0.0, grid_connection_eur_year=0.0)
+    gas_price = estimate_consumer_gas_price_eur_m3(MARKET_PRESETS["2030"].ttf_gas_eur_mwh)
+
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"],
+        pv_kwp=2.0,
+        pv_orientation="south",
+        hp_choice="none",
+        supply_temp_c=55.0,
+        battery_kwh=0.0,
+        ev_mode="dumb",
+        ems_strategy="rule_based",
+    )
+    upgrade = UpgradePackage(
+        add_insulation=True,
+        hp_upgrade="hybrid",
+        target_supply_temp_c=45.0,
+        extra_pv_kwp=4.0,
+        extra_pv_orientation="east_west",
+        extra_battery_kwh=10.0,
+        ev_upgrade="upgrade_to_smart",
+        upgrade_ems_mpc=True,
+    )
+
+    mat = run_measure_scenario_matrix(existing, upgrade, w_slice.iloc[: 4 * 96], base_tariff=tariff)
+
+    expected_total: float | None = None
+    for mode in ("trias", "payback", "robustness", "capex", "custom"):
+        report = compute_measure_attribution(
+            existing=existing,
+            upgrade=upgrade,
+            weather_df=w_slice,
+            market_df=m_slice,
+            tariff_config=tariff,
+            gas_price_eur_m3=gas_price,
+            ordering_mode=mode,  # type: ignore[arg-type]
+            custom_order=["pv", "ev_smart", "battery", "heat_pump", "insulation", "ems_mpc"],
+            scenario_matrix=mat,
+        )
+        step_sum = sum(s.annual_savings_eur for s in report.sequential_steps)
+        assert abs(step_sum - report.total_savings_eur) < 0.05, (
+            f"Waterfall additivity failed for {mode}: sum={step_sum} != total={report.total_savings_eur}"
+        )
+        if expected_total is None:
+            expected_total = report.total_savings_eur
+        else:
+            # Final package savings must be invariant to waterfall ordering!
+            assert report.total_savings_eur == pytest.approx(expected_total, abs=0.02)
+
+    # Inspect physical standalone attributions
+    trias_report = compute_measure_attribution(
+        existing=existing,
+        upgrade=upgrade,
+        weather_df=w_slice,
+        market_df=m_slice,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+        ordering_mode="trias",
+    )
+    by_key = {a.measure_key: a for a in trias_report.standalone_effects}
+
+    # 1. Insulation lowers heat demand and peak heating power
+    assert by_key["insulation"].delta_heat_demand_kwh_th < 0.0
+    assert by_key["insulation"].delta_peak_heat_kw_th < 0.0
+
+    # 2. Heat pump reduces gas and achieves SCOP > 1.5
+    assert by_key["heat_pump"].delta_gas_m3 < 0.0
+    assert by_key["heat_pump"].realized_scop is not None
+    assert by_key["heat_pump"].realized_scop > 1.5
+
+    # 3. Extra PV generates positive kWh
+    assert by_key["pv"].delta_pv_gen_kwh > 0.0
+
+    # 4. Battery shifts positive kWh and reports charge/discharge prices
+    assert by_key["battery"].battery_discharged_kwh > 0.0
+    assert by_key["battery"].battery_avg_charge_price_eur_kwh is not None
+    assert by_key["battery"].battery_avg_discharge_price_eur_kwh is not None
+
+    # 5. Smart EV charger lowers average EV charging price vs dumb baseline
+    calc = TariffCalculator(tariff, gas_price_eur_m3=gas_price)
+    base_prices = calc.compute_price_series(trias_report.baseline_sim_df)
+    base_ev_kw = trias_report.baseline_sim_df["ev_charge_kw"].to_numpy(dtype=float)
+    base_ev_price = float(
+        np.sum(base_ev_kw * base_prices["import_price_eur_kwh"].to_numpy(dtype=float) * DT_HOURS)
+        / (np.sum(base_ev_kw) * DT_HOURS)
+    )
+    assert by_key["ev_smart"].ev_avg_charge_price_eur_kwh is not None
+    assert by_key["ev_smart"].ev_avg_charge_price_eur_kwh < base_ev_price
+
+    # 6. Adding smart EV from ev_mode="none" also computes dumb-charging comparison savings
+    ex_no_ev = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"],
+        pv_kwp=4.0,
+        ev_mode="none",
+    )
+    up_add_ev = UpgradePackage(ev_upgrade="add_ev_smart")
+    rep_add_ev = compute_measure_attribution(
+        existing=ex_no_ev,
+        upgrade=up_add_ev,
+        weather_df=w_slice,
+        market_df=m_slice,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+    )
+    ev_attr = rep_add_ev.standalone_effects[0]
+    assert ev_attr.ev_charged_kwh > 0.0
+    assert ev_attr.ev_dumb_comparison_savings_eur is not None
+    assert ev_attr.ev_dumb_comparison_savings_eur > 0.0
+
+
+def test_measure_scenario_matrix_all_seven_scenarios_finite() -> None:
+    """Verifies run_measure_scenario_matrix produces valid finite results across 2026..2050."""
+    weather_slice = generate_synthetic_weather_profile(year=2030, seed=42).iloc[14 * 96 : 17 * 96].reset_index(drop=True)
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"],
+        pv_kwp=0.0,
+        hp_choice="none",
+        battery_kwh=0.0,
+        ev_mode="dumb",
+    )
+    upgrade = UpgradePackage(
+        add_insulation=True,
+        hp_upgrade="hybrid",
+        extra_pv_kwp=4.0,
+        extra_battery_kwh=10.0,
+        ev_upgrade="upgrade_to_smart",
+    )
+
+    matrix = run_measure_scenario_matrix(
+        existing=existing,
+        upgrade=upgrade,
+        weather_df=weather_slice,
+        base_tariff=TariffConfig(tariff_type="dynamic"),
+    )
+
+    assert len(matrix.scenario_names) == 7
+    assert any("2026" in s for s in matrix.scenario_names)
+    assert any("2050" in s for s in matrix.scenario_names)
+    assert TOTAL_PACKAGE_KEY in matrix.measure_keys
+
+    # Zero NaN/Inf across all scenario savings columns and summary dicts
+    num_savings = matrix.savings_df[matrix.scenario_names].to_numpy(dtype=float)
+    assert np.isfinite(num_savings).all()
+    for k in matrix.measure_keys:
+        assert np.isfinite(matrix.min_savings_eur[k])
+        assert np.isfinite(matrix.mean_savings_eur[k])
+        assert 0.0 <= matrix.no_regret_score[k] <= 10.0

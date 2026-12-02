@@ -431,27 +431,44 @@ def evaluate_battery_sizing_curve(
     max_inverter_kw: float = 5.0,
     assumptions: CapExAssumptions = CapExAssumptions(),
     sim_callback: Optional[Callable[[float, float], pd.DataFrame]] = None,
+    base_battery_kwh: float = 0.0,
 ) -> BatterySizingResult:
-    """Sweeps home battery capacities to find both the NPV optimum and diminishing-returns knee-point."""
+    """Sweeps incremental home battery capacities to find both the NPV optimum and diminishing-returns knee-point.
+
+    When `base_battery_kwh > 0.0`, `capacities_kwh` represents incremental additions (`+0` to `+30 kWh`)
+    on top of an already-installed battery, evaluating savings and CapEx strictly incrementally
+    (excluding fixed inverter cost when a battery is already present).
+    """
+    if base_battery_kwh < 0.0:
+        raise ValueError("base_battery_kwh must be non-negative")
+
     calc = TariffCalculator(tariff_config)
-    base_bill = calc.evaluate(zero_battery_sim_df)
     ann_factor = _annuity_factor(assumptions.lifetime_years, assumptions.discount_rate)
 
+    def _eval_total_cap(total_cap_kwh: float) -> tuple[AnnualBillBreakdown, float]:
+        p_max_kw = min(max_inverter_kw, max(1.5, total_cap_kwh * c_rate)) if total_cap_kwh > 0.0 else 0.0
+        if total_cap_kwh <= 0.0:
+            return calc.evaluate(zero_battery_sim_df), 0.0
+        sim_df = (
+            sim_callback(total_cap_kwh, p_max_kw)
+            if sim_callback is not None
+            else _simulate_battery_overlay(zero_battery_sim_df, total_cap_kwh, p_max_kw, tariff_config)
+        )
+        return calc.evaluate(sim_df), p_max_kw
+
+    base_bill, base_p_max_kw = _eval_total_cap(base_battery_kwh)
+
     points: list[BatterySizingPoint] = []
-    for cap_kwh in sorted(set(float(c) for c in capacities_kwh)):
-        p_max_kw = min(max_inverter_kw, max(1.5, cap_kwh * c_rate)) if cap_kwh > 0.0 else 0.0
-        if cap_kwh <= 0.0:
-            sim_df = zero_battery_sim_df
+    for extra_cap_kwh in sorted(set(float(c) for c in capacities_kwh)):
+        total_cap_kwh = base_battery_kwh + extra_cap_kwh
+        if extra_cap_kwh <= 0.0:
             bill = base_bill
+            p_max_kw = base_p_max_kw
             inc_capex = 0.0
         else:
-            sim_df = (
-                sim_callback(cap_kwh, p_max_kw)
-                if sim_callback is not None
-                else _simulate_battery_overlay(zero_battery_sim_df, cap_kwh, p_max_kw, tariff_config)
-            )
-            bill = calc.evaluate(sim_df)
-            inc_capex = assumptions.battery_fixed_eur + cap_kwh * assumptions.battery_eur_per_kwh
+            bill, p_max_kw = _eval_total_cap(total_cap_kwh)
+            batt_fixed = assumptions.battery_fixed_eur if base_battery_kwh <= 1e-6 else 0.0
+            inc_capex = batt_fixed + extra_cap_kwh * assumptions.battery_eur_per_kwh
 
         savings = base_bill.total_annual_bill_eur - bill.total_annual_bill_eur
         if inc_capex <= 0.0:
@@ -464,7 +481,7 @@ def evaluate_battery_sizing_curve(
 
         points.append(
             BatterySizingPoint(
-                battery_kwh=round(cap_kwh, 2),
+                battery_kwh=round(extra_cap_kwh, 2),
                 battery_max_kw=round(p_max_kw, 2),
                 incremental_capex_eur=round(inc_capex, 2),
                 annual_bill_eur=bill.total_annual_bill_eur,

@@ -228,6 +228,21 @@ def _generate_base_load_and_ev_schedule(
     return base_load, ev_connected, ev_depletion_kwh
 
 
+def _pv_generation_profile(
+    ghi: np.ndarray,
+    hours: np.ndarray,
+    pv_kwp: float,
+    orientation: Literal["south", "east_west"],
+) -> np.ndarray:
+    """Computes 15-minute PV generation [kW] for a given capacity and orientation."""
+    if pv_kwp <= 0.0:
+        return np.zeros(len(ghi), dtype=float)
+    if orientation == "east_west":
+        ew_factor = np.clip(0.84 + 0.10 * np.cos(2.0 * np.pi * (hours - 13.0) / 12.0), 0.72, 0.92)
+        return (ghi / 1000.0) * pv_kwp * ew_factor
+    return (ghi / 1000.0) * pv_kwp
+
+
 def run_house_simulation(
     house_config: HouseConfig,
     weather_df: pd.DataFrame,
@@ -237,6 +252,9 @@ def run_house_simulation(
     use_wp2_wp3_loop: bool = False,
     perfect_foresight: bool = False,
     assumptions: SimulationAssumptions = SimulationAssumptions(),
+    extra_pv_kwp: float = 0.0,
+    extra_pv_orientation: Literal["south", "east_west"] = "south",
+    ev_smart_charging: Optional[bool] = None,
 ) -> pd.DataFrame:
     """Simulates a residential dwelling at 15-minute resolution over the given weather/market frame.
 
@@ -259,6 +277,14 @@ def run_house_simulation(
     perfect_foresight : bool, default False
         Passed to WP3 `MpcEMS` when `use_wp2_wp3_loop=True` (`False` = Day-Ahead forecast,
         `True` = realized EPEX perfect foresight).
+    extra_pv_kwp : float, default 0.0
+        Optional additional rooftop PV capacity [kWp] with its own orientation (`extra_pv_orientation`),
+        added on top of `house_config.pv_kwp` for combined south + east-west arrays.
+    extra_pv_orientation : Literal["south", "east_west"], default "south"
+        Orientation of the optional `extra_pv_kwp` expansion array.
+    ev_smart_charging : Optional[bool], default None
+        Optional override for smart (price/PV-aware) EV charging independent of full MPC EMS.
+        If None, defaults to True when `ems_strategy == "cost_optimal_mpc"` and dynamic tariff.
     """
     n = len(weather_df)
     ts = weather_df[WeatherColumns.TIMESTAMP]
@@ -302,29 +328,31 @@ def run_house_simulation(
         )
 
     # Fast physically consistent 2R2C + assets loop (runs 35,040 steps in ~0.08 s)
-    hours = pd.to_datetime(ts).dt.hour.to_numpy() + pd.to_datetime(ts).dt.minute.to_numpy() / 60.0
+    ts_dt = pd.to_datetime(ts)
+    hours = ts_dt.dt.hour.to_numpy() + ts_dt.dt.minute.to_numpy() / 60.0
+    dayofweek = ts_dt.dt.day_of_week.to_numpy()
 
-    # PV generation profile (south vs east_west)
-    if house_config.pv_kwp > 0.0:
-        if house_config.pv_orientation == "east_west":
-            ew_factor = np.clip(0.84 + 0.10 * np.cos(2.0 * np.pi * (hours - 13.0) / 12.0), 0.72, 0.92)
-            pv_gen = (ghi / 1000.0) * house_config.pv_kwp * ew_factor
-        else:
-            pv_gen = (ghi / 1000.0) * house_config.pv_kwp
-    else:
-        pv_gen = np.zeros(n, dtype=float)
+    # PV generation profile (supports combined base + expansion orientations)
+    pv_gen = _pv_generation_profile(ghi, hours, house_config.pv_kwp, house_config.pv_orientation)
+    if extra_pv_kwp > 0.0:
+        pv_gen = pv_gen + _pv_generation_profile(ghi, hours, extra_pv_kwp, extra_pv_orientation)
 
     # Supply-temperature-adjusted heat pump COP curve
     # Lower supply_temp_c (35 C floor heating) has higher COP than 55 C radiators
     supply_penalty = max(0.0, (house_config.supply_temp_c - 35.0) * 0.035)
     cop_arr = np.clip(2.9 + 0.08 * temp_out + 0.001 * (temp_out ** 2) - supply_penalty, 1.5, 5.4)
 
-    # Rolling daily price thresholds for MPC-like dynamic dispatch
-    is_mpc = ems_strategy == "cost_optimal_mpc" and tariff_config.tariff_type == "dynamic"
-    if is_mpc and n >= 96:
+    # Rolling daily price thresholds for MPC and/or smart EV charging
+    is_dynamic = tariff_config.tariff_type == "dynamic"
+    is_mpc = ems_strategy == "cost_optimal_mpc" and is_dynamic
+    smart_ev = is_mpc if ev_smart_charging is None else bool(ev_smart_charging)
+    if (is_mpc or (smart_ev and is_dynamic)) and n >= 96:
         epex_s = pd.Series(epex)
         p_low = epex_s.rolling(96, min_periods=1, center=True).quantile(0.25).to_numpy()
         p_high = epex_s.rolling(96, min_periods=1, center=True).quantile(0.75).to_numpy()
+    elif (is_mpc or (smart_ev and is_dynamic)) and n > 0:
+        p_low = np.full(n, float(np.quantile(epex, 0.25)))
+        p_high = np.full(n, float(np.quantile(epex, 0.75)))
     else:
         p_low = np.full(n, -1e9)
         p_high = np.full(n, 1e9)
@@ -337,6 +365,13 @@ def run_house_simulation(
     grid_export = np.zeros(n, dtype=float)
     backup_heat = np.zeros(n, dtype=float)
     fuse_clamped = np.zeros(n, dtype=bool)
+    # Per-asset quarter-hourly logs
+    q_heat_demand = np.zeros(n, dtype=float)
+    hp_th_arr = np.zeros(n, dtype=float)
+    hp_el_arr = np.zeros(n, dtype=float)
+    batt_charge_arr = np.zeros(n, dtype=float)
+    ev_charge_arr = np.zeros(n, dtype=float)
+    pv_curtail_arr = np.zeros(n, dtype=float)
 
     cur_t_air = assumptions.target_indoor_temp_c
     cur_t_mass = assumptions.target_indoor_temp_c - 0.2
@@ -397,14 +432,29 @@ def run_house_simulation(
 
         hp_el_kw = q_hp_th / cop_arr[t]
 
-        # EV charging decision
+        # EV charging decision (supports independent smart price/PV EV charging vs dumb charging)
         ev_charge_kw = 0.0
         if ev_kwh > 0.0 and ev_connected[t] and cur_ev_soc < 0.85:
-            if is_mpc:
-                if epex[t] <= p_low[t] or cur_ev_soc < 0.35:
-                    ev_charge_kw = min(ev_max_kw, (0.85 - cur_ev_soc) * ev_kwh / (DT_HOURS * 0.92))
+            max_need_kw = (0.85 - cur_ev_soc) * ev_kwh / (DT_HOURS * 0.92)
+            if smart_ev:
+                pv_surplus_ev = max(0.0, pv_gen[t] - base_load[t] - hp_el_kw)
+                if is_dynamic:
+                    if epex[t] <= p_low[t] or cur_ev_soc < 0.35:
+                        ev_charge_kw = min(ev_max_kw, max_need_kw)
+                    elif pv_surplus_ev > 0.4:
+                        ev_charge_kw = min(ev_max_kw, pv_surplus_ev, max_need_kw)
+                    elif (3.5 <= hours[t] < 7.5) and cur_ev_soc < 0.78:
+                        pre_dep_need = (0.80 - cur_ev_soc) * ev_kwh / (DT_HOURS * 0.92)
+                        ev_charge_kw = min(min(ev_max_kw, 5.5), pre_dep_need)
+                else:
+                    # Fixed / ToU: prioritize PV surplus or off-peak night/weekend hours
+                    is_offpeak = (hours[t] >= 21.0) or (hours[t] < 7.0) or (dayofweek[t] >= 5)
+                    if pv_surplus_ev > 0.4 and not is_offpeak and cur_ev_soc >= 0.35:
+                        ev_charge_kw = min(ev_max_kw, pv_surplus_ev, max_need_kw)
+                    elif is_offpeak or cur_ev_soc < 0.35:
+                        ev_charge_kw = min(min(ev_max_kw, 7.4), max_need_kw)
             else:
-                ev_charge_kw = min(min(ev_max_kw, 7.4), (0.85 - cur_ev_soc) * ev_kwh / (DT_HOURS * 0.92))
+                ev_charge_kw = min(min(ev_max_kw, 7.4), max_need_kw)
 
         # Battery dispatch decision
         net_before_batt = base_load[t] + hp_el_kw + ev_charge_kw - pv_gen[t]
@@ -435,11 +485,12 @@ def run_house_simulation(
             net_attempt = base_load[t] + hp_el_kw + ev_charge_kw + batt_kw - pv_gen[t]
 
         # Smart PV export curtailment when export credit is negative (avoid paying to feed in)
+        pv_curtail = 0.0
         if is_mpc and net_attempt < 0.0 and pv_gen[t] > 0.0:
             export_credit = (epex[t] / 1000.0) - tariff_config.feed_in_fee_eur_kwh
             if export_credit < 0.0:
-                curtail = min(pv_gen[t], -net_attempt)
-                net_attempt += curtail
+                pv_curtail = min(pv_gen[t], -net_attempt)
+                net_attempt += pv_curtail
 
         # Main 3x25A fuse enforcement (17.25 kW)
         clamped = False
@@ -454,9 +505,11 @@ def run_house_simulation(
                 cut = min(batt_kw, excess)
                 batt_kw -= cut
                 excess -= cut
-            net_attempt = min(fuse_kw, base_load[t] + hp_el_kw + ev_charge_kw + batt_kw - pv_gen[t])
+            net_attempt = min(fuse_kw, base_load[t] + hp_el_kw + ev_charge_kw + batt_kw - pv_gen[t] + pv_curtail)
         elif net_attempt < -fuse_kw:
             clamped = True
+            extra_curtail = min(max(0.0, pv_gen[t] - pv_curtail), -fuse_kw - net_attempt)
+            pv_curtail += extra_curtail
             net_attempt = -fuse_kw
 
         # Integrate 2R2C thermal state (semi-implicit stabilized step)
@@ -483,6 +536,12 @@ def run_house_simulation(
         grid_export[t] = max(0.0, -net_attempt)
         backup_heat[t] = q_backup_th
         fuse_clamped[t] = clamped
+        q_heat_demand[t] = q_need_th
+        hp_th_arr[t] = q_hp_th
+        hp_el_arr[t] = hp_el_kw
+        batt_charge_arr[t] = batt_kw
+        ev_charge_arr[t] = ev_charge_kw
+        pv_curtail_arr[t] = pv_curtail
 
     return pd.DataFrame(
         {
@@ -500,6 +559,13 @@ def run_house_simulation(
             "base_load_kw": np.round(base_load, 3),
             "backup_heat_kw": np.round(backup_heat, 3),
             "fuse_clamped": fuse_clamped,
+            "q_heat_demand_kw_th": np.round(q_heat_demand, 3),
+            "hp_th_kw": np.round(hp_th_arr, 3),
+            "hp_el_kw": np.round(hp_el_arr, 3),
+            "cop": np.round(cop_arr, 3),
+            "battery_charge_kw": np.round(batt_charge_arr, 3),
+            "ev_charge_kw": np.round(ev_charge_arr, 3),
+            "pv_curtail_kw": np.round(pv_curtail_arr, 3),
         }
     )
 
