@@ -10,3 +10,8 @@ build/
 data/*.csv
 data/*.json
 data/user_houses.json
+.agents/
+Archive.zip
+*.xlsx
+docs/references/
+
