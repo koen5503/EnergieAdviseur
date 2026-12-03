@@ -30,11 +30,13 @@ from src.analytics import (
     build_house_from_energy_use,
     build_house_from_specs,
     compute_load_duration_curve,
+    compute_market_fair_fixed_price_eur_kwh,
     compute_measure_attribution,
     delete_house_profile,
     estimate_capex_breakdown,
     estimate_capex_eur,
     estimate_consumer_gas_price_eur_m3,
+    estimate_public_ev_price_eur_kwh,
     estimate_upgrade_capex_eur,
     evaluate_battery_sizing_curve,
     evaluate_robustness,
@@ -1119,5 +1121,130 @@ def test_profile_store_save_load_active_delete_and_json_roundtrip(tmp_path: Path
     assert get_active_profile_name(store_file) is None
     assert list_profile_names(store_file) == ["Mijn Hoekwoning"]
     assert delete_house_profile("Bestaat Niet", store_path=store_file) is False
+
+
+def test_run_market_simulation_electrolyzer_defaults_and_override():
+    """run_market_simulation auto-applies get_nl_year_defaults(year)['electrolyzer_gw'] and supports overrides."""
+    from src.market_engine import get_nl_year_defaults
+
+    weather = generate_synthetic_weather_profile(year=2030, seed=42)
+    cfg = MARKET_PRESETS["2030"]
+    assert get_nl_year_defaults(2030)["electrolyzer_gw"] > 0.0
+
+    mkt_zero = run_market_simulation(cfg, weather, electrolyzer_gw=0.0)
+    mkt_default = run_market_simulation(cfg, weather)
+    mkt_large = run_market_simulation(cfg, weather, electrolyzer_gw=15.0, electrolyzer_wtp_eur_mwh=35.0)
+
+    # Default (3.5 GW electrolyzers) absorbs surplus and lifts low-price/negative hours vs 0 GW
+    neg_zero = int((mkt_zero["epex_actual_eur_mwh"] < 0.0).sum())
+    neg_def = int((mkt_default["epex_actual_eur_mwh"] < 0.0).sum())
+    neg_large = int((mkt_large["epex_actual_eur_mwh"] < 0.0).sum())
+    assert float(mkt_default["epex_actual_eur_mwh"].mean()) >= float(mkt_zero["epex_actual_eur_mwh"].mean())
+    assert neg_def <= neg_zero
+    assert neg_large <= neg_def
+    assert not np.allclose(
+        mkt_default["epex_actual_eur_mwh"].to_numpy(),
+        mkt_zero["epex_actual_eur_mwh"].to_numpy(),
+    )
+
+
+def test_public_ev_charging_reference_and_exact_waterfall_additivity():
+    """Switching ev_mode='public' -> 'add_ev_smart' yields strong savings vs ~EUR 0.48/kWh CPO tariff with 0 waterfall drift."""
+    weather = generate_synthetic_weather_profile(year=2030, seed=42)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    tariff = TariffConfig(tariff_type="dynamic", feed_in_fee_eur_kwh=0.01)
+    gas_price = estimate_consumer_gas_price_eur_m3(MARKET_PRESETS["2030"].ttf_gas_eur_mwh)
+
+    # Check realistic public AC charging tariff (~0.45-0.55 EUR/kWh incl. VAT)
+    pub_price = estimate_public_ev_price_eur_kwh(float(market["epex_actual_eur_mwh"].mean()), tariff, cpo_uplift_eur_kwh=0.17)
+    assert 0.40 <= pub_price <= 0.60
+
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"],
+        pv_kwp=0.0,
+        hp_choice="none",
+        battery_kwh=0.0,
+        ev_mode="public",
+        ems_strategy="rule_based",
+    )
+    upgrade = UpgradePackage(
+        add_insulation=True,
+        hp_upgrade="keep",
+        extra_pv_kwp=4.0,
+        extra_pv_orientation="east_west",
+        extra_battery_kwh=0.0,
+        ev_upgrade="add_ev_smart",
+        upgrade_ems_mpc=True,
+    )
+    assump = SimulationAssumptions(
+        dhw_gas_m3_year=280.0,
+        gas_fixed_charges_eur_year=310.0,
+        public_ev_cpo_uplift_eur_kwh=0.17,
+    )
+
+    rep_trias = compute_measure_attribution(
+        existing=existing,
+        upgrade=upgrade,
+        weather_df=weather,
+        market_df=market,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+        ordering_mode="trias",
+        assumptions=assump,
+    )
+    assert rep_trias.baseline_bill.public_ev_kwh > 2000.0
+    assert rep_trias.baseline_bill.public_ev_cost_eur > 800.0
+    assert rep_trias.candidate_bill.public_ev_kwh == 0.0
+    assert rep_trias.candidate_bill.public_ev_cost_eur == 0.0
+
+    ev_step = next(s for s in rep_trias.sequential_steps if s.measure_key == "ev_smart")
+    assert ev_step.capex_eur == pytest.approx(1400.0)
+    assert ev_step.annual_savings_eur > 400.0
+    assert ev_step.public_ev_cost_saved_eur > 800.0
+    assert "openbaar laden" in ev_step.physical_summary.lower()
+
+    # Exact waterfall additivity across orderings
+    sum_trias = sum(s.annual_savings_eur for s in rep_trias.sequential_steps)
+    assert abs(sum_trias - rep_trias.total_savings_eur) < 0.05
+
+    rep_pb = compute_measure_attribution(
+        existing=existing,
+        upgrade=upgrade,
+        weather_df=weather,
+        market_df=market,
+        tariff_config=tariff,
+        gas_price_eur_m3=gas_price,
+        ordering_mode="payback",
+        assumptions=assump,
+    )
+    assert abs(sum(s.annual_savings_eur for s in rep_pb.sequential_steps) - rep_pb.total_savings_eur) < 0.05
+    assert rep_pb.total_savings_eur == pytest.approx(rep_trias.total_savings_eur, abs=0.05)
+
+
+def test_market_fair_fixed_price_profile_factor_and_scaling():
+    """Profile-weighted fixed price has profile_factor > 1.0 and scales upward under gas/CO2 shock."""
+    from src.analytics.simulation_runner import _generate_base_load_and_ev_schedule
+
+    weather = generate_synthetic_weather_profile(year=2030, seed=42)
+    base_load, _, _ = _generate_base_load_and_ev_schedule(weather["timestamp"], has_ev=False, base_load_scale=1.0)
+
+    mkt_base = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    mkt_shock = run_market_simulation(
+        MARKET_PRESETS["2030"].model_copy(update={"ttf_gas_eur_mwh": 80.0, "co2_eur_ton": 150.0}),
+        weather,
+    )
+
+    fix_base, prof_base, factor_base = compute_market_fair_fixed_price_eur_kwh(
+        base_load, mkt_base["epex_actual_eur_mwh"], fixed_risk_markup_eur_kwh=0.02
+    )
+    fix_shock, prof_shock, factor_shock = compute_market_fair_fixed_price_eur_kwh(
+        base_load, mkt_shock["epex_actual_eur_mwh"], fixed_risk_markup_eur_kwh=0.02
+    )
+
+    assert factor_base > 1.0
+    assert factor_shock > 1.0
+    assert fix_base == pytest.approx(prof_base + 0.02, abs=1e-4)
+    assert fix_shock > fix_base + 0.02
+
 
 

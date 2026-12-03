@@ -36,6 +36,7 @@ from src.analytics.tariffs import (
     GAS_GCV_KWH_PER_M3,
     TariffCalculator,
     estimate_consumer_gas_price_eur_m3,
+    estimate_public_ev_price_eur_kwh,
 )
 from src.analytics.upgrade_model import (
     MEASURE_KEYS_TRIAS,
@@ -102,6 +103,7 @@ class MeasureAttribution:
     ev_avg_charge_price_eur_kwh: Optional[float] = None
     ev_cheap_or_pv_share_pct: float = 0.0
     ev_dumb_comparison_savings_eur: Optional[float] = None
+    public_ev_cost_saved_eur: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,36 @@ def _annuity_factor(lifetime_years: int, discount_rate: float) -> float:
     if discount_rate <= 0.0:
         return float(lifetime_years)
     return float((1.0 - (1.0 + discount_rate) ** (-lifetime_years)) / discount_rate)
+
+
+def _annual_public_ev_kwh(
+    sim_df: pd.DataFrame,
+    assumptions: SimulationAssumptions,
+) -> float:
+    """Computes public AC EV charging energy [kWh] matching the exact home-charging commute demand (incl. 92% charger eff)."""
+    if len(sim_df) == 0 or assumptions.ev_weekday_kwh <= 0.0:
+        return 0.0
+    ts = pd.to_datetime(sim_df["timestamp"])
+    dow = ts.dt.day_of_week.to_numpy()
+    depart_mask = (dow < 5) & (ts.dt.hour.to_numpy() == 7) & (ts.dt.minute.to_numpy() == 30)
+    n_weekdays = int(np.sum(depart_mask))
+    return float(n_weekdays * assumptions.ev_weekday_kwh / 0.92)
+
+
+def _evaluate_spec_bill(
+    calc: TariffCalculator,
+    sim_df: pd.DataFrame,
+    spec: ResolvedStepSpec,
+    assumptions: SimulationAssumptions,
+) -> AnnualBillBreakdown:
+    """Evaluates a step's annual bill including optional gas standing charges and public EV charging costs."""
+    pub_ev_kwh = _annual_public_ev_kwh(sim_df, assumptions) if spec.uses_public_ev else 0.0
+    return calc.evaluate(
+        sim_df,
+        keep_gas_connection=assumptions.keep_gas_connection,
+        public_ev_kwh=pub_ev_kwh,
+        public_ev_cpo_uplift_eur_kwh=assumptions.public_ev_cpo_uplift_eur_kwh,
+    )
 
 
 def _simulate_spec(
@@ -380,8 +412,9 @@ def _build_measure_attribution(
     ev_kwh, ev_avg_price, ev_cheap_pct = _compute_ev_metrics(after_sim, prices_after, tariff_config)
     ev_dumb_comp_savings: Optional[float] = None
     ev_dumb_price: Optional[float] = None
+    public_ev_cost_saved = round(max(0.0, before_bill.public_ev_cost_eur - after_bill.public_ev_cost_eur), 2)
 
-    if measure_key == "ev_smart" and existing.ev_mode == "none" and upgrade.ev_upgrade == "add_ev_smart":
+    if measure_key == "ev_smart" and existing.ev_mode in ("none", "public") and upgrade.ev_upgrade == "add_ev_smart":
         dumb_spec = ResolvedStepSpec(
             house_config=after_spec.house_config,
             sim_house_config=after_spec.sim_house_config,
@@ -390,9 +423,10 @@ def _build_measure_attribution(
             extra_pv_orientation=after_spec.extra_pv_orientation,
             ev_smart_charging=False,
             insulation_applied=after_spec.insulation_applied,
+            uses_public_ev=False,
         )
         dumb_sim = _simulate_spec(dumb_spec, weather_df, market_df, tariff_config, sim_assumptions)
-        dumb_bill = tariff_calc.evaluate(dumb_sim, keep_gas_connection=sim_assumptions.keep_gas_connection)
+        dumb_bill = _evaluate_spec_bill(tariff_calc, dumb_sim, dumb_spec, sim_assumptions)
         ev_dumb_comp_savings = round(dumb_bill.total_annual_bill_eur - after_bill.total_annual_bill_eur, 2)
         _, ev_dumb_price, _ = _compute_ev_metrics(dumb_sim, prices_after, tariff_config)
 
@@ -435,7 +469,24 @@ def _build_measure_attribution(
         )
     elif measure_key == "ev_smart":
         p_txt = f"€ {ev_avg_price:.2f}/kWh" if ev_avg_price is not None else "n.v.t."
-        if existing.ev_mode == "dumb":
+        if existing.ev_mode == "public":
+            mean_epex_b = float(before_sim["epex_actual_eur_mwh"].mean()) if len(before_sim) > 0 else 80.0
+            pub_p = estimate_public_ev_price_eur_kwh(
+                mean_epex_b,
+                tariff_config,
+                cpo_uplift_eur_kwh=sim_assumptions.public_ev_cpo_uplift_eur_kwh,
+            )
+            extra_smart = (
+                f"; € {ev_dumb_comp_savings:,.0f}/jr extra voordeel t.o.v. dom thuisladen"
+                if (upgrade.ev_upgrade == "add_ev_smart" and ev_dumb_comp_savings is not None)
+                else ""
+            )
+            summary = (
+                f"Vervangt {before_bill.public_ev_kwh:,.0f} kWh openbaar laden (€ {pub_p:.2f}/kWh, "
+                f"€ {before_bill.public_ev_cost_eur:,.0f}/jr) door thuisladen @ {p_txt} "
+                f"({ev_cheap_pct:.0f}% goedkoop/PV{extra_smart})."
+            )
+        elif existing.ev_mode == "dumb":
             _, before_ev_p, _ = _compute_ev_metrics(before_sim, tariff_calc.compute_price_series(before_sim), tariff_config)
             bp_txt = f"€ {before_ev_p:.2f}/kWh" if before_ev_p is not None else "n.v.t."
             summary = (
@@ -497,6 +548,7 @@ def _build_measure_attribution(
         ev_avg_charge_price_eur_kwh=ev_avg_price,
         ev_cheap_or_pv_share_pct=ev_cheap_pct,
         ev_dumb_comparison_savings_eur=ev_dumb_comp_savings,
+        public_ev_cost_saved_eur=public_ev_cost_saved,
     )
 
 
@@ -634,9 +686,7 @@ def run_measure_scenario_matrix(
         )
 
         base_sim = _simulate_spec(base_spec, weather_df, m_df, t_cfg, assumptions)
-        base_bill_eur = calc.evaluate(
-            base_sim, keep_gas_connection=assumptions.keep_gas_connection
-        ).total_annual_bill_eur
+        base_bill_eur = _evaluate_spec_bill(calc, base_sim, base_spec, assumptions).total_annual_bill_eur
 
         for k in all_keys:
             if k == TOTAL_PACKAGE_KEY and len(active_keys) == 0:
@@ -646,8 +696,8 @@ def run_measure_scenario_matrix(
                 cand_bill_eur = base_bill_eur - savings_records[only_k][sc_name]
             else:
                 cand_sim = _simulate_spec(specs_by_key[k], weather_df, m_df, t_cfg, assumptions)
-                cand_bill_eur = calc.evaluate(
-                    cand_sim, keep_gas_connection=assumptions.keep_gas_connection
+                cand_bill_eur = _evaluate_spec_bill(
+                    calc, cand_sim, specs_by_key[k], assumptions
                 ).total_annual_bill_eur
 
             sav = round(base_bill_eur - cand_bill_eur, 2)
@@ -741,7 +791,7 @@ def compute_measure_attribution(
 
     base_spec = build_step_spec(existing, upgrade, applied_keys=(), assumptions=assumptions)
     base_sim = _simulate_spec(base_spec, weather_df, market_df, tariff_config, assumptions)
-    base_bill = calc.evaluate(base_sim, keep_gas_connection=assumptions.keep_gas_connection)
+    base_bill = _evaluate_spec_bill(calc, base_sim, base_spec, assumptions)
 
     if not active_keys:
         return AttributionReport(
@@ -769,7 +819,7 @@ def compute_measure_attribution(
     for k in active_keys:
         spec_k = build_step_spec(existing, upgrade, applied_keys=(k,), assumptions=assumptions)
         sim_k = _simulate_spec(spec_k, weather_df, market_df, tariff_config, assumptions)
-        bill_k = calc.evaluate(sim_k, keep_gas_connection=assumptions.keep_gas_connection)
+        bill_k = _evaluate_spec_bill(calc, sim_k, spec_k, assumptions)
         standalone_sim_dfs[k] = sim_k
         standalone_bills[k] = bill_k
         standalone_by_key[k] = _build_measure_attribution(
@@ -829,7 +879,7 @@ def compute_measure_attribution(
         else:
             cur_spec = build_step_spec(existing, upgrade, applied_keys=applied_so_far, assumptions=assumptions)
             cur_sim = _simulate_spec(cur_spec, weather_df, market_df, tariff_config, assumptions)
-            cur_bill = calc.evaluate(cur_sim, keep_gas_connection=assumptions.keep_gas_connection)
+            cur_bill = _evaluate_spec_bill(calc, cur_sim, cur_spec, assumptions)
             step_attr = _build_measure_attribution(
                 measure_key=k,
                 existing=existing,

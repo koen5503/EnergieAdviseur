@@ -37,6 +37,7 @@ from src.analytics.attribution import (
     MeasureAttribution,
     MeasureScenarioMatrix,
     OrderingMode,
+    _annual_public_ev_kwh,
     compute_measure_attribution,
     run_measure_scenario_matrix,
 )
@@ -73,14 +74,19 @@ from src.analytics.simulation_runner import (
     HOUSE_ARCHETYPES,
     MARKET_PRESETS,
     SimulationAssumptions,
+    _generate_base_load_and_ev_schedule,
     apply_insulation_upgrade,
     run_house_simulation,
     run_market_simulation,
 )
 from src.analytics.tariffs import (
+    DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH,
     DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR,
+    DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
     TariffCalculator,
+    compute_market_fair_fixed_price_eur_kwh,
     estimate_consumer_gas_price_eur_m3,
+    estimate_public_ev_price_eur_kwh,
 )
 from src.analytics.upgrade_model import (
     ExistingHouseProfile,
@@ -91,6 +97,7 @@ from src.analytics.upgrade_model import (
     resolve_baseline_and_candidate,
 )
 from src.house_twin.physics import calculate_supply_temp_c
+from src.market_engine import get_nl_year_defaults
 from src.shared.contracts import DT_HOURS, HouseConfig, MarketScenarioConfig, TariffConfig
 from src.shared.weather_loader import generate_synthetic_weather_profile
 
@@ -140,6 +147,9 @@ ASSUMPTION_DEFAULTS: dict[str, float | int] = {
     "dhw_supply_temp_c": 52.0,
     "legionella_temp_c": 62.0,
     "legionella_cycles_per_week": 1,
+    # Public AC EV charging & Fair Fixed-Contract Risk Markup
+    "public_ev_cpo_uplift_eur_kwh": DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
+    "fixed_contract_risk_markup_eur_kwh": DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH,
 }
 
 PROFILE_DEFAULT_OPTION = "Standaard (niet opgeslagen)"
@@ -179,13 +189,48 @@ WIDGET_DEFAULTS: dict[str, Any] = {
     "up_ems_mpc": True,
     # Sidebar: tariff & market scenario
     "sb_tariff_type": "dynamic",
+    "sb_link_fixed_to_market": True,
     "sb_fixed_price": 0.14,
-    "sb_feed_in_fee": 0.05,
+    "sb_feed_in_fee": 0.01,
     "sb_capacity_tariff": 0.0,
     "sb_market_year": "2030",
     "sb_ttf_gas": float(MARKET_PRESETS["2030"].ttf_gas_eur_mwh),
     "sb_co2_price": float(MARKET_PRESETS["2030"].co2_eur_ton),
 }
+
+
+def _market_preset_state_for_year(yr_key: str) -> dict[str, float]:
+    """Returns official WP1 NL+DE market parameters (incl. electrolyzers) for a scenario year."""
+    preset = MARKET_PRESETS[yr_key]
+    nl_def = get_nl_year_defaults(preset.year)
+    el_gw = round(float(nl_def["electrolyzer_gw"]), 1)
+    el_wtp = 45.0 if preset.year >= 2045 else 30.0
+    return {
+        "mkt_nl_pv_gw": float(preset.nl_pv_gw),
+        "mkt_nl_wind_onshore_gw": float(
+            preset.nl_wind_onshore_gw if preset.nl_wind_onshore_gw is not None else nl_def["nl_wind_onshore_gw"]
+        ),
+        "mkt_nl_wind_offshore_gw": float(
+            preset.nl_wind_offshore_gw if preset.nl_wind_offshore_gw is not None else nl_def["nl_wind_offshore_gw"]
+        ),
+        "mkt_nl_nuclear_gw": float(preset.nl_nuclear_gw),
+        "mkt_grid_battery_gw": float(preset.grid_battery_gw),
+        "mkt_grid_battery_gwh": float(preset.grid_battery_gwh),
+        "mkt_electrolyzer_gw": el_gw,
+        "mkt_electrolyzer_wtp": el_wtp,
+        "mkt_de_pv_gw": float(preset.de_pv_gw if preset.de_pv_gw is not None else 190.0),
+        "mkt_de_wind_onshore_gw": float(
+            preset.de_wind_onshore_gw if preset.de_wind_onshore_gw is not None else 95.0
+        ),
+        "mkt_de_wind_offshore_gw": float(
+            preset.de_wind_offshore_gw if preset.de_wind_offshore_gw is not None else 20.0
+        ),
+        "mkt_de_new_gas_gw": float(preset.de_new_gas_gw),
+        "mkt_nl_de_ntc_gw": float(preset.nl_de_ntc_gw),
+        "mkt_share_financial_cfd": float(preset.share_financial_cfd),
+        "mkt_da_availability_factor": float(preset.da_availability_factor),
+    }
+
 
 _INT_PROFILE_KEYS = frozenset({"ex_c_area", "ex_c_gas", "ex_c_hp_el", "ex_c_area_e"})
 _FLOAT_PROFILE_KEYS = frozenset(
@@ -207,7 +252,9 @@ _FLOAT_PROFILE_KEYS = frozenset(
         "sb_co2_price",
     }
 )
-_BOOL_PROFILE_KEYS = frozenset({"ex_c_sub_dhw", "up_insulation", "keep_gas_connection", "up_ems_mpc"})
+_BOOL_PROFILE_KEYS = frozenset(
+    {"ex_c_sub_dhw", "up_insulation", "keep_gas_connection", "up_ems_mpc", "sb_link_fixed_to_market"}
+)
 _VALID_PROFILE_OPTIONS: dict[str, set[str]] = {
     "ex_input_mode": {"archetype", "custom_specs", "custom_energy"},
     "ex_archetype": set(HOUSE_ARCHETYPES.keys()),
@@ -215,7 +262,7 @@ _VALID_PROFILE_OPTIONS: dict[str, set[str]] = {
     "ex_c_period": set(BUILD_PERIOD_U_W_M2_K.keys()),
     "ex_hp_choice": {"none", "hybrid", "all_electric"},
     "ex_pv_orient": {"south", "east_west", "east", "west"},
-    "ex_ev_mode": {"none", "dumb", "smart"},
+    "ex_ev_mode": {"none", "public", "dumb", "smart"},
     "ex_ems_strategy": {"rule_based", "self_consumption", "cost_optimal_mpc"},
     "up_hp_upgrade": {"keep", "hybrid", "all_electric"},
     "up_extra_pv_orient": {"south", "east_west", "east", "west"},
@@ -250,6 +297,9 @@ def _apply_profile_values_to_state(values: Mapping[str, Any]) -> None:
 
     # Preserve loaded explicit HP capacities & avoid auto-overwriting ex_hp_choice on load
     st.session_state["_preserve_loaded_hp_kw"] = True
+    if "sb_market_year" in values and str(st.session_state.get("sb_market_year")) in MARKET_PRESETS:
+        for mk, mv in _market_preset_state_for_year(str(st.session_state["sb_market_year"])).items():
+            st.session_state[mk] = mv
     if "ex_c_hp_el" in values:
         try:
             st.session_state["_prev_ex_c_hp_el"] = int(round(float(values["ex_c_hp_el"])))
@@ -279,12 +329,34 @@ if not st.session_state.get("_profile_initialized", False):
         st.session_state.setdefault("prof_name_input", "Mijn woning")
     st.session_state["_profile_initialized"] = True
 
+# Initialize WP1 market parameters from the active scenario year preset (if not already set)
+_init_mkt_year = str(st.session_state.get("sb_market_year") or "2030")
+for _mk, _mv in _market_preset_state_for_year(_init_mkt_year).items():
+    if _mk not in st.session_state:
+        st.session_state[_mk] = _mv
 
-def _on_market_year_change() -> None:
-    yr_key = str(st.session_state.get("sb_market_year") or "2030")
+
+def _sync_market_state_to_year(yr_key: str) -> None:
     preset = MARKET_PRESETS[yr_key]
     st.session_state["sb_ttf_gas"] = float(preset.ttf_gas_eur_mwh)
     st.session_state["sb_co2_price"] = float(preset.co2_eur_ton)
+    for mk, mv in _market_preset_state_for_year(yr_key).items():
+        st.session_state[mk] = mv
+
+
+def _on_market_year_change() -> None:
+    yr_key = str(st.session_state.get("sb_market_year") or "2030")
+    _sync_market_state_to_year(yr_key)
+
+
+def _on_reset_market_preset() -> None:
+    yr_key = str(st.session_state.get("sb_market_year") or "2030")
+    _sync_market_state_to_year(yr_key)
+
+
+def _on_tariff_type_change() -> None:
+    t_type = str(st.session_state.get("sb_tariff_type") or "dynamic")
+    st.session_state["sb_feed_in_fee"] = 0.01 if t_type == "dynamic" else 0.07
 
 
 def _reset_assumptions() -> None:
@@ -416,6 +488,8 @@ sim_assumptions = SimulationAssumptions(
     legionella_cycles_per_week=int(st.session_state["legionella_cycles_per_week"]),
     gas_fixed_charges_eur_year=float(st.session_state["gas_fixed_charges_eur_year"]),
     keep_gas_connection=bool(st.session_state.get("keep_gas_connection", False)),
+    public_ev_cpo_uplift_eur_kwh=float(st.session_state["public_ev_cpo_uplift_eur_kwh"]),
+    fixed_contract_risk_markup_eur_kwh=float(st.session_state["fixed_contract_risk_markup_eur_kwh"]),
 )
 
 
@@ -428,10 +502,42 @@ def _cached_weather(year: int) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False, max_entries=32)
-def _cached_market(scenario_json: str, year: int) -> pd.DataFrame:
+def _cached_market(
+    scenario_json: str,
+    year: int,
+    electrolyzer_gw: float,
+    electrolyzer_wtp_eur_mwh: float,
+) -> pd.DataFrame:
     cfg = MarketScenarioConfig.model_validate_json(scenario_json)
     weather = _cached_weather(year)
-    return run_market_simulation(cfg, weather)
+    return run_market_simulation(
+        cfg,
+        weather,
+        electrolyzer_gw=electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh=electrolyzer_wtp_eur_mwh,
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _cached_fair_fixed_price(
+    scenario_json: str,
+    year: int,
+    electrolyzer_gw: float,
+    electrolyzer_wtp_eur_mwh: float,
+    risk_markup_eur_kwh: float,
+) -> tuple[float, float, float, float]:
+    """Returns `(fair_fixed_bare, profile_weighted_epex, profile_factor, mean_epex_mwh)`."""
+    weather = _cached_weather(year)
+    market = _cached_market(scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh)
+    base_load, _, _ = _generate_base_load_and_ev_schedule(weather["timestamp"], has_ev=False, base_load_scale=1.0)
+    epex = market["epex_actual_eur_mwh"].to_numpy(dtype=float)
+    fixed_bare, prof_weighted, prof_factor = compute_market_fair_fixed_price_eur_kwh(
+        base_load_kw=base_load,
+        epex_eur_mwh=epex,
+        fixed_risk_markup_eur_kwh=risk_markup_eur_kwh,
+    )
+    mean_epex_mwh = float(np.mean(epex)) if len(epex) > 0 else 80.0
+    return fixed_bare, prof_weighted, prof_factor, mean_epex_mwh
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -517,6 +623,8 @@ def _cached_attribution(
     tariff_json: str,
     gas_price_eur_m3: float,
     year: int,
+    electrolyzer_gw: float,
+    electrolyzer_wtp_eur_mwh: float,
     ordering_mode: OrderingMode,
     custom_order: tuple[str, ...],
     capex_assump: CapExAssumptions,
@@ -526,7 +634,7 @@ def _cached_attribution(
     ex = _deserialize_existing(existing_tok)
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather = _cached_weather(year)
-    market = _cached_market(scenario_json, year)
+    market = _cached_market(scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh)
 
     mat: Optional[MeasureScenarioMatrix] = None
     if ordering_mode == "robustness":
@@ -548,19 +656,107 @@ def _cached_attribution(
 
 
 @st.cache_data(show_spinner=False, max_entries=32)
+def _cached_contract_comparison(
+    existing_tok: tuple,
+    upgrade: UpgradePackage,
+    scenario_json: str,
+    base_tariff_json: str,
+    gas_price_eur_m3: float,
+    year: int,
+    electrolyzer_gw: float,
+    electrolyzer_wtp_eur_mwh: float,
+    fair_fixed_bare_eur_kwh: float,
+    sim_assump: SimulationAssumptions,
+) -> dict[str, dict[str, float]]:
+    """Compares the upgraded (candidate) dwelling under Dynamic (€0.01 feed-in) vs Market-Fair Fixed (€0.07 feed-in)."""
+    ex = _deserialize_existing(existing_tok)
+    base_t = TariffConfig.model_validate_json(base_tariff_json)
+    weather = _cached_weather(year)
+    market = _cached_market(scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh)
+
+    all_active = ("insulation", "heat_pump", "pv", "battery", "ev_smart", "ems_mpc")
+    cand_spec = build_step_spec(ex, upgrade, applied_keys=all_active, assumptions=sim_assump)
+
+    dyn_tariff = base_t.model_copy(
+        update={
+            "tariff_type": "dynamic",
+            "fixed_price_eur_kwh": None,
+            "feed_in_fee_eur_kwh": 0.01,
+        }
+    )
+    fixed_tariff = base_t.model_copy(
+        update={
+            "tariff_type": "fixed",
+            "fixed_price_eur_kwh": float(fair_fixed_bare_eur_kwh),
+            "feed_in_fee_eur_kwh": 0.07,
+        }
+    )
+
+    out: dict[str, dict[str, float]] = {}
+    for key, t_cfg in (("dynamic", dyn_tariff), ("fixed", fixed_tariff)):
+        sim_df = run_house_simulation(
+            house_config=cand_spec.sim_house_config,
+            weather_df=weather,
+            market_df=market,
+            tariff_config=t_cfg,
+            ems_strategy=cand_spec.ems_strategy,
+            assumptions=sim_assump,
+            extra_pv_kwp=cand_spec.extra_pv_kwp,
+            extra_pv_orientation=cand_spec.extra_pv_orientation,
+            ev_smart_charging=cand_spec.ev_smart_charging,
+        )
+        calc = TariffCalculator(
+            t_cfg,
+            gas_price_eur_m3=gas_price_eur_m3,
+            boiler_efficiency=sim_assump.boiler_efficiency,
+            gas_fixed_charges_eur_year=sim_assump.gas_fixed_charges_eur_year,
+        )
+        pub_kwh = _annual_public_ev_kwh(sim_df, sim_assump) if cand_spec.uses_public_ev else 0.0
+        bill = calc.evaluate(
+            sim_df,
+            keep_gas_connection=sim_assump.keep_gas_connection,
+            public_ev_kwh=pub_kwh,
+            public_ev_cpo_uplift_eur_kwh=sim_assump.public_ev_cpo_uplift_eur_kwh,
+        )
+        avg_imp_price = (
+            bill.gross_import_cost_eur / bill.total_import_kwh if bill.total_import_kwh > 1e-6 else 0.0
+        )
+        out[key] = {
+            "total_annual_bill_eur": bill.total_annual_bill_eur,
+            "gross_import_cost_eur": bill.gross_import_cost_eur,
+            "net_export_revenue_eur": bill.net_export_revenue_eur,
+            "feed_in_penalty_eur": bill.feed_in_penalty_eur,
+            "total_import_kwh": bill.total_import_kwh,
+            "total_export_kwh": bill.total_export_kwh,
+            "avg_import_price_eur_kwh": round(avg_imp_price, 3),
+            "gas_and_fixed_eur": round(
+                bill.fixed_standing_charges_eur
+                + bill.capacity_tariff_eur
+                + bill.gas_cost_eur
+                + bill.gas_fixed_cost_eur
+                + bill.public_ev_cost_eur,
+                2,
+            ),
+        }
+    return out
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
 def _cached_battery_sizing(
     existing_tok: tuple,
     upgrade: UpgradePackage,
     scenario_json: str,
     tariff_json: str,
     year: int,
+    electrolyzer_gw: float,
+    electrolyzer_wtp_eur_mwh: float,
     capex_assump: CapExAssumptions,
     sim_assump: SimulationAssumptions,
 ):
     ex = _deserialize_existing(existing_tok)
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather = _cached_weather(year)
-    market = _cached_market(scenario_json, year)
+    market = _cached_market(scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh)
 
     # Zero-battery reference of the upgraded dwelling (retaining all non-battery upgrades)
     cand_spec = build_step_spec(
@@ -598,13 +794,15 @@ def _cached_pv_orientation_comparison(
     tariff_json: str,
     gas_price_eur_m3: float,
     year: int,
+    electrolyzer_gw: float,
+    electrolyzer_wtp_eur_mwh: float,
     sim_assump: SimulationAssumptions,
 ) -> dict[str, dict]:
     """Compares adding `compare_extra_kwp` across all 4 orientations (South, East-West, East, West)."""
     ex = _deserialize_existing(existing_tok)
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather = _cached_weather(year)
-    market = _cached_market(scenario_json, year)
+    market = _cached_market(scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh)
     calc = TariffCalculator(
         tariff_cfg,
         gas_price_eur_m3=gas_price_eur_m3,
@@ -693,13 +891,15 @@ def _cached_pv_orientation_comparison(
 def _cached_neighborhood(
     scenario_json: str,
     year: int,
+    electrolyzer_gw: float,
+    electrolyzer_wtp_eur_mwh: float,
     ev_adoption: float,
     hp_adoption: float,
     battery_adoption: float,
     pv_adoption: float,
 ):
     weather = _cached_weather(year)
-    market = _cached_market(scenario_json, year)
+    market = _cached_market(scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh)
     return simulate_neighborhood_regimes(
         weather_df=weather,
         market_df=market,
@@ -723,12 +923,67 @@ st.caption(
     "nieuwe verbeteringen, additieve maatregel-waterval, fysieke onderbouwing en 250 kVA wijktrafo-impact."
 )
 
+def _build_live_scenario_config(
+    yr_key: str,
+    ttf_val: float,
+    co2_val: float,
+) -> tuple[MarketScenarioConfig, float, float]:
+    """Builds the active MarketScenarioConfig + (electrolyzer_gw, electrolyzer_wtp) from session_state."""
+    base_m = MARKET_PRESETS[yr_key]
+    nl_on = float(st.session_state["mkt_nl_wind_onshore_gw"])
+    nl_off = float(st.session_state["mkt_nl_wind_offshore_gw"])
+    de_on = float(st.session_state["mkt_de_wind_onshore_gw"])
+    de_off = float(st.session_state["mkt_de_wind_offshore_gw"])
+    cfg = base_m.model_copy(
+        update={
+            "nl_pv_gw": float(st.session_state["mkt_nl_pv_gw"]),
+            "nl_wind_gw": round(nl_on + nl_off, 2),
+            "nl_wind_onshore_gw": nl_on,
+            "nl_wind_offshore_gw": nl_off,
+            "nl_nuclear_gw": float(st.session_state["mkt_nl_nuclear_gw"]),
+            "grid_battery_gw": float(st.session_state["mkt_grid_battery_gw"]),
+            "grid_battery_gwh": float(st.session_state["mkt_grid_battery_gwh"]),
+            "de_pv_gw": float(st.session_state["mkt_de_pv_gw"]),
+            "de_wind_gw": round(de_on + de_off, 2),
+            "de_wind_onshore_gw": de_on,
+            "de_wind_offshore_gw": de_off,
+            "de_new_gas_gw": float(st.session_state["mkt_de_new_gas_gw"]),
+            "nl_de_ntc_gw": float(st.session_state["mkt_nl_de_ntc_gw"]),
+            "share_financial_cfd": float(st.session_state["mkt_share_financial_cfd"]),
+            "da_availability_factor": float(st.session_state["mkt_da_availability_factor"]),
+            "ttf_gas_eur_mwh": float(ttf_val),
+            "co2_eur_ton": float(co2_val),
+        }
+    )
+    return (
+        cfg,
+        float(st.session_state["mkt_electrolyzer_gw"]),
+        float(st.session_state["mkt_electrolyzer_wtp"]),
+    )
+
+
+# Pre-compute market-fair fixed price from active market state so Sidebar Section 1 reflects it immediately
+_pre_yr_key = str(st.session_state.get("sb_market_year") or "2030")
+_pre_scenario_cfg, _pre_el_gw, _pre_el_wtp = _build_live_scenario_config(
+    _pre_yr_key,
+    float(st.session_state["sb_ttf_gas"]),
+    float(st.session_state["sb_co2_price"]),
+)
+fair_fixed_bare, profile_weighted_epex, profile_factor, mean_epex_mwh = _cached_fair_fixed_price(
+    _pre_scenario_cfg.model_dump_json(),
+    _pre_scenario_cfg.year,
+    _pre_el_gw,
+    _pre_el_wtp,
+    sim_assumptions.fixed_contract_risk_markup_eur_kwh,
+)
+
 with st.sidebar:
     st.header("1. Contract & Post-2027 Tarief")
     tariff_type = st.selectbox(
         "Contractvorm (geen saldering)",
         options=["dynamic", "fixed", "time_of_use"],
         key="sb_tariff_type",
+        on_change=_on_tariff_type_change,
         format_func=lambda x: {
             "dynamic": "Dynamisch (EPEX-kwartierprijs)",
             "fixed": "Vast contract",
@@ -737,12 +992,30 @@ with st.sidebar:
     )
     fixed_price_input = float(st.session_state.get("sb_fixed_price", WIDGET_DEFAULTS["sb_fixed_price"]))
     if tariff_type in ("fixed", "time_of_use"):
-        st.session_state.setdefault("sb_fixed_price", float(WIDGET_DEFAULTS["sb_fixed_price"]))
-        fixed_price_input = st.slider(
-            "Kale leveringsprijs [€/kWh]", 0.08, 0.30, step=0.01, key="sb_fixed_price"
+        st.session_state.setdefault("sb_link_fixed_to_market", True)
+        link_fixed = st.checkbox(
+            "Koppel kale vaste prijs aan marktscenario (profielgewogen EPEX + risico-opslag)",
+            key="sb_link_fixed_to_market",
         )
+        if link_fixed:
+            fixed_price_input = float(fair_fixed_bare)
+            st.caption(
+                f"Profielgewogen EPEX **€ {profile_weighted_epex:.3f}/kWh** "
+                f"(profielfactor **{profile_factor:.2f}×**) + € {sim_assumptions.fixed_contract_risk_markup_eur_kwh:.3f} "
+                f"risico-opslag = **€ {fair_fixed_bare:.3f}/kWh** kaal."
+            )
+        else:
+            st.session_state.setdefault("sb_fixed_price", float(WIDGET_DEFAULTS["sb_fixed_price"]))
+            fixed_price_input = st.slider(
+                "Kale leveringsprijs [€/kWh]", 0.05, 0.35, step=0.01, key="sb_fixed_price"
+            )
     feed_in_fee = st.slider(
-        "Terugleverkosten [€/kWh]", 0.00, 0.12, step=0.01, key="sb_feed_in_fee"
+        "Terugleverkosten [€/kWh]",
+        0.00,
+        0.12,
+        step=0.01,
+        key="sb_feed_in_fee",
+        help="Contractspecifieke standaard: € 0,01/kWh bij Dynamisch vs. € 0,07/kWh bij Vast/Variabel (handmatig aanpasbaar).",
     )
     capacity_tariff = st.slider(
         "kW-capaciteitstarief [€/kW_piek/mnd]", 0.0, 8.0, step=0.5, key="sb_capacity_tariff"
@@ -758,7 +1031,6 @@ with st.sidebar:
         on_change=_on_market_year_change,
     )
     preset_key_str = str(preset_key or "2030")
-    base_market = MARKET_PRESETS[preset_key_str]
 
     ttf_gas = st.slider(
         "TTF Gasprijs [€/MWh]",
@@ -775,9 +1047,24 @@ with st.sidebar:
         key="sb_co2_price",
     )
 
-    scenario_config = base_market.model_copy(
-        update={"ttf_gas_eur_mwh": float(ttf_gas), "co2_eur_ton": float(co2_price)}
+    scenario_config, active_electrolyzer_gw, active_electrolyzer_wtp = _build_live_scenario_config(
+        preset_key_str, float(ttf_gas), float(co2_price)
     )
+    if (
+        scenario_config != _pre_scenario_cfg
+        or active_electrolyzer_gw != _pre_el_gw
+        or active_electrolyzer_wtp != _pre_el_wtp
+    ):
+        fair_fixed_bare, profile_weighted_epex, profile_factor, mean_epex_mwh = _cached_fair_fixed_price(
+            scenario_config.model_dump_json(),
+            scenario_config.year,
+            active_electrolyzer_gw,
+            active_electrolyzer_wtp,
+            sim_assumptions.fixed_contract_risk_markup_eur_kwh,
+        )
+        if tariff_type in ("fixed", "time_of_use") and bool(st.session_state.get("sb_link_fixed_to_market", True)):
+            fixed_price_input = float(fair_fixed_bare)
+
     tariff_config = TariffConfig(
         tariff_type=tariff_type,  # type: ignore[arg-type]
         energy_tax_eur_kwh=float(st.session_state["energy_tax_eur_kwh"]),
@@ -797,7 +1084,8 @@ with st.sidebar:
     )
     st.caption(
         f"**NL {scenario_config.year}:** {scenario_config.nl_pv_gw:.0f} GW PV · "
-        f"{scenario_config.nl_wind_gw:.0f} GW wind · {scenario_config.grid_battery_gwh:.0f} GWh BESS · "
+        f"{scenario_config.nl_wind_gw:.1f} GW wind · {scenario_config.nl_nuclear_gw:.1f} GW kern · "
+        f"{scenario_config.grid_battery_gwh:.0f} GWh BESS · **{active_electrolyzer_gw:.1f} GW elektrolysers** · "
         f"Gasprijs **€ {gas_price_m3:.2f}/m³**."
     )
 
@@ -1095,13 +1383,18 @@ with st.expander(
             ex_batt_kwh = st.slider("Huidige thuisbatterij [kWh]", 0.0, 30.0, step=2.5, key="ex_batt_kwh")
 
             # Existing EV & EMS
-            ev_col1, ev_col2 = st.columns([1.3, 1.0], vertical_alignment="bottom")
+            ev_col1, ev_col2 = st.columns([1.45, 1.0], vertical_alignment="bottom")
             ex_ev_mode = ev_col1.segmented_control(
                 "Huidige EV",
-                options=["none", "dumb", "smart"],
+                options=["none", "public", "dumb", "smart"],
                 required=True,
                 key="ex_ev_mode",
-                format_func=lambda x: {"none": "Geen", "dumb": "EV dom", "smart": "EV slim"}[x],
+                format_func=lambda x: {
+                    "none": "Geen",
+                    "public": "Openbaar",
+                    "dumb": "Thuis dom",
+                    "smart": "Thuis slim",
+                }[x],
             )
             ex_ems_strategy = ev_col2.selectbox(
                 "Huidige EMS-sturing",
@@ -1236,29 +1529,42 @@ with st.expander(
             if existing_profile.ev_mode == "none":
                 ev_opts = ["keep", "add_ev_smart", "add_ev_dumb"]
                 ev_default = "keep"
+                ev_labels = {
+                    "keep": "Behouden",
+                    "add_ev_smart": "EV + slimme lader",
+                    "add_ev_dumb": "EV + dom laden",
+                }
+            elif existing_profile.ev_mode == "public":
+                ev_opts = ["keep", "add_ev_dumb", "add_ev_smart"]
+                ev_default = "add_ev_smart"
+                ev_labels = {
+                    "keep": "Behouden (openbaar)",
+                    "add_ev_dumb": "Eigen laadpaal (dom)",
+                    "add_ev_smart": "Eigen slimme laadpaal",
+                }
             elif existing_profile.ev_mode == "dumb":
                 ev_opts = ["keep", "upgrade_to_smart"]
                 ev_default = "upgrade_to_smart"
+                ev_labels = {
+                    "keep": "Behouden",
+                    "upgrade_to_smart": "Bestaande EV slim maken",
+                }
             else:
                 ev_opts = ["keep"]
                 ev_default = "keep"
+                ev_labels = {"keep": "Behouden"}
 
             if st.session_state.get("up_ev_upgrade") not in ev_opts:
                 st.session_state["up_ev_upgrade"] = ev_default
 
-            uev1, uev2 = st.columns([1.4, 1.0], vertical_alignment="bottom")
+            uev1, uev2 = st.columns([1.5, 1.0], vertical_alignment="bottom")
             if len(ev_opts) > 1:
                 up_ev_upgrade = uev1.segmented_control(
                     "EV / Slim laden upgrade",
                     options=ev_opts,
                     required=True,
                     key="up_ev_upgrade",
-                    format_func=lambda x: {
-                        "keep": "Behouden",
-                        "add_ev_smart": "EV + slimme lader",
-                        "add_ev_dumb": "EV + dom laden",
-                        "upgrade_to_smart": "Bestaande EV slim maken",
-                    }[x],
+                    format_func=lambda x: ev_labels[x],
                 )
             else:
                 up_ev_upgrade = "keep"
@@ -1302,10 +1608,12 @@ def _fmt_hp(cfg: HouseConfig) -> str:
     return f"{'All-Electric' if cfg.hp_type == 'all_electric' else 'Hybride'} WP ({cfg.hp_max_th_kw:.1f} kW_th · max {cfg.supply_temp_c:.0f} °C)"
 
 
-def _fmt_ev(has_ev: bool, smart: bool) -> str:
+def _fmt_ev(has_ev: bool, smart: bool, uses_public: bool = False) -> str:
+    if uses_public:
+        return "EV openbaar laden"
     if not has_ev:
         return "Geen EV"
-    return "EV slim laden" if smart else "EV dom laden"
+    return "EV thuis slim" if smart else "EV thuis dom"
 
 
 base_spec_summary = build_step_spec(existing_profile, upgrade_package, (), assumptions=sim_assumptions)
@@ -1318,7 +1626,7 @@ with sb1:
         st.caption(
             f"Schil `R_th = {baseline_cfg.r_th_k_kw:.2f}` · {_fmt_hp(baseline_cfg)} · "
             f"PV `{baseline_cfg.pv_kwp:.1f} kWp` · Batterij `{baseline_cfg.battery_kwh:.1f} kWh` · "
-            f"{_fmt_ev(baseline_cfg.ev_battery_kwh > 0, base_spec_summary.ev_smart_charging)} · EMS `{baseline_ems}`"
+            f"{_fmt_ev(baseline_cfg.ev_battery_kwh > 0, base_spec_summary.ev_smart_charging, base_spec_summary.uses_public_ev)} · EMS `{baseline_ems}`"
         )
 with sb2:
     with st.container(border=True, height="stretch"):
@@ -1341,7 +1649,7 @@ with sb3:
         st.caption(
             f"Schil `R_th = {candidate_cfg.r_th_k_kw:.2f}` · {_fmt_hp(candidate_cfg)} · "
             f"PV {pv_split_txt} · Batterij `{candidate_cfg.battery_kwh:.1f} kWh` · "
-            f"{_fmt_ev(candidate_cfg.ev_battery_kwh > 0, cand_spec_summary.ev_smart_charging)} · EMS `{candidate_ems}`"
+            f"{_fmt_ev(candidate_cfg.ev_battery_kwh > 0, cand_spec_summary.ev_smart_charging, cand_spec_summary.uses_public_ev)} · EMS `{candidate_ems}`"
         )
 
 
@@ -1376,6 +1684,8 @@ with st.spinner("Kwartiersimulatie en maatregel-waterval doorrekenen (35.040 kwa
         tariff_json=tariff_json,
         gas_price_eur_m3=gas_price_m3,
         year=scenario_config.year,
+        electrolyzer_gw=active_electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh=active_electrolyzer_wtp,
         ordering_mode=_saved_order_mode,
         custom_order=_saved_custom_order,
         capex_assump=capex_assumptions,
@@ -1762,6 +2072,10 @@ if tab_overview.open:
                     cand_bill.gas_fixed_cost_eur,
                     -cand_bill.export_commodity_revenue_eur,
                 ]
+                if base_bill.public_ev_cost_eur > 0.5 or cand_bill.public_ev_cost_eur > 0.5:
+                    comp_labels.insert(-1, "Openbaar EV")
+                    base_vals.insert(-1, base_bill.public_ev_cost_eur)
+                    cand_vals.insert(-1, cand_bill.public_ev_cost_eur)
                 fig_bill = go.Figure()
                 fig_bill.add_trace(
                     go.Bar(x=comp_labels, y=base_vals, name="Bestaand (€/jr)", marker_color="#9aa0a6")
@@ -1828,18 +2142,106 @@ if tab_overview.open:
                     "Nieuw [€/jr]": round(cand_bill.gas_fixed_cost_eur, 2),
                     "Verschil [€/jr]": round(cand_bill.gas_fixed_cost_eur - base_bill.gas_fixed_cost_eur, 2),
                 },
+            ]
+            if base_bill.public_ev_cost_eur > 0.5 or cand_bill.public_ev_cost_eur > 0.5:
+                bill_table_rows.append(
+                    {
+                        "Rekeningcomponent": f"Openbaar EV laden ({base_bill.public_ev_kwh:,.0f} → {cand_bill.public_ev_kwh:,.0f} kWh)",
+                        "Bestaand [€/jr]": round(base_bill.public_ev_cost_eur, 2),
+                        "Nieuw [€/jr]": round(cand_bill.public_ev_cost_eur, 2),
+                        "Verschil [€/jr]": round(cand_bill.public_ev_cost_eur - base_bill.public_ev_cost_eur, 2),
+                    }
+                )
+            bill_table_rows.append(
                 {
                     "Rekeningcomponent": "Totaal jaarrekening",
                     "Bestaand [€/jr]": round(base_bill.total_annual_bill_eur, 2),
                     "Nieuw [€/jr]": round(cand_bill.total_annual_bill_eur, 2),
                     "Verschil [€/jr]": round(cand_bill.total_annual_bill_eur - base_bill.total_annual_bill_eur, 2),
-                },
-            ]
+                }
+            )
             st.dataframe(
                 pd.DataFrame(bill_table_rows),
                 width="stretch",
                 hide_index=True,
                 alt="Vergelijkingstabel jaarrekeningcomponenten inclusief gasvastrecht tussen bestaand en nieuw",
+            )
+
+        # ---- Fair Contract Comparison Card: Dynamic vs Market-Fair Fixed for New Dwelling ----
+        with st.container(border=True):
+            st.markdown("#### ⚖️ Contractvergelijking voor uw nieuwe woning: Dynamisch vs. Marktconform Vast")
+            st.caption(
+                f"Vergelijkt uw **nieuwe woning** op een **Dynamisch contract** (EPEX + € 0,01/kWh terugleverkosten) "
+                f"met een **Marktconform Vast contract** (profielgewogen EPEX € {profile_weighted_epex:.3f}/kWh "
+                f"[profielfactor {profile_factor:.2f}×] + € {sim_assumptions.fixed_contract_risk_markup_eur_kwh:.3f} "
+                f"risico-opslag = **€ {fair_fixed_bare:.3f}/kWh kaal** + € 0,07/kWh terugleverkosten)."
+            )
+            cc_res = _cached_contract_comparison(
+                existing_tok=existing_tok,
+                upgrade=upgrade_package,
+                scenario_json=scenario_json,
+                base_tariff_json=tariff_json,
+                gas_price_eur_m3=gas_price_m3,
+                year=scenario_config.year,
+                electrolyzer_gw=active_electrolyzer_gw,
+                electrolyzer_wtp_eur_mwh=active_electrolyzer_wtp,
+                fair_fixed_bare_eur_kwh=fair_fixed_bare,
+                sim_assump=sim_assumptions,
+            )
+            c_dyn = cc_res["dynamic"]
+            c_fix = cc_res["fixed"]
+            dyn_adv = round(c_fix["total_annual_bill_eur"] - c_dyn["total_annual_bill_eur"], 2)
+            cc1, cc2, cc3 = st.columns(3)
+            cc1.metric(
+                "Dynamisch (EPEX · € 0,01 teruglev.)",
+                f"€ {c_dyn['total_annual_bill_eur']:,.0f} /jr",
+                delta=f"Gem. stroom € {c_dyn['avg_import_price_eur_kwh']:.3f}/kWh",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            cc2.metric(
+                f"Marktconform Vast (€ {fair_fixed_bare:.3f} kaal · € 0,07 teruglev.)",
+                f"€ {c_fix['total_annual_bill_eur']:,.0f} /jr",
+                delta=f"Gem. stroom € {c_fix['avg_import_price_eur_kwh']:.3f}/kWh",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            cc3.metric(
+                "Voordeel Dynamisch t.o.v. Vast",
+                f"€ {dyn_adv:+,.0f} /jr",
+                delta="Dynamisch goedkoper" if dyn_adv >= 0 else "Vast goedkoper",
+                border=True,
+                height="stretch",
+            )
+            cc_df = pd.DataFrame(
+                [
+                    {
+                        "Contract (nieuwe woning)": "Dynamisch (EPEX, € 0,01 teruglev.)",
+                        "Jaarrekening [€/jr]": c_dyn["total_annual_bill_eur"],
+                        "Gem. importprijs [€/kWh]": c_dyn["avg_import_price_eur_kwh"],
+                        "Bruto stroomimport [€/jr]": c_dyn["gross_import_cost_eur"],
+                        "Netto export-opbr. [€/jr]": c_dyn["net_export_revenue_eur"],
+                        "Terugleverkosten [€/jr]": c_dyn["feed_in_penalty_eur"],
+                        "Gas, vastrecht & overig [€/jr]": c_dyn["gas_and_fixed_eur"],
+                    },
+                    {
+                        "Contract (nieuwe woning)": f"Marktconform Vast (€ {fair_fixed_bare:.3f} kaal, € 0,07 teruglev.)",
+                        "Jaarrekening [€/jr]": c_fix["total_annual_bill_eur"],
+                        "Gem. importprijs [€/kWh]": c_fix["avg_import_price_eur_kwh"],
+                        "Bruto stroomimport [€/jr]": c_fix["gross_import_cost_eur"],
+                        "Netto export-opbr. [€/jr]": c_fix["net_export_revenue_eur"],
+                        "Terugleverkosten [€/jr]": c_fix["feed_in_penalty_eur"],
+                        "Gas, vastrecht & overig [€/jr]": c_fix["gas_and_fixed_eur"],
+                    },
+                ]
+            )
+            st.dataframe(
+                cc_df,
+                width="stretch",
+                hide_index=True,
+                alt="Vergelijking jaarrekening nieuwe woning tussen Dynamisch en Marktconform Vast contract",
             )
 
         with st.expander("Hoe worden de 5 MCA-scores (0–10) exact berekend?", expanded=False):
@@ -2476,7 +2878,15 @@ if tab_sizing.open:
             st.markdown(f"#### Incrementele thuisbatterij-knikpuntcurve *({base_b_txt})*")
             with st.spinner("Batterij-knikpuntcurve berekenen..."):
                 sizing_res = _cached_battery_sizing(
-                    existing_tok, upgrade_package, scenario_json, tariff_json, scenario_config.year, capex_assumptions, sim_assumptions
+                    existing_tok,
+                    upgrade_package,
+                    scenario_json,
+                    tariff_json,
+                    scenario_config.year,
+                    active_electrolyzer_gw,
+                    active_electrolyzer_wtp,
+                    capex_assumptions,
+                    sim_assumptions,
                 )
             sizing_df = sizing_res.to_dataframe()
             sizing_df["total_battery_kwh"] = existing_profile.battery_kwh + sizing_df["battery_kwh"]
@@ -2564,7 +2974,16 @@ if tab_sizing.open:
             st.markdown(f"#### Directe PV-oriëntatievergelijking: +{compare_kwp:.1f} kWp Zuid vs. Oost-West vs. Oost vs. West")
             with st.spinner("Alle 4 PV-oriëntaties (Zuid, Oost-West, Oost, West) doorrekenen..."):
                 pv_comp = _cached_pv_orientation_comparison(
-                    existing_tok, upgrade_package, compare_kwp, scenario_json, tariff_json, gas_price_m3, scenario_config.year, sim_assumptions
+                    existing_tok,
+                    upgrade_package,
+                    compare_kwp,
+                    scenario_json,
+                    tariff_json,
+                    gas_price_m3,
+                    scenario_config.year,
+                    active_electrolyzer_gw,
+                    active_electrolyzer_wtp,
+                    sim_assumptions,
                 )
             orient_meta = [
                 ("south", "Zuid", "#f39c12", "solid"),
@@ -2729,7 +3148,14 @@ if tab_trafo.open:
 
         with st.spinner("50-woningen wijktransformator simuleren..."):
             regimes = _cached_neighborhood(
-                scenario_json, scenario_config.year, ev_adopt, hp_adopt, batt_adopt, pv_adopt
+                scenario_json,
+                scenario_config.year,
+                active_electrolyzer_gw,
+                active_electrolyzer_wtp,
+                ev_adopt,
+                hp_adopt,
+                batt_adopt,
+                pv_adopt,
             )
 
         summary_rows = []
@@ -2888,11 +3314,74 @@ if tab_assumptions.open:
             t7.number_input("CV-ketel rendement [%]", 65.0, 100.0, step=1.0, key="boiler_efficiency_pct")
             t8.number_input("Energiebelasting gas [€/m³]", 0.0, 1.50, step=0.02, format="%.2f", key="gas_energy_tax_eur_m3")
             t9.number_input("Leveringsopslag gas [€/m³]", 0.0, 0.50, step=0.02, format="%.2f", key="gas_supplier_markup_eur_m3")
+
+            t10, t11, _ = st.columns(3)
+            t10.slider(
+                "Risico-opslag vast contract [€/kWh]",
+                0.00,
+                0.08,
+                step=0.005,
+                format="%.3f",
+                key="fixed_contract_risk_markup_eur_kwh",
+                help="Leveranciersopslag bovenop de profielgewogen EPEX-prijs voor een marktconform vast contract.",
+            )
+            t11.slider(
+                "CPO-uplift openbaar laden [€/kWh excl. btw]",
+                0.05,
+                0.35,
+                step=0.01,
+                format="%.2f",
+                key="public_ev_cpo_uplift_eur_kwh",
+                help="Exploitatie-, net- en marge-opslag van de laadpaalexploitant (CPO) excl. btw (2025 NL ANWB-gemiddelde ≈ € 0,17 excl. btw → ~€ 0,48/kWh all-in).",
+            )
+            pub_ev_all_in = estimate_public_ev_price_eur_kwh(
+                mean_epex_mwh,
+                tariff_config,
+                cpo_uplift_eur_kwh=float(st.session_state["public_ev_cpo_uplift_eur_kwh"]),
+            )
             st.caption(
                 f"Afgeleide consumentengasprijs bij TTF € {scenario_config.ttf_gas_eur_mwh:.0f}/MWh: "
                 f"**€ {gas_price_m3:.2f}/m³** (incl. {st.session_state['vat_rate_pct']:.0f}% btw) · "
-                f"Gasvastrecht: **€ {st.session_state['gas_fixed_charges_eur_year']:,.0f}/jr** (vervalt bij gasloze All-Electric)."
+                f"Gasvastrecht: **€ {st.session_state['gas_fixed_charges_eur_year']:,.0f}/jr** · "
+                f"Openbaar EV-laadtarief: **€ {pub_ev_all_in:.2f}/kWh incl. btw** · "
+                f"Marktconform vast kaal: **€ {fair_fixed_bare:.3f}/kWh**."
             )
+
+        with st.container(border=True):
+            mh_l, mh_r = st.columns([3.5, 1.3], vertical_alignment="bottom")
+            mh_l.markdown(f"#### ⚡ WP1 Marktmodel-parameters (NL & DE) — Actief jaar `{scenario_config.year}`")
+            mh_r.button(
+                "↺ Herstel naar jaar-preset",
+                on_click=_on_reset_market_preset,
+                width="stretch",
+                key="btn_reset_market_preset",
+            )
+            st.caption(
+                "Pas hieronder direct het nationale aanbod, opslag, elektrolysers en NL–DE interconnectie van de WP1 MarketEngine aan. "
+                "Bij het kiezen van een ander scenario-jaar in de zijbalk worden alle waarden automatisch naar de officiële jaar-preset gezet."
+            )
+            m1, m2, m3, m4 = st.columns(4)
+            m1.slider("NL Zon-PV [GW]", 5.0, 200.0, step=1.0, key="mkt_nl_pv_gw")
+            m2.slider("NL Wind land [GW]", 2.0, 25.0, step=0.5, key="mkt_nl_wind_onshore_gw")
+            m3.slider("NL Wind zee [GW]", 0.0, 90.0, step=0.5, key="mkt_nl_wind_offshore_gw")
+            m4.slider("NL Kernenergie [GW]", 0.0, 12.0, step=0.5, key="mkt_nl_nuclear_gw")
+
+            m5, m6, m7, m8 = st.columns(4)
+            m5.slider("NL Grid BESS vermogen [GW]", 0.0, 80.0, step=0.5, key="mkt_grid_battery_gw")
+            m6.slider("NL Grid BESS energie [GWh]", 0.0, 320.0, step=1.0, key="mkt_grid_battery_gwh")
+            m7.slider("NL Elektrolysers [GW]", 0.0, 45.0, step=0.5, key="mkt_electrolyzer_gw")
+            m8.slider("Elektrolyser WTP [€/MWh]", 0.0, 80.0, step=1.0, key="mkt_electrolyzer_wtp")
+
+            m9, m10, m11, m12 = st.columns(4)
+            m9.slider("DE Zon-PV [GW]", 50.0, 500.0, step=5.0, key="mkt_de_pv_gw")
+            m10.slider("DE Wind land [GW]", 30.0, 220.0, step=2.0, key="mkt_de_wind_onshore_gw")
+            m11.slider("DE Wind zee [GW]", 5.0, 100.0, step=1.0, key="mkt_de_wind_offshore_gw")
+            m12.slider("DE Nieuw gas (StromVKG) [GW]", 0.0, 25.0, step=1.0, key="mkt_de_new_gas_gw")
+
+            m13, m14, m15, _ = st.columns(4)
+            m13.slider("NL–DE Interconnector NTC [GW]", 0.0, 15.0, step=0.5, key="mkt_nl_de_ntc_gw")
+            m14.slider("Financial CfD-aandeel RES [-]", 0.0, 1.0, step=0.05, key="mkt_share_financial_cfd")
+            m15.slider("BESS DA-beschikbaarheid [-]", 0.10, 1.0, step=0.05, key="mkt_da_availability_factor")
 
         with st.container(border=True):
             st.markdown("#### 3. Huishoudgedrag, EV-gebruik, schil & batterij")

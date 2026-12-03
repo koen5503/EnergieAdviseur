@@ -55,6 +55,7 @@ UPGRADE_AND_CONTRACT_KEYS: tuple[str, ...] = (
     "up_ems_mpc",
     # Sidebar tariff & market scenario
     "sb_tariff_type",
+    "sb_link_fixed_to_market",
     "sb_fixed_price",
     "sb_feed_in_fee",
     "sb_capacity_tariff",

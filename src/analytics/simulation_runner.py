@@ -17,8 +17,10 @@ import pandas as pd
 from src.analytics.mca import RobustnessReport, ScenarioStressEntry, evaluate_robustness
 from src.analytics.tariffs import (
     DEFAULT_BOILER_EFFICIENCY,
+    DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH,
     DEFAULT_GAS_ENERGY_TAX_EUR_M3,
     DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3,
+    DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
     GAS_GCV_KWH_PER_M3,
     TariffCalculator,
     estimate_consumer_gas_price_eur_m3,
@@ -34,6 +36,7 @@ from src.house_twin import (
 from src.market_engine import (
     MarketEngine,
     build_demand_config_for_year,
+    get_nl_year_defaults,
     load_calibrated_params,
 )
 from src.shared.contracts import (
@@ -69,6 +72,9 @@ class SimulationAssumptions:
     # Fixed gas standing charges (netbeheer + vaste levering gas), waived when gas-free (All-Electric)
     gas_fixed_charges_eur_year: float = 0.0  # Default 0.0 for low-level test compat; 310.0 in UI [EUR/yr]
     keep_gas_connection: bool = False  # If True, retain gas standing charge even when gas_consumption_m3 == 0
+    # Public AC EV charging reference & fair fixed-contract risk markup
+    public_ev_cpo_uplift_eur_kwh: float = DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH  # CPO margin+grid excl. VAT [EUR/kWh]
+    fixed_contract_risk_markup_eur_kwh: float = DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH  # Fixed risk markup [EUR/kWh]
 
 # ---------------------------------------------------------------------------
 # Official 2026 / 2030 / 2032 / 2050 Market Scenario Presets (docs/architecture.md)
@@ -197,14 +203,28 @@ def run_market_simulation(
     scenario_config: MarketScenarioConfig,
     weather_df: pd.DataFrame,
     use_demand_model: bool = True,
+    electrolyzer_gw: Optional[float] = None,
+    electrolyzer_wtp_eur_mwh: Optional[float] = None,
 ) -> pd.DataFrame:
-    """Runs WP1 MarketEngine using 2025 calibrated parameters and year-projected NL demand."""
+    """Runs WP1 MarketEngine using 2025 calibrated parameters, year-projected NL demand, and electrolyzers."""
     params = load_calibrated_params(year=scenario_config.year)
     demand_cfg = build_demand_config_for_year(scenario_config.year) if use_demand_model else None
+    el_gw = (
+        float(get_nl_year_defaults(scenario_config.year)["electrolyzer_gw"])
+        if electrolyzer_gw is None
+        else float(electrolyzer_gw)
+    )
+    el_wtp = (
+        (45.0 if scenario_config.year >= 2045 else 30.0)
+        if electrolyzer_wtp_eur_mwh is None
+        else float(electrolyzer_wtp_eur_mwh)
+    )
     engine = MarketEngine(
         config=scenario_config,
         params=params,
         demand_config=demand_cfg,
+        electrolyzer_gw=el_gw,
+        electrolyzer_wtp_eur_mwh=el_wtp,
         use_fast_bess=True,
     )
     return engine.simulate(weather_df)
@@ -219,9 +239,11 @@ def _generate_base_load_and_ev_schedule(
     """Generates deterministic 15-min domestic base load [kW], EV connected mask, and daily commute depletion."""
     ts = pd.to_datetime(timestamps)
     hours = ts.dt.hour.to_numpy() + ts.dt.minute.to_numpy() / 60.0
-    dayofweek = ts.dt.dayofweek.to_numpy()
+    dayofweek = ts.dt.day_of_week.to_numpy()
+    day_of_year = ts.dt.day_of_year.to_numpy(dtype=float)
+    seasonal = 1.0 + 0.15 * np.cos(2.0 * np.pi * (day_of_year - 15.0) / 365.0)
 
-    base_load = base_load_scale * (
+    base_load = base_load_scale * seasonal * (
         0.28
         + 0.22 * np.exp(-((hours - 8.0) ** 2) / 2.8)
         + 0.58 * np.exp(-((hours - 19.0) ** 2) / 4.0)

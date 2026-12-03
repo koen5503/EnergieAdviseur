@@ -28,6 +28,45 @@ DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3: float = 0.12  # Supplier markup + transport 
 DEFAULT_GAS_CONSUMER_PRICE_EUR_M3: float = 1.35  # Typical retail gas price incl. tax & VAT [EUR/m^3]
 DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR: float = 310.0  # Dutch gas netbeheer (~235) + vaste levering (~75) incl. VAT [EUR/yr]
 DEFAULT_FIXED_EXPORT_COMMODITY_EUR_KWH: float = 0.08  # Bare feed-in rate for fixed/ToU contracts [EUR/kWh]
+DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH: float = 0.17  # Public AC CPO margin + grid uplift excl. VAT (2025 NL ANWB ~0.48-0.49 all-in) [EUR/kWh]
+DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH: float = 0.02  # Supplier hedging/risk markup on profile-weighted EPEX for fixed contracts [EUR/kWh]
+
+
+def estimate_public_ev_price_eur_kwh(
+    mean_epex_eur_mwh: float,
+    tariff_config: TariffConfig,
+    cpo_uplift_eur_kwh: float = DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
+) -> float:
+    """Estimates all-in Dutch public AC EV charging tariff [EUR/kWh incl. VAT]."""
+    subtotal = (float(mean_epex_eur_mwh) / 1000.0) + tariff_config.energy_tax_eur_kwh + float(cpo_uplift_eur_kwh)
+    return float(subtotal * (1.0 + tariff_config.vat_rate))
+
+
+def compute_market_fair_fixed_price_eur_kwh(
+    base_load_kw: np.ndarray | pd.Series,
+    epex_eur_mwh: np.ndarray | pd.Series,
+    fixed_risk_markup_eur_kwh: float = DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH,
+) -> tuple[float, float, float]:
+    """Computes market-consistent bare fixed contract rate from standard household load & EPEX.
+
+    Returns `(fixed_bare_price_eur_kwh, profile_weighted_epex_eur_kwh, profile_factor)`.
+    """
+    load = np.maximum(0.0, np.asarray(base_load_kw, dtype=float))
+    epex_kwh = np.asarray(epex_eur_mwh, dtype=float) / 1000.0
+    if len(load) == 0 or len(epex_kwh) == 0:
+        baseload = 0.08
+        prof_weighted = baseload
+    else:
+        n_min = min(len(load), len(epex_kwh))
+        load = load[:n_min]
+        epex_kwh = epex_kwh[:n_min]
+        baseload = float(np.mean(epex_kwh))
+        total_load = float(np.sum(load))
+        prof_weighted = float(np.sum(load * epex_kwh) / total_load) if total_load > 1e-9 else baseload
+
+    profile_factor = (prof_weighted / baseload) if abs(baseload) > 1e-6 else 1.0
+    fixed_bare = max(0.02, prof_weighted + float(fixed_risk_markup_eur_kwh))
+    return round(fixed_bare, 4), round(prof_weighted, 4), round(profile_factor, 4)
 
 
 def estimate_consumer_gas_price_eur_m3(
@@ -75,6 +114,8 @@ class AnnualBillBreakdown:
     fuse_clamped_quarters: int
     fuse_clamped_hours: float
     gas_fixed_cost_eur: float = 0.0
+    public_ev_kwh: float = 0.0
+    public_ev_cost_eur: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Returns a dictionary representation compatible with FinancialAnalytics."""
@@ -206,6 +247,8 @@ class TariffCalculator:
         self,
         simulation_df: pd.DataFrame,
         keep_gas_connection: bool = False,
+        public_ev_kwh: float = 0.0,
+        public_ev_cpo_uplift_eur_kwh: float = DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
     ) -> AnnualBillBreakdown:
         """Evaluates full post-2027 OpEx breakdown for a 15-minute simulation DataFrame.
 
@@ -273,6 +316,18 @@ class TariffCalculator:
         has_gas = (gas_consumption_m3 > 1e-6) or keep_gas_connection
         gas_fixed_cost_eur = self.gas_fixed_charges_eur_year if has_gas else 0.0
 
+        pub_ev_kwh = max(0.0, float(public_ev_kwh))
+        if pub_ev_kwh > 1e-6:
+            mean_epex_mwh = float(np.mean(epex_eur_mwh)) if len(epex_eur_mwh) > 0 else 80.0
+            pub_ev_price = estimate_public_ev_price_eur_kwh(
+                mean_epex_eur_mwh=mean_epex_mwh,
+                tariff_config=self.tariff,
+                cpo_uplift_eur_kwh=public_ev_cpo_uplift_eur_kwh,
+            )
+            public_ev_cost_eur = pub_ev_kwh * pub_ev_price
+        else:
+            public_ev_cost_eur = 0.0
+
         total_net_bill_eur = (
             gross_import_cost
             - net_export_revenue
@@ -280,6 +335,7 @@ class TariffCalculator:
             + capacity_tariff_cost
             + gas_cost_eur
             + gas_fixed_cost_eur
+            + public_ev_cost_eur
         )
 
         # Self-Consumption Ratio (SCR) & Self-Sufficiency Ratio (SSR)
@@ -332,4 +388,6 @@ class TariffCalculator:
             fuse_clamped_quarters=fuse_clamped_quarters,
             fuse_clamped_hours=round(fuse_clamped_quarters * DT_HOURS, 2),
             gas_fixed_cost_eur=round(gas_fixed_cost_eur, 2),
+            public_ev_kwh=round(pub_ev_kwh, 2),
+            public_ev_cost_eur=round(public_ev_cost_eur, 2),
         )

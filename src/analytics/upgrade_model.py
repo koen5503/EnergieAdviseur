@@ -17,7 +17,7 @@ from src.shared.contracts import HouseConfig
 Orientation = Literal["south", "east_west", "east", "west"]
 HpChoice = Literal["none", "hybrid", "all_electric"]
 HpUpgradeChoice = Literal["keep", "hybrid", "all_electric"]
-EvMode = Literal["none", "dumb", "smart"]
+EvMode = Literal["none", "public", "dumb", "smart"]
 EvUpgradeChoice = Literal["keep", "add_ev_dumb", "add_ev_smart", "upgrade_to_smart"]
 EmsStrategy = Literal["rule_based", "self_consumption", "cost_optimal_mpc"]
 
@@ -101,6 +101,7 @@ class ResolvedStepSpec:
     extra_pv_orientation: Orientation
     ev_smart_charging: bool
     insulation_applied: bool
+    uses_public_ev: bool = False
 
 
 def _rated_hp_kw_th(existing: ExistingHouseProfile) -> float:
@@ -121,7 +122,7 @@ def _effective_hp_target(existing: ExistingHouseProfile, upgrade: UpgradePackage
 def _is_ev_upgrade_active(existing: ExistingHouseProfile, upgrade: UpgradePackage) -> bool:
     if upgrade.ev_upgrade == "keep":
         return False
-    if existing.ev_mode == "none":
+    if existing.ev_mode in ("none", "public"):
         return upgrade.ev_upgrade in ("add_ev_dumb", "add_ev_smart")
     if existing.ev_mode == "dumb":
         return upgrade.ev_upgrade in ("upgrade_to_smart", "add_ev_smart")
@@ -229,22 +230,24 @@ def build_step_spec(
     default_ev_kwh = float(base_cfg.ev_battery_kwh) if base_cfg.ev_battery_kwh > 0.0 else 60.0
     default_ev_max_kw = float(base_cfg.ev_max_kw) if base_cfg.ev_max_kw > 0.0 else 11.0
 
-    has_ev = existing.ev_mode != "none"
+    has_home_ev = existing.ev_mode in ("dumb", "smart")
     ev_smart = existing.ev_mode == "smart"
+    uses_public_ev = existing.ev_mode == "public"
 
     if "ev_smart" in effective:
-        has_ev = True
-        if existing.ev_mode == "none" and upgrade.ev_upgrade == "add_ev_dumb":
+        has_home_ev = True
+        uses_public_ev = False
+        if existing.ev_mode in ("none", "public") and upgrade.ev_upgrade == "add_ev_dumb":
             ev_smart = ems_strategy == "cost_optimal_mpc"
         else:
             ev_smart = True
     else:
-        # When MPC is upgraded without a separate active ev_smart upgrade, MPC also steers an existing EV
-        if has_ev and ems_strategy == "cost_optimal_mpc" and "ev_smart" not in active:
+        # When MPC is upgraded without a separate active ev_smart upgrade, MPC also steers an existing home EV
+        if has_home_ev and ems_strategy == "cost_optimal_mpc" and "ev_smart" not in active:
             ev_smart = True
 
-    ev_battery_kwh = default_ev_kwh if has_ev else 0.0
-    ev_max_kw = default_ev_max_kw if has_ev else 0.0
+    ev_battery_kwh = default_ev_kwh if has_home_ev else 0.0
+    ev_max_kw = default_ev_max_kw if has_home_ev else 0.0
 
     common_updates = {
         "r_th_k_kw": r_th,
@@ -272,6 +275,7 @@ def build_step_spec(
         extra_pv_orientation=sim_extra_orient,
         ev_smart_charging=ev_smart,
         insulation_applied=insulation_applied,
+        uses_public_ev=uses_public_ev,
     )
 
 
@@ -324,6 +328,10 @@ def measure_label(
     if measure_key == "ev_smart":
         if existing.ev_mode == "dumb":
             return "Slimme EV-sturing (upgrade)"
+        if existing.ev_mode == "public":
+            if upgrade.ev_upgrade == "add_ev_dumb":
+                return "Eigen laadpaal (dom)"
+            return "Eigen slimme laadpaal"
         if upgrade.ev_upgrade == "add_ev_dumb":
             return "EV + standaard laadpaal"
         return "EV + slimme laadpaal"
@@ -359,7 +367,7 @@ def measure_capex_eur(
         fixed = capex_assumptions.battery_fixed_eur if existing.battery_kwh <= 1e-6 else 0.0
         return round(float(fixed + upgrade.extra_battery_kwh * capex_assumptions.battery_eur_per_kwh), 2)
     if measure_key == "ev_smart":
-        if existing.ev_mode == "none":
+        if existing.ev_mode in ("none", "public"):
             return round(float(capex_assumptions.ev_charger_eur), 2)
         # Upgrading an existing dumb EV charger to smart P1/OCPP control
         return round(float(min(capex_assumptions.ev_charger_eur * 0.25, 350.0)), 2)

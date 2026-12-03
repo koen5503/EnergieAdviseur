@@ -68,10 +68,14 @@ from src.analytics.simulation_runner import (
     run_robustness_stresstest,
 )
 from src.analytics.tariffs import (
+    DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH,
     DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR,
+    DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
     AnnualBillBreakdown,
     TariffCalculator,
+    compute_market_fair_fixed_price_eur_kwh,
     estimate_consumer_gas_price_eur_m3,
+    estimate_public_ev_price_eur_kwh,
 )
 from src.analytics.transformer import DistrictTransformerAnalytics
 from src.analytics.upgrade_model import (
@@ -99,8 +103,10 @@ __all__ = [
     "CapExAssumptions",
     "CapExLineItem",
     "CustomHouseSummary",
+    "DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH",
     "DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR",
     "DEFAULT_PROFILE_STORE_PATH",
+    "DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH",
     "DWELLING_TYPE_FACTORS",
     "DistrictTransformerAnalytics",
     "EXISTING_HOUSE_KEYS",
@@ -132,11 +138,13 @@ __all__ = [
     "build_house_from_specs",
     "build_step_spec",
     "compute_load_duration_curve",
+    "compute_market_fair_fixed_price_eur_kwh",
     "compute_measure_attribution",
     "delete_house_profile",
     "estimate_capex_breakdown",
     "estimate_capex_eur",
     "estimate_consumer_gas_price_eur_m3",
+    "estimate_public_ev_price_eur_kwh",
     "estimate_upgrade_capex_eur",
     "evaluate_battery_sizing_curve",
     "evaluate_robustness",
