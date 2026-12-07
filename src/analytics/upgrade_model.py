@@ -10,6 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Collection, Literal, Optional
 
+from src.analytics.house_builder import (
+    BUILD_PERIOD_COMPONENT_U_W_M2_K,
+    GRANULAR_INSULATION_KEYS,
+    INSULATION_MEASURES,
+    compute_granular_insulation_effect,
+    infer_build_period_from_archetype,
+)
 from src.analytics.mca import CapExAssumptions
 from src.analytics.simulation_runner import SimulationAssumptions, apply_insulation_upgrade
 from src.shared.contracts import HouseConfig
@@ -23,6 +30,10 @@ EmsStrategy = Literal["rule_based", "self_consumption", "cost_optimal_mpc"]
 
 # Canonical Trias Energetica ordering of all supported upgrade measure keys
 MEASURE_KEYS_TRIAS: tuple[str, ...] = (
+    "insulation_cavity",
+    "insulation_roof",
+    "insulation_floor",
+    "insulation_glass",
     "insulation",
     "heat_pump",
     "pv",
@@ -47,6 +58,7 @@ class ExistingHouseProfile:
     ev_mode: EvMode = "none"
     ems_strategy: EmsStrategy = "rule_based"
     hp_max_th_kw: Optional[float] = None
+    build_period: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.pv_kwp < 0.0:
@@ -57,6 +69,8 @@ class ExistingHouseProfile:
             raise ValueError(f"existing supply_temp_c must be in [25, 75], got {self.supply_temp_c}")
         if self.hp_max_th_kw is not None and self.hp_max_th_kw < 0.0:
             raise ValueError(f"existing hp_max_th_kw must be >= 0.0, got {self.hp_max_th_kw}")
+        if self.build_period is not None and self.build_period not in BUILD_PERIOD_COMPONENT_U_W_M2_K:
+            raise ValueError(f"Unknown build_period: {self.build_period}")
 
 
 @dataclass(frozen=True)
@@ -72,6 +86,16 @@ class UpgradePackage:
     ev_upgrade: EvUpgradeChoice = "keep"
     upgrade_ems_mpc: bool = False
     target_hp_max_th_kw: Optional[float] = None
+    # Granular m^2 insulation measures (NTA 8800 / ISSO 51); if any m^2 > 0, replaces legacy `add_insulation`
+    insulation_glass_m2: float = 0.0
+    insulation_glass_eur_m2: float = 180.0
+    insulation_cavity_m2: float = 0.0
+    insulation_cavity_eur_m2: float = 30.0
+    insulation_floor_m2: float = 0.0
+    insulation_floor_eur_m2: float = 45.0
+    insulation_roof_m2: float = 0.0
+    insulation_roof_eur_m2: float = 65.0
+    insulation_build_period_override: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.extra_pv_kwp < 0.0:
@@ -88,6 +112,24 @@ class UpgradePackage:
             raise ValueError(
                 f"target_hp_max_th_kw must be >= 0.0, got {self.target_hp_max_th_kw}"
             )
+        for fname in (
+            "insulation_glass_m2",
+            "insulation_glass_eur_m2",
+            "insulation_cavity_m2",
+            "insulation_cavity_eur_m2",
+            "insulation_floor_m2",
+            "insulation_floor_eur_m2",
+            "insulation_roof_m2",
+            "insulation_roof_eur_m2",
+        ):
+            val = getattr(self, fname)
+            if val < 0.0:
+                raise ValueError(f"{fname} must be >= 0.0, got {val}")
+        if (
+            self.insulation_build_period_override is not None
+            and self.insulation_build_period_override not in BUILD_PERIOD_COMPONENT_U_W_M2_K
+        ):
+            raise ValueError(f"Unknown insulation_build_period_override: {self.insulation_build_period_override}")
 
 
 @dataclass(frozen=True)
@@ -130,13 +172,55 @@ def _is_ev_upgrade_active(existing: ExistingHouseProfile, upgrade: UpgradePackag
     return False
 
 
+def resolve_build_period(
+    existing: ExistingHouseProfile,
+    upgrade: Optional[UpgradePackage] = None,
+) -> str:
+    """Resolves the construction period used for component U-values (override > existing > archetype)."""
+    if upgrade is not None and upgrade.insulation_build_period_override is not None:
+        return upgrade.insulation_build_period_override
+    if existing.build_period is not None:
+        return existing.build_period
+    return infer_build_period_from_archetype(existing.base_house_config.archetype_name)
+
+
+def get_granular_insulation_areas(upgrade: UpgradePackage) -> dict[str, float]:
+    """Returns `{measure_key: area_m2}` for the 4 granular insulation measures."""
+    return {
+        "insulation_cavity": float(upgrade.insulation_cavity_m2),
+        "insulation_roof": float(upgrade.insulation_roof_m2),
+        "insulation_floor": float(upgrade.insulation_floor_m2),
+        "insulation_glass": float(upgrade.insulation_glass_m2),
+    }
+
+
+def get_granular_insulation_prices(upgrade: UpgradePackage) -> dict[str, float]:
+    """Returns `{measure_key: price_eur_m2}` for the 4 granular insulation measures."""
+    return {
+        "insulation_cavity": float(upgrade.insulation_cavity_eur_m2),
+        "insulation_roof": float(upgrade.insulation_roof_eur_m2),
+        "insulation_floor": float(upgrade.insulation_floor_eur_m2),
+        "insulation_glass": float(upgrade.insulation_glass_eur_m2),
+    }
+
+
+def uses_granular_insulation(upgrade: UpgradePackage) -> bool:
+    """Returns True if at least one of the 4 m^2 insulation fields is > 0."""
+    return any(area > 1e-6 for area in get_granular_insulation_areas(upgrade).values())
+
+
 def get_active_measure_keys(
     existing: ExistingHouseProfile,
     upgrade: UpgradePackage,
 ) -> list[str]:
     """Returns active upgrade measure keys in canonical Trias Energetica order."""
     keys: list[str] = []
-    if upgrade.add_insulation:
+    if uses_granular_insulation(upgrade):
+        areas = get_granular_insulation_areas(upgrade)
+        for ins_key in GRANULAR_INSULATION_KEYS:
+            if areas[ins_key] > 1e-6:
+                keys.append(ins_key)
+    elif upgrade.add_insulation:
         keys.append("insulation")
     if _HP_RANK[_effective_hp_target(existing, upgrade)] > _HP_RANK[existing.hp_choice]:
         keys.append("heat_pump")
@@ -170,15 +254,32 @@ def build_step_spec(
     base_cfg = existing.base_house_config
     r_th = float(base_cfg.r_th_k_kw)
     supply_temp = float(existing.supply_temp_c)
-    insulation_applied = "insulation" in effective
+    applied_granular = [k for k in GRANULAR_INSULATION_KEYS if k in effective]
 
-    if insulation_applied:
+    if applied_granular:
+        bp = resolve_build_period(existing, upgrade)
+        areas = get_granular_insulation_areas(upgrade)
+        prices = get_granular_insulation_prices(upgrade)
+        ins_summary = compute_granular_insulation_effect(
+            r_th_old_k_kw=r_th,
+            supply_temp_old_c=supply_temp,
+            build_period=bp,
+            measure_areas_m2={k: areas[k] for k in applied_granular},
+            measure_prices_eur_m2={k: prices[k] for k in applied_granular},
+        )
+        r_th = float(ins_summary.r_th_new_k_kw)
+        supply_temp = float(ins_summary.supply_temp_new_c)
+        insulation_applied = True
+    elif "insulation" in effective:
         ins_cfg = apply_insulation_upgrade(
             base_cfg.model_copy(update={"supply_temp_c": supply_temp}),
             r_th_factor=assumptions.insulation_r_th_factor,
         )
         r_th = float(ins_cfg.r_th_k_kw)
         supply_temp = float(ins_cfg.supply_temp_c)
+        insulation_applied = True
+    else:
+        insulation_applied = False
 
     # 2. Heating / Heat Pump
     hp_state: HpChoice = existing.hp_choice
@@ -306,6 +407,10 @@ def measure_label(
     upgrade: UpgradePackage,
 ) -> str:
     """Returns a concise, human-readable Dutch label for an upgrade measure."""
+    if measure_key in INSULATION_MEASURES:
+        spec = INSULATION_MEASURES[measure_key]
+        area = get_granular_insulation_areas(upgrade)[measure_key]
+        return f"{spec.label} ({area:.0f} m²)"
     if measure_key == "insulation":
         return "Extra schilisolatie"
     if measure_key == "heat_pump":
@@ -349,6 +454,10 @@ def measure_capex_eur(
     """Returns strictly incremental CapEx [EUR] for one measure (existing assets cost EUR 0)."""
     if measure_key not in get_active_measure_keys(existing, upgrade):
         return 0.0
+    if measure_key in INSULATION_MEASURES:
+        area = get_granular_insulation_areas(upgrade)[measure_key]
+        price = get_granular_insulation_prices(upgrade)[measure_key]
+        return round(float(area * price), 2)
     if measure_key == "insulation":
         return round(float(capex_assumptions.insulation_upgrade_eur), 2)
     if measure_key == "heat_pump":
@@ -404,6 +513,8 @@ def measure_lead_time_days(
     """Returns estimated installation lead time [workdays] for one upgrade measure."""
     if measure_key not in get_active_measure_keys(existing, upgrade):
         return 0
+    if measure_key in INSULATION_MEASURES:
+        return int(INSULATION_MEASURES[measure_key].lead_time_days)
     if measure_key == "insulation":
         return 18
     if measure_key == "heat_pump":

@@ -1247,4 +1247,561 @@ def test_market_fair_fixed_price_profile_factor_and_scaling():
     assert fix_shock > fix_base + 0.02
 
 
+# ===========================================================================
+# 6. Historical Reference Years: Saldering, 2022 VAT/TTF, Hybrid Switch & Zoom
+# ===========================================================================
+def test_historical_net_metering_dynamic_and_fixed_contracts() -> None:
+    """Verifies annual net metering (saldering) lowers bills for both dynamic & fixed contracts,
+    yields exact net-zero electricity cost when import == export at constant price, and pays only
+    bare export credit on surplus export above total import."""
+    sim_df = pd.DataFrame(
+        {
+            "grid_import_kw": [4.0, 4.0, 0.0, 0.0],  # 2.0 kWh total import
+            "grid_export_kw": [0.0, 0.0, 4.0, 4.0],  # 2.0 kWh total export (equal to import)
+            "pv_gen_kw": [0.0, 0.0, 4.0, 4.0],
+            "epex_actual_eur_mwh": [100.0, 100.0, 100.0, 100.0],
+        }
+    )
+
+    # Dynamic: constant EPEX, 0 markup, 0 feed-in fee -> saldering gives exact EUR 0.00 net bill
+    dyn_off = TariffConfig(
+        tariff_type="dynamic",
+        energy_tax_eur_kwh=0.10,
+        supplier_markup_eur_kwh=0.0,
+        feed_in_fee_eur_kwh=0.0,
+        vat_rate=0.21,
+        fixed_delivery_eur_year=0.0,
+        grid_connection_eur_year=0.0,
+        net_metering_enabled=False,
+    )
+    dyn_on = dyn_off.model_copy(update={"net_metering_enabled": True})
+    b_dyn_off = TariffCalculator(dyn_off).evaluate(sim_df)
+    b_dyn_on = TariffCalculator(dyn_on).evaluate(sim_df)
+    assert b_dyn_on.net_metered_kwh == pytest.approx(2.0, abs=1e-6)
+    assert b_dyn_on.net_metering_credit_eur > 0.0
+    assert b_dyn_on.total_annual_bill_eur == pytest.approx(0.0, abs=1e-2)
+    assert b_dyn_on.total_annual_bill_eur < b_dyn_off.total_annual_bill_eur
+
+    # Fixed: equal import & export -> saldering offsets full retail rate (EUR 0.00 net bill)
+    fix_off = TariffConfig(
+        tariff_type="fixed",
+        fixed_price_eur_kwh=0.15,
+        energy_tax_eur_kwh=0.10,
+        supplier_markup_eur_kwh=0.02,
+        feed_in_fee_eur_kwh=0.0,
+        vat_rate=0.21,
+        fixed_delivery_eur_year=0.0,
+        grid_connection_eur_year=0.0,
+        net_metering_enabled=False,
+    )
+    fix_on = fix_off.model_copy(update={"net_metering_enabled": True})
+    b_fix_off = TariffCalculator(fix_off).evaluate(sim_df)
+    b_fix_on = TariffCalculator(fix_on).evaluate(sim_df)
+    assert b_fix_on.total_annual_bill_eur == pytest.approx(0.0, abs=1e-2)
+    assert b_fix_on.total_annual_bill_eur < b_fix_off.total_annual_bill_eur
+
+    # Surplus export (3.0 kWh export vs 2.0 kWh import): only 2.0 kWh is net-metered, 1.0 kWh gets bare 0.08 EUR
+    sim_surplus = sim_df.copy()
+    sim_surplus["grid_export_kw"] = [0.0, 0.0, 6.0, 6.0]  # 3.0 kWh total export
+    b_surplus = TariffCalculator(fix_on, fixed_export_commodity_eur_kwh=0.08).evaluate(sim_surplus)
+    assert b_surplus.net_metered_kwh == pytest.approx(2.0, abs=1e-6)
+    assert b_surplus.total_annual_bill_eur == pytest.approx(-0.08, abs=1e-2)
+
+
+def test_historical_2022_h1_h2_vat_and_time_varying_ttf_gas() -> None:
+    """Verifies 2022 H1 (21% VAT) vs H2 (9% VAT), time-varying TTF gas pricing, and pro-rata fixed charges."""
+    from src.analytics.tariffs import (
+        HISTORICAL_NL_TAX_REGIMES,
+        build_historical_tariff_config,
+        build_historical_vat_series,
+        get_historical_nl_tax_regime,
+        ttf_to_consumer_gas_price_series,
+    )
+
+    assert set(HISTORICAL_NL_TAX_REGIMES.keys()) == {2020, 2021, 2022, 2023, 2024, 2025, 2026}
+    reg_2022 = get_historical_nl_tax_regime(2022)
+    assert reg_2022.vat_rate == 0.21
+    assert reg_2022.vat_rate_h2 == 0.09
+
+    base_t = TariffConfig(
+        tariff_type="dynamic",
+        fixed_delivery_eur_year=100.0,
+        grid_connection_eur_year=300.0,
+        feed_in_fee_eur_kwh=0.05,
+    )
+    hist_t_2022 = build_historical_tariff_config("2022", base_t, apply_historical_rules=True)
+    post27_t_2022 = build_historical_tariff_config("2022", base_t, apply_historical_rules=False)
+    assert hist_t_2022.net_metering_enabled is True
+    assert hist_t_2022.energy_tax_eur_kwh == pytest.approx(reg_2022.energy_tax_eur_kwh)
+    assert post27_t_2022.net_metering_enabled is False
+
+    # 2 quarters in H1 2022 (Mar, 21% VAT, TTF 100 EUR/MWh) + 2 quarters in H2 2022 (Aug, 9% VAT, TTF 250 EUR/MWh)
+    ts = pd.to_datetime(
+        [
+            "2022-03-15 12:00:00+01:00",
+            "2022-03-15 12:15:00+01:00",
+            "2022-08-15 12:00:00+02:00",
+            "2022-08-15 12:15:00+02:00",
+        ],
+        utc=True,
+    ).tz_convert("Europe/Amsterdam")
+    vat_series = build_historical_vat_series(ts, default_vat_rate=0.21, apply_2022_h2_reduction=True)
+    assert vat_series[:2].tolist() == [0.21, 0.21]
+    assert vat_series[2:].tolist() == [0.09, 0.09]
+
+    ttf_series = np.array([100.0, 100.0, 250.0, 250.0])
+    gas_series = ttf_to_consumer_gas_price_series(
+        ttf_series,
+        gas_energy_tax_eur_m3=reg_2022.gas_energy_tax_eur_m3,
+        vat_rate_or_series=vat_series,
+        supplier_margin_eur_m3=0.10,
+    )
+    # H2 TTF=250 EUR/MWh yields much higher consumer gas price than H1 TTF=100 EUR/MWh even with 9% VAT
+    assert gas_series[2] > gas_series[0] + 1.0
+
+    sim_df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "grid_import_kw": [4.0, 4.0, 4.0, 4.0],  # 1 kWh each
+            "grid_export_kw": [0.0, 0.0, 0.0, 0.0],
+            "pv_gen_kw": [0.0, 0.0, 0.0, 0.0],
+            "epex_actual_eur_mwh": [200.0, 200.0, 200.0, 200.0],
+            "backup_heat_kw": [8.793, 0.0, 8.793, 0.0],  # 0.25 m^3 in H1, 0.25 m^3 in H2 (at eta=0.90)
+        }
+    )
+    calc = TariffCalculator(hist_t_2022, boiler_efficiency=0.90)
+    prices = calc.compute_price_series(sim_df, vat_rate_series=vat_series)
+    # Same EPEX in H1 & H2 -> H2 import price must be strictly lower due to 9% vs 21% VAT
+    assert prices["import_price_eur_kwh"].iloc[2] < prices["import_price_eur_kwh"].iloc[0]
+
+    bill_half = calc.evaluate(
+        sim_df,
+        gas_price_series_eur_m3=gas_series,
+        vat_rate_series=vat_series,
+        period_fraction=0.5,
+        tax_reduction_eur_year=reg_2022.tax_reduction_eur_year,
+    )
+    assert bill_half.fixed_standing_charges_eur == pytest.approx(200.0, abs=1e-2)  # 0.5 * (100 + 300)
+    assert bill_half.tax_reduction_eur == pytest.approx(reg_2022.tax_reduction_eur_year * 0.5, abs=1e-2)
+    expected_gas_cost = 0.25 * gas_series[0] + 0.25 * gas_series[2]
+    assert bill_half.gas_cost_eur == pytest.approx(expected_gas_cost, abs=0.05)
+
+
+def test_economic_hybrid_hp_gas_switching_respects_high_2022_gas_prices() -> None:
+    """Under high 2022 TTF gas prices, a hybrid HP keeps running on electricity even when EPEX > 180 EUR/MWh;
+    under cheap gas and extreme EPEX, it switches to gas backup."""
+    n = 96  # 1 day
+    ts = pd.date_range("2022-11-10 00:00:00", periods=n, freq="15min", tz="Europe/Amsterdam")
+    # Mild-cold 6 C (above bivalent_temp=1.5 C so only economic switch can trigger gas backup!)
+    weather_df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "temp_out_c": np.full(n, 6.0),
+            "ghi_w_m2": np.zeros(n),
+            "wind_speed_ms": np.full(n, 4.0),
+            "nl_load_gw": np.full(n, 14.0),
+            "nl_pv_cf": np.zeros(n),
+            "nl_wind_cf": np.full(n, 0.3),
+            "de_wind_cf": np.full(n, 0.3),
+        }
+    )
+    # EPEX = 260 EUR/MWh (above old hardcoded 180 EUR/MWh threshold!)
+    base_market = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "residual_load_gw": np.full(n, 10.0),
+            "epex_actual_eur_mwh": np.full(n, 260.0),
+            "epex_forecast_eur_mwh": np.full(n, 260.0),
+        }
+    )
+    market_high_gas = base_market.assign(ttf_gas_eur_mwh=250.0)  # ~3.4 EUR/m^3 -> HP is much cheaper than gas!
+    market_cheap_gas = base_market.assign(
+        epex_actual_eur_mwh=550.0, epex_forecast_eur_mwh=550.0, ttf_gas_eur_mwh=20.0
+    )  # ~1.0 EUR/m^3 vs ~0.85 EUR/kWh el -> gas is cheaper than HP!
+
+    hybrid_house = HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"].model_copy(
+        update={"hp_type": "hybrid", "hp_max_th_kw": 12.0, "pv_kwp": 0.0, "battery_kwh": 0.0, "ev_battery_kwh": 0.0}
+    )
+    tariff = TariffConfig(tariff_type="dynamic", energy_tax_eur_kwh=0.10, supplier_markup_eur_kwh=0.02, vat_rate=0.21)
+
+    sim_high_gas = run_house_simulation(
+        hybrid_house, weather_df, market_high_gas, tariff, ems_strategy="cost_optimal_mpc"
+    )
+    sim_cheap_gas = run_house_simulation(
+        hybrid_house, weather_df, market_cheap_gas, tariff, ems_strategy="cost_optimal_mpc"
+    )
+
+    # With 2022 crisis gas (TTF 250 EUR/MWh) & EPEX 260 EUR/MWh, hybrid HP stays on electricity (0 gas backup!)
+    assert sim_high_gas["backup_heat_kw"].sum() == pytest.approx(0.0, abs=1e-3)
+    assert sim_high_gas["hp_th_kw"].sum() > 0.0
+    # With cheap gas (TTF 20 EUR/MWh) & extreme EPEX 550 EUR/MWh, hybrid HP switches partly to gas boiler
+    assert sim_cheap_gas["backup_heat_kw"].sum() > 0.0
+    assert sim_cheap_gas["backup_heat_kw"].sum() > sim_high_gas["backup_heat_kw"].sum()
+
+
+def test_detect_interesting_zoom_weeks_full_year_and_partial_ytd() -> None:
+    """Verifies automatic zoom-week detection on both full year and short partial YTD slices."""
+    from src.analytics.simulation_runner import detect_interesting_zoom_weeks
+
+    weather_full = generate_synthetic_weather_profile(year=2030, seed=42)
+    market_full = run_market_simulation(MARKET_PRESETS["2030"], weather_full)
+
+    weeks_full = detect_interesting_zoom_weeks(weather_full, market_full)
+    cold_s, cold_e = weeks_full["cold_expensive"]
+    sun_s, sun_e = weeks_full["sunny_cheap"]
+    assert (cold_e - cold_s).days == 6
+    assert (sun_e - sun_s).days == 6
+    # Coldest/most expensive week should fall in winter (Jan/Feb/Dec); sunniest/cheapest in spring/summer
+    assert cold_s.month in (1, 2, 12)
+    assert sun_s.month in (4, 5, 6, 7, 8)
+
+    # Partial YTD slice (first 20 days of January)
+    w_ytd = weather_full.iloc[: 20 * 96].reset_index(drop=True)
+    m_ytd = market_full.iloc[: 20 * 96].reset_index(drop=True)
+    weeks_ytd = detect_interesting_zoom_weeks(w_ytd, m_ytd)
+    min_d = pd.to_datetime(w_ytd["timestamp"]).dt.date.min()
+    max_d = pd.to_datetime(w_ytd["timestamp"]).dt.date.max()
+    for s_d, e_d in weeks_ytd.values():
+        assert min_d <= s_d <= e_d <= max_d
+
+
+def test_end_to_end_historical_dataset_simulation_ytd_and_2022() -> None:
+    """Verifies end-to-end simulation on fixture HistoricalDatasets (2022 H1/H2 & partial 2026 YTD)."""
+    from src.analytics.simulation_runner import run_historical_house_simulation
+    from src.shared.weather_loader import HistoricalDataset
+
+    # 1. Partial 2026 YTD fixture (10 days)
+    weather_full = generate_synthetic_weather_profile(year=2026, seed=42)
+    w_ytd = weather_full.iloc[: 10 * 96].reset_index(drop=True)
+    m_ytd = pd.DataFrame(
+        {
+            "timestamp": w_ytd["timestamp"],
+            "residual_load_gw": w_ytd["nl_load_gw"] * 0.7,
+            "epex_actual_eur_mwh": np.full(len(w_ytd), 85.0),
+            "epex_forecast_eur_mwh": np.full(len(w_ytd), 85.0),
+            "ttf_gas_eur_mwh": np.full(len(w_ytd), 38.0),
+        }
+    )
+    ds_ytd = HistoricalDataset(
+        period="2026_ytd",
+        label="2026 YTD (2026-01-01 t/m 2026-01-10)",
+        weather_df=w_ytd,
+        market_df=m_ytd,
+        is_partial=True,
+        start_date="2026-01-01",
+        end_date="2026-01-10",
+        updated_at="2026-01-11",
+    )
+    house = HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"].model_copy(update={"pv_kwp": 6.0})
+    base_tariff = TariffConfig(tariff_type="dynamic")
+
+    sim_hist, bill_hist = run_historical_house_simulation(
+        house, ds_ytd, base_tariff, ems_strategy="cost_optimal_mpc", apply_historical_rules=True
+    )
+    sim_p27, bill_p27 = run_historical_house_simulation(
+        house, ds_ytd, base_tariff, ems_strategy="cost_optimal_mpc", apply_historical_rules=False
+    )
+    assert len(sim_hist) == len(w_ytd)
+    assert "ttf_gas_eur_mwh" in sim_hist.columns
+    # Pro-rata fixed standing charges for 10/365 days should be much smaller than full-year EUR 430
+    assert bill_hist.fixed_standing_charges_eur < 20.0
+    assert bill_hist.tax_reduction_eur > 0.0
+    assert bill_p27.tax_reduction_eur == 0.0
+    assert bill_hist.total_annual_bill_eur < bill_p27.total_annual_bill_eur
+
+
+# ===========================================================================
+# 10. Granular m^2 UA Insulation Measures (NTA 8800 / ISSO 51)
+# ===========================================================================
+def test_granular_insulation_delta_ua_r_th_and_build_periods() -> None:
+    """Verifies exact Delta_UA (incl. 0.70 crawl-space floor factor), R_th, supply_temp, and period mapping."""
+    from src.analytics import (
+        BUILD_PERIOD_COMPONENT_U_W_M2_K,
+        compute_granular_insulation_effect,
+        compute_measure_delta_ua_w_k,
+        infer_build_period_from_archetype,
+    )
+
+    # Archetype / label -> build period inference
+    assert infer_build_period_from_archetype("Jaren '70 Hoekwoning") == "1945–1974"
+    assert infer_build_period_from_archetype("1970s_corner") == "1945–1974"
+    assert infer_build_period_from_archetype("Jaren '90 Tussenwoning") == "1975–1991"
+    assert infer_build_period_from_archetype("1990s_terraced") == "1975–1991"
+    assert infer_build_period_from_archetype("Nieuwbouw NOM") == "Na 2015 (BENG/NOM)"
+    assert infer_build_period_from_archetype("nom_newbuild") == "Na 2015 (BENG/NOM)"
+    assert infer_build_period_from_archetype("custom_specs_Tussenwoning_1992–2005") == "1992–2005"
+    assert infer_build_period_from_archetype("unknown_house") == "1975–1991"
+
+    # Exact Delta_UA per component for "Voor 1945"
+    # glass: 20 * (5.1 - 1.1) * 1.0 = 80.0 W/K
+    assert compute_measure_delta_ua_w_k("insulation_glass", 20.0, "Voor 1945") == pytest.approx(80.0)
+    # cavity: 50 * (1.7 - 0.40) * 1.0 = 65.0 W/K
+    assert compute_measure_delta_ua_w_k("insulation_cavity", 50.0, "Voor 1945") == pytest.approx(65.0)
+    # floor (b_tr = 0.70): 50 * (1.4 - 0.28) * 0.70 = 39.2 W/K
+    assert compute_measure_delta_ua_w_k("insulation_floor", 50.0, "Voor 1945") == pytest.approx(39.2)
+    # roof: 60 * (2.2 - 0.22) * 1.0 = 118.8 W/K
+    assert compute_measure_delta_ua_w_k("insulation_roof", 60.0, "Voor 1945") == pytest.approx(118.8)
+
+    # For "1992–2005": cavity already at 0.40 -> Delta_UA = 0; glass 2.0 -> 1.1 gives 0.9 W/(m^2*K)
+    assert compute_measure_delta_ua_w_k("insulation_cavity", 50.0, "1992–2005") == pytest.approx(0.0)
+    assert compute_measure_delta_ua_w_k("insulation_glass", 20.0, "1992–2005") == pytest.approx(18.0)
+    # floor: 50 * (0.40 - 0.28) * 0.70 = 4.2 W/K
+    assert compute_measure_delta_ua_w_k("insulation_floor", 50.0, "1992–2005") == pytest.approx(4.2)
+
+    # For "Na 2015 (BENG/NOM)": all existing U <= U_new -> Delta_UA == 0 for every measure
+    for k in ("insulation_glass", "insulation_cavity", "insulation_floor", "insulation_roof"):
+        assert compute_measure_delta_ua_w_k(k, 40.0, "Na 2015 (BENG/NOM)") == pytest.approx(0.0)
+    assert set(BUILD_PERIOD_COMPONENT_U_W_M2_K.keys()) == {
+        "Voor 1945",
+        "1945–1974",
+        "1975–1991",
+        "1992–2005",
+        "2006–2015",
+        "Na 2015 (BENG/NOM)",
+    }
+
+    # Combined effect on R_th = 4.0 K/kW (UA_old = 250 W/K, UA_min = max(45, 62.5) = 62.5 W/K)
+    res_mid = compute_granular_insulation_effect(
+        r_th_old_k_kw=4.0,
+        supply_temp_old_c=55.0,
+        build_period="1945–1974",
+        measure_areas_m2={"insulation_cavity": 40.0, "insulation_floor": 50.0},
+    )
+    # cavity: 40 * 1.3 = 52.0 W/K; floor: 50 * (1.3 - 0.28) * 0.70 = 35.7 W/K -> sum = 87.7 W/K
+    # UA_new = 250 - 87.7 = 162.3 W/K -> R_th_new = round(1000 / 162.3, 2) = 6.16
+    assert res_mid.ua_old_w_k == pytest.approx(250.0)
+    assert res_mid.total_delta_ua_raw_w_k == pytest.approx(87.7)
+    assert res_mid.ua_new_w_k == pytest.approx(162.3)
+    assert res_mid.r_th_new_k_kw == pytest.approx(6.16)
+    # delta_ua_eff = 87.7 > 0.30 * 250 (75.0) -> supply_drop = 10.0 C -> 45.0 C
+    assert res_mid.supply_temp_new_c == pytest.approx(45.0)
+
+    # Small measure should lower supply_temp proportionally (< 10 C)
+    res_small = compute_granular_insulation_effect(
+        r_th_old_k_kw=4.0,
+        supply_temp_old_c=55.0,
+        build_period="1975–1991",
+        measure_areas_m2={"insulation_glass": 10.0},
+    )
+    # glass: 10 * (2.9 - 1.1) = 18.0 W/K -> supply_drop = 10 * 18 / 75 = 2.4 C -> 52.6 C
+    assert res_small.supply_temp_new_c == pytest.approx(52.6)
+
+    # Extreme areas must respect ua_min = max(45.0, 0.25 * ua_old)
+    res_floor = compute_granular_insulation_effect(
+        r_th_old_k_kw=4.0,
+        supply_temp_old_c=55.0,
+        build_period="Voor 1945",
+        measure_areas_m2={"insulation_roof": 200.0, "insulation_glass": 100.0},
+    )
+    assert res_floor.ua_new_w_k == pytest.approx(62.5)
+    assert res_floor.r_th_new_k_kw == pytest.approx(16.0)
+
+
+def test_granular_insulation_capex_and_legacy_backwards_compatibility() -> None:
+    """Verifies exact sum(A_i * p_i) CapEx and 100% backwards compatibility with legacy add_insulation=True."""
+    from src.analytics import CapExAssumptions, get_active_measure_keys
+
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"],
+        supply_temp_c=55.0,
+    )
+    upgrade = UpgradePackage(
+        insulation_glass_m2=18.0,
+        insulation_glass_eur_m2=195.0,
+        insulation_cavity_m2=55.0,
+        insulation_cavity_eur_m2=28.0,
+        insulation_floor_m2=45.0,
+        insulation_floor_eur_m2=42.0,
+        insulation_roof_m2=60.0,
+        insulation_roof_eur_m2=70.0,
+    )
+    active = get_active_measure_keys(existing, upgrade)
+    assert active == ["insulation_cavity", "insulation_roof", "insulation_floor", "insulation_glass"]
+
+    expected_capex = 18.0 * 195.0 + 55.0 * 28.0 + 45.0 * 42.0 + 60.0 * 70.0
+    assert measure_capex_eur("insulation_glass", existing, upgrade) == pytest.approx(18.0 * 195.0)
+    assert measure_capex_eur("insulation_cavity", existing, upgrade) == pytest.approx(55.0 * 28.0)
+    assert measure_capex_eur("insulation_floor", existing, upgrade) == pytest.approx(45.0 * 42.0)
+    assert measure_capex_eur("insulation_roof", existing, upgrade) == pytest.approx(60.0 * 70.0)
+    assert estimate_upgrade_capex_eur(existing, upgrade) == pytest.approx(expected_capex)
+
+    # Legacy API: add_insulation=True with all m^2 == 0 must preserve old single "insulation" measure
+    capex_assump = CapExAssumptions(insulation_upgrade_eur=8500.0)
+    legacy_upgrade = UpgradePackage(add_insulation=True)
+    assert get_active_measure_keys(existing, legacy_upgrade) == ["insulation"]
+    assert estimate_upgrade_capex_eur(existing, legacy_upgrade, capex_assump) == pytest.approx(8500.0)
+    base_cfg, _, cand_cfg, _, _ = resolve_baseline_and_candidate(existing, legacy_upgrade)
+    expected_legacy = apply_insulation_upgrade(
+        existing.base_house_config.model_copy(update={"supply_temp_c": 55.0}),
+        r_th_factor=SimulationAssumptions().insulation_r_th_factor,
+    )
+    assert cand_cfg.r_th_k_kw == pytest.approx(expected_legacy.r_th_k_kw)
+    assert cand_cfg.supply_temp_c == pytest.approx(expected_legacy.supply_temp_c)
+    assert base_cfg.r_th_k_kw == pytest.approx(existing.base_house_config.r_th_k_kw)
+
+
+def test_granular_insulation_waterfall_exact_additivity_all_orderings() -> None:
+    """Verifies exact additive waterfall across all 5 orderings with multiple granular insulation measures."""
+    weather_full = generate_synthetic_weather_profile(year=2030, seed=42)
+    # Contiguous 14-day winter slice (uniform 15-min spacing) for fast yet representative attribution testing
+    weather = weather_full.iloc[10 * 96 : 24 * 96].reset_index(drop=True)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    tariff = TariffConfig(tariff_type="dynamic")
+
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"],
+        supply_temp_c=55.0,
+        hp_choice="none",
+        pv_kwp=0.0,
+        battery_kwh=0.0,
+        ev_mode="none",
+    )
+    upgrade = UpgradePackage(
+        insulation_cavity_m2=55.0,
+        insulation_roof_m2=50.0,
+        insulation_glass_m2=18.0,
+        hp_upgrade="hybrid",
+        extra_pv_kwp=4.0,
+        extra_battery_kwh=7.5,
+    )
+
+    mat = run_measure_scenario_matrix(existing, upgrade, weather, base_tariff=tariff)
+    assert "insulation_cavity" in mat.measure_keys
+    assert "insulation_roof" in mat.measure_keys
+    assert "insulation_glass" in mat.measure_keys
+
+    cand_bills: dict[str, float] = {}
+    for mode in ("trias", "payback", "robustness", "capex", "custom"):
+        rep = compute_measure_attribution(
+            existing=existing,
+            upgrade=upgrade,
+            weather_df=weather,
+            market_df=market,
+            tariff_config=tariff,
+            gas_price_eur_m3=1.35,
+            ordering_mode=mode,  # type: ignore[arg-type]
+            custom_order=["pv", "insulation_glass", "heat_pump", "insulation_cavity", "battery", "insulation_roof"],
+            scenario_matrix=mat if mode == "robustness" else None,
+        )
+        step_keys = [s.measure_key for s in rep.sequential_steps]
+        assert set(step_keys) == {
+            "insulation_cavity",
+            "insulation_roof",
+            "insulation_glass",
+            "heat_pump",
+            "pv",
+            "battery",
+        }
+        # Exact telescoping additivity to < EUR 0.02
+        step_sum = sum(s.annual_savings_eur for s in rep.sequential_steps)
+        assert step_sum == pytest.approx(rep.total_savings_eur, abs=0.02)
+        cand_bills[mode] = rep.candidate_bill_eur
+
+        # Verify granular insulation physical summaries include m^2 and Delta_UA
+        for s in rep.sequential_steps:
+            if s.measure_key.startswith("insulation_"):
+                assert "m²" in s.physical_summary
+                assert "ΔUA" in s.physical_summary
+                assert "CapEx" in s.physical_summary
+
+    # Every ordering must reach the exact same final candidate bill (strict order-independence)
+    ref_bill = cand_bills["trias"]
+    for mode, bill in cand_bills.items():
+        assert bill == pytest.approx(ref_bill, abs=0.02), f"Order {mode} drifted: {bill} vs {ref_bill}"
+
+
+def test_profile_store_persists_granular_insulation_keys(tmp_path: Path) -> None:
+    """Verifies that the new granular m^2 insulation UI keys round-trip cleanly via profile_store."""
+    store_path = tmp_path / "test_user_houses.json"
+    state = {
+        "ex_input_mode": "custom_specs",
+        "ex_c_period": "1945–1974",
+        "up_ins_glass_m2": 20.0,
+        "up_ins_glass_eur_m2": 185.0,
+        "up_ins_cavity_m2": 50.0,
+        "up_ins_cavity_eur_m2": 32.0,
+        "up_ins_floor_m2": 45.0,
+        "up_ins_floor_eur_m2": 48.0,
+        "up_ins_roof_m2": 60.0,
+        "up_ins_roof_eur_m2": 68.0,
+        "up_ins_build_period": "1945–1974",
+    }
+    save_house_profile("Granulair", state, store_path=store_path)
+    loaded = load_house_profile("Granulair", store_path=store_path)
+    assert loaded is not None
+    for k, v in state.items():
+        assert loaded[k] == v
+
+
+def test_cbs_jan1_fixed_tariffs_2020_2026_and_portfolio_profile_factor() -> None:
+    """Verifies official CBS StatLine 85592NED/84672NED 1-Jan fixed tariffs (2020-2026),
+    updated 0.025 EUR/kWh hedging markup, and representative portfolio profile factor >= 1.10x."""
+    from src.analytics import (
+        DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH,
+        HISTORICAL_NL_TAX_REGIMES,
+        build_representative_portfolio_import_kw,
+        cbs_fixed_gas_to_consumer_price_series,
+    )
+    from src.analytics.simulation_runner import _generate_base_load_and_ev_schedule
+
+    assert DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH == pytest.approx(0.025)
+    assert set(HISTORICAL_NL_TAX_REGIMES.keys()) == {2020, 2021, 2022, 2023, 2024, 2025, 2026}
+
+    expected_elec = {
+        2020: 0.0620,
+        2021: 0.0546,
+        2022: 0.1038,
+        2023: 0.2164,
+        2024: 0.1651,
+        2025: 0.1313,
+        2026: 0.1237,
+    }
+    expected_gas = {
+        2020: 0.2600,
+        2021: 0.2298,
+        2022: 0.4162,
+        2023: 0.7632,
+        2024: 0.5769,
+        2025: 0.5233,
+        2026: 0.4850,
+    }
+    for yr, elec_val in expected_elec.items():
+        reg = HISTORICAL_NL_TAX_REGIMES[yr]
+        assert reg.cbs_jan1_fixed_elec_eur_kwh == pytest.approx(elec_val, abs=1e-6)
+        assert reg.cbs_jan1_fixed_gas_eur_m3 == pytest.approx(expected_gas[yr], abs=1e-6)
+
+    assert "prijsplafond" in HISTORICAL_NL_TAX_REGIMES[2023].cbs_note.lower()
+
+    # Consumer gas price conversion from CBS bare fixed gas tariff + EB+ODE + VAT
+    reg_2023 = HISTORICAL_NL_TAX_REGIMES[2023]
+    gas_2023 = cbs_fixed_gas_to_consumer_price_series(
+        reg_2023.cbs_jan1_fixed_gas_eur_m3,
+        gas_energy_tax_eur_m3=reg_2023.gas_energy_tax_eur_m3,
+        vat_rate_or_series=0.21,
+    )
+    assert float(gas_2023) == pytest.approx((0.7632 + 0.4898) * 1.21, abs=1e-4)
+
+    # Portfolio profile factor on 2030 scenario must be >= 1.10x and strictly above base_load_kw alone
+    weather_2030 = generate_synthetic_weather_profile(year=2030, seed=42)
+    market_2030 = run_market_simulation(MARKET_PRESETS["2030"], weather_2030)
+    base_load, _, _ = _generate_base_load_and_ev_schedule(weather_2030["timestamp"], has_ev=False, base_load_scale=1.0)
+    portfolio_import = build_representative_portfolio_import_kw(weather_2030, base_load)
+
+    epex_2030 = market_2030["epex_actual_eur_mwh"]
+    fix_base, _, fac_base = compute_market_fair_fixed_price_eur_kwh(base_load, epex_2030)
+    fix_port, prof_port, fac_port = compute_market_fair_fixed_price_eur_kwh(
+        base_load,
+        epex_2030,
+        portfolio_import_kw=portfolio_import,
+    )
+
+    assert fac_port >= 1.10
+    assert fac_port > fac_base + 0.05
+    assert fix_port == pytest.approx(prof_port + DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH, abs=1e-4)
+    assert fix_port > fix_base
+
+
+
+
+
 

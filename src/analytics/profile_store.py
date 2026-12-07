@@ -44,6 +44,15 @@ EXISTING_HOUSE_KEYS: tuple[str, ...] = (
 UPGRADE_AND_CONTRACT_KEYS: tuple[str, ...] = (
     # Upgrade package
     "up_insulation",
+    "up_ins_glass_m2",
+    "up_ins_glass_eur_m2",
+    "up_ins_cavity_m2",
+    "up_ins_cavity_eur_m2",
+    "up_ins_floor_m2",
+    "up_ins_floor_eur_m2",
+    "up_ins_roof_m2",
+    "up_ins_roof_eur_m2",
+    "up_ins_build_period",
     "up_hp_upgrade",
     "up_target_hp_kw",
     "up_target_supply_temp",

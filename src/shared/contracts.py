@@ -21,6 +21,8 @@ STEPS_PER_HOUR: Final[int] = 4
 QUARTERS_PER_DAY: Final[int] = 96
 DAYS_PER_YEAR: Final[int] = 365
 QUARTERS_PER_YEAR: Final[int] = 35040  # 365 * 96
+QUARTERS_PER_LEAP_YEAR: Final[int] = 35136  # 366 * 96
+VALID_ANNUAL_QUARTERS: Final[tuple[int, ...]] = (QUARTERS_PER_YEAR, QUARTERS_PER_LEAP_YEAR)
 DEFAULT_TIMEZONE: Final[str] = "Europe/Amsterdam"
 
 
@@ -107,6 +109,7 @@ def validate_weather_dataframe(
     df: pd.DataFrame,
     expected_rows: Optional[int] = None,
     check_time_delta: bool = True,
+    allow_partial: bool = False,
 ) -> pd.DataFrame:
     """Validates that a DataFrame conforms strictly to the WeatherDataFrame schema.
 
@@ -115,9 +118,12 @@ def validate_weather_dataframe(
     df : pd.DataFrame
         DataFrame to validate.
     expected_rows : Optional[int], default None
-        If provided, enforces exact row count (e.g. 35040 for 1 year).
+        If provided, enforces exact row count (e.g. 35040 for 1 year, 35136 for a leap year),
+        or maximum row count when ``allow_partial=True``.
     check_time_delta : bool, default True
-        If True, validates that timestamps are monotonic with step = 15 minutes.
+        If True, validates that timestamps are monotonic with step = 15 minutes (in UTC).
+    allow_partial : bool, default False
+        If True, permits partial-year datasets (e.g. YTD) with at least 1 row.
 
     Returns
     -------
@@ -138,7 +144,12 @@ def validate_weather_dataframe(
     if missing_cols:
         raise ValueError(f"WeatherDataFrame missing required columns: {sorted(missing_cols)}")
 
-    if expected_rows is not None and len(df) != expected_rows:
+    if allow_partial:
+        if len(df) < 1:
+            raise ValueError("Partial WeatherDataFrame must contain at least 1 row")
+        if expected_rows is not None and len(df) > expected_rows:
+            raise ValueError(f"Partial WeatherDataFrame has {len(df)} rows, exceeding max {expected_rows}")
+    elif expected_rows is not None and len(df) != expected_rows:
         raise ValueError(f"Expected exactly {expected_rows} rows, found {len(df)}")
 
     # Check for NaN / Inf (required + any present optional columns)
@@ -159,7 +170,11 @@ def validate_weather_dataframe(
             raise ValueError(f"Failed to parse 'timestamp' as datetime: {e}") from e
 
     if check_time_delta and len(df) > 1:
-        time_diffs = df[WeatherColumns.TIMESTAMP].diff().iloc[1:]
+        ts_series = df[WeatherColumns.TIMESTAMP]
+        if ts_series.dt.tz is not None:
+            time_diffs = ts_series.dt.tz_convert("UTC").diff().iloc[1:]
+        else:
+            time_diffs = ts_series.diff().iloc[1:]
         expected_td = pd.Timedelta(minutes=15)
         if not (time_diffs == expected_td).all():
             non_15m = time_diffs[time_diffs != expected_td]
@@ -194,8 +209,14 @@ class WeatherDataFrame:
         df: pd.DataFrame,
         expected_rows: Optional[int] = None,
         check_time_delta: bool = True,
+        allow_partial: bool = False,
     ) -> pd.DataFrame:
-        return validate_weather_dataframe(df, expected_rows=expected_rows, check_time_delta=check_time_delta)
+        return validate_weather_dataframe(
+            df,
+            expected_rows=expected_rows,
+            check_time_delta=check_time_delta,
+            allow_partial=allow_partial,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -321,12 +342,17 @@ class MarketOutputColumns:
     RESIDUAL_LOAD_GW: Final[str] = "residual_load_gw"
     EPEX_ACTUAL_EUR_MWH: Final[str] = "epex_actual_eur_mwh"
     EPEX_FORECAST_EUR_MWH: Final[str] = "epex_forecast_eur_mwh"
+    TTF_GAS_EUR_MWH: Final[str] = "ttf_gas_eur_mwh"
 
     REQUIRED_COLUMNS: Final[list[str]] = [
         TIMESTAMP,
         RESIDUAL_LOAD_GW,
         EPEX_ACTUAL_EUR_MWH,
         EPEX_FORECAST_EUR_MWH,
+    ]
+
+    OPTIONAL_COLUMNS: Final[list[str]] = [
+        TTF_GAS_EUR_MWH,
     ]
 
 
@@ -339,12 +365,18 @@ class MarketOutputRecord(BaseModel):
     residual_load_gw: float = Field(description="Net residual load before storage/import dispatch [GW]")
     epex_actual_eur_mwh: float = Field(description="Realized EPEX day-ahead spot price [EUR/MWh]")
     epex_forecast_eur_mwh: float = Field(description="Day-ahead forecasted EPEX price [EUR/MWh]")
+    ttf_gas_eur_mwh: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description="Optional time-varying TTF natural gas wholesale price [EUR/MWh_th]",
+    )
 
 
 def validate_market_output_frame(
     df: pd.DataFrame,
     expected_rows: Optional[int] = None,
     check_time_delta: bool = True,
+    allow_partial: bool = False,
 ) -> pd.DataFrame:
     """Validates that a DataFrame conforms strictly to the MarketOutputFrame schema.
 
@@ -353,9 +385,11 @@ def validate_market_output_frame(
     df : pd.DataFrame
         DataFrame to validate.
     expected_rows : Optional[int], default None
-        Enforces exact row count if specified.
+        Enforces exact row count if specified (or max rows when ``allow_partial=True``).
     check_time_delta : bool, default True
-        Enforces uniform 15-minute spacing.
+        Enforces uniform 15-minute spacing (in UTC).
+    allow_partial : bool, default False
+        If True, permits partial-year datasets (e.g. YTD) with at least 1 row.
 
     Returns
     -------
@@ -369,15 +403,25 @@ def validate_market_output_frame(
     if missing_cols:
         raise ValueError(f"MarketOutputFrame missing required columns: {sorted(missing_cols)}")
 
-    if expected_rows is not None and len(df) != expected_rows:
+    if allow_partial:
+        if len(df) < 1:
+            raise ValueError("Partial MarketOutputFrame must contain at least 1 row")
+        if expected_rows is not None and len(df) > expected_rows:
+            raise ValueError(f"Partial MarketOutputFrame has {len(df)} rows, exceeding max {expected_rows}")
+    elif expected_rows is not None and len(df) != expected_rows:
         raise ValueError(f"Expected {expected_rows} rows, found {len(df)}")
 
-    for col in MarketOutputColumns.REQUIRED_COLUMNS:
+    present_optional = [c for c in MarketOutputColumns.OPTIONAL_COLUMNS if c in df.columns]
+    for col in MarketOutputColumns.REQUIRED_COLUMNS + present_optional:
         if df[col].isna().any():
             nan_count = df[col].isna().sum()
             raise ValueError(f"Column '{col}' in MarketOutputFrame contains {nan_count} NaN values")
         if col != MarketOutputColumns.TIMESTAMP and np.isinf(df[col]).any():
             raise ValueError(f"Column '{col}' in MarketOutputFrame contains infinite values")
+
+    if MarketOutputColumns.TTF_GAS_EUR_MWH in df.columns:
+        if (df[MarketOutputColumns.TTF_GAS_EUR_MWH] <= 0.0).any():
+            raise ValueError("Column 'ttf_gas_eur_mwh' in MarketOutputFrame must be strictly positive")
 
     if not pd.api.types.is_datetime64_any_dtype(df[MarketOutputColumns.TIMESTAMP]):
         try:
@@ -387,7 +431,11 @@ def validate_market_output_frame(
             raise ValueError(f"Failed to parse 'timestamp' as datetime: {e}") from e
 
     if check_time_delta and len(df) > 1:
-        time_diffs = df[MarketOutputColumns.TIMESTAMP].diff().iloc[1:]
+        ts_series = df[MarketOutputColumns.TIMESTAMP]
+        if ts_series.dt.tz is not None:
+            time_diffs = ts_series.dt.tz_convert("UTC").diff().iloc[1:]
+        else:
+            time_diffs = ts_series.diff().iloc[1:]
         expected_td = pd.Timedelta(minutes=15)
         if not (time_diffs == expected_td).all():
             non_15m = time_diffs[time_diffs != expected_td]
@@ -407,8 +455,14 @@ class MarketOutputFrame:
         df: pd.DataFrame,
         expected_rows: Optional[int] = None,
         check_time_delta: bool = True,
+        allow_partial: bool = False,
     ) -> pd.DataFrame:
-        return validate_market_output_frame(df, expected_rows=expected_rows, check_time_delta=check_time_delta)
+        return validate_market_output_frame(
+            df,
+            expected_rows=expected_rows,
+            check_time_delta=check_time_delta,
+            allow_partial=allow_partial,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -631,6 +685,10 @@ class TariffConfig(BaseModel):
         default=None,
         ge=0.0,
         description="Bare electricity commodity price if tariff_type == 'fixed' [EUR/kWh]",
+    )
+    net_metering_enabled: bool = Field(
+        default=False,
+        description="Enable historical Dutch annual net metering (salderingsregeling). Default False (post-2027).",
     )
 
     @model_validator(mode="after")

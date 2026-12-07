@@ -6,3 +6,4 @@ scipy>=1.11.0
 plotly>=5.18.0
 streamlit>=1.45.0
 requests>=2.31.0
+pyarrow>=14.0.0

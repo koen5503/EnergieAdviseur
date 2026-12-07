@@ -1,0 +1,158 @@
+{
+  "updated_at": "2026-12-07T15:20:35+00:00",
+  "periods": [
+    {
+      "period": "ttm",
+      "label": "TTM (laatste 12 mnd: 2025-12-07 t/m 2026-12-07)",
+      "file": "nl_ttm.parquet",
+      "rows": 35040,
+      "is_partial": false,
+      "start_date": "2025-12-07",
+      "end_date": "2026-12-07",
+      "updated_at": "2026-12-07T15:20:35+00:00",
+      "sources": {
+        "derived_from": "nl_2020.parquet, nl_2021.parquet, nl_2022.parquet, nl_2023.parquet, nl_2024.parquet, nl_2025.parquet, nl_2026_ytd.parquet"
+      }
+    },
+    {
+      "period": "2026_ytd",
+      "label": "2026 YTD (2026-01-01 t/m 2026-12-07)",
+      "file": "nl_2026_ytd.parquet",
+      "rows": 32640,
+      "is_partial": true,
+      "start_date": "2026-01-01",
+      "end_date": "2026-12-07",
+      "updated_at": "2026-12-07T15:20:35+00:00",
+      "sources": {
+        "weather": "KNMI station 260 (De Bilt)",
+        "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
+        "nl_load": "ENTSO-E A65",
+        "nl_pv": "NED.nl Solar",
+        "nl_wind_onshore": "NED.nl Wind",
+        "nl_wind_offshore": "NED.nl WindOffshoreC",
+        "de_wind": "ENTSO-E A75 DE_LU",
+        "ttf": "Yahoo Finance TTF=F"
+      }
+    },
+    {
+      "period": "2025",
+      "label": "2025",
+      "file": "nl_2025.parquet",
+      "rows": 35040,
+      "is_partial": false,
+      "start_date": "2025-01-01",
+      "end_date": "2026-01-01",
+      "updated_at": "2026-12-07T15:20:35+00:00",
+      "sources": {
+        "weather": "KNMI station 260 (De Bilt)",
+        "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
+        "nl_load": "ENTSO-E A65",
+        "nl_pv": "NED.nl Solar",
+        "nl_wind_onshore": "NED.nl Wind",
+        "nl_wind_offshore": "NED.nl WindOffshoreC",
+        "de_wind": "ENTSO-E A75 DE_LU",
+        "ttf": "Yahoo Finance TTF=F"
+      }
+    },
+    {
+      "period": "2024",
+      "label": "2024",
+      "file": "nl_2024.parquet",
+      "rows": 35136,
+      "is_partial": false,
+      "start_date": "2024-01-01",
+      "end_date": "2025-01-01",
+      "updated_at": "2026-12-07T15:20:35+00:00",
+      "sources": {
+        "weather": "KNMI station 260 (De Bilt)",
+        "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
+        "nl_load": "ENTSO-E A65",
+        "nl_pv": "NED.nl Solar",
+        "nl_wind_onshore": "NED.nl Wind",
+        "nl_wind_offshore": "NED.nl WindOffshoreC",
+        "de_wind": "ENTSO-E A75 DE_LU",
+        "ttf": "Yahoo Finance TTF=F"
+      }
+    },
+    {
+      "period": "2023",
+      "label": "2023",
+      "file": "nl_2023.parquet",
+      "rows": 35040,
+      "is_partial": false,
+      "start_date": "2023-01-01",
+      "end_date": "2024-01-01",
+      "updated_at": "2026-12-07T15:20:35+00:00",
+      "sources": {
+        "weather": "KNMI station 260 (De Bilt)",
+        "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
+        "nl_load": "ENTSO-E A65",
+        "nl_pv": "NED.nl Solar",
+        "nl_wind_onshore": "NED.nl Wind",
+        "nl_wind_offshore": "NED.nl WindOffshoreC",
+        "de_wind": "ENTSO-E A75 DE_LU",
+        "ttf": "Yahoo Finance TTF=F"
+      }
+    },
+    {
+      "period": "2022",
+      "label": "2022",
+      "file": "nl_2022.parquet",
+      "rows": 35040,
+      "is_partial": false,
+      "start_date": "2022-01-01",
+      "end_date": "2023-01-01",
+      "updated_at": "2026-12-07T15:20:35+00:00",
+      "sources": {
+        "weather": "KNMI station 260 (De Bilt)",
+        "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
+        "nl_load": "ENTSO-E A65",
+        "nl_pv": "NED.nl Solar",
+        "nl_wind_onshore": "NED.nl Wind",
+        "nl_wind_offshore": "NED.nl WindOffshoreC",
+        "de_wind": "ENTSO-E A75 DE_LU",
+        "ttf": "Yahoo Finance TTF=F"
+      }
+    },
+    {
+      "period": "2021",
+      "label": "2021",
+      "file": "nl_2021.parquet",
+      "rows": 35040,
+      "is_partial": false,
+      "start_date": "2021-01-01",
+      "end_date": "2022-01-01",
+      "updated_at": "2026-12-07T15:20:35+00:00",
+      "sources": {
+        "weather": "KNMI station 260 (De Bilt)",
+        "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
+        "nl_load": "ENTSO-E A65",
+        "nl_pv": "NED.nl Solar",
+        "nl_wind_onshore": "NED.nl Wind",
+        "nl_wind_offshore": "NED.nl WindOffshoreC",
+        "de_wind": "ENTSO-E A75 DE_LU",
+        "ttf": "Yahoo Finance TTF=F"
+      }
+    },
+    {
+      "period": "2020",
+      "label": "2020",
+      "file": "nl_2020.parquet",
+      "rows": 35136,
+      "is_partial": false,
+      "start_date": "2020-01-01",
+      "end_date": "2021-01-01",
+      "updated_at": "2026-12-07T15:20:35+00:00",
+      "sources": {
+        "weather": "KNMI station 260 (De Bilt)",
+        "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
+        "nl_load": "ENTSO-E A65",
+        "nl_pv": "NED.nl Solar",
+        "nl_wind_onshore": "NED.nl Wind",
+        "nl_wind_offshore": "NED.nl WindOffshoreC",
+        "de_wind": "ENTSO-E A75 DE_LU",
+        "ttf": "Yahoo Finance TTF=F"
+      }
+    }
+  ]
+}

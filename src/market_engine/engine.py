@@ -11,7 +11,8 @@ Pipeline:
 
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import dataclass
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
@@ -30,12 +31,31 @@ from src.market_engine.residual_load import (
     compute_residual_load,
 )
 from src.shared.contracts import (
+    DT_HOURS,
     MarketOutputColumns,
     MarketScenarioConfig,
+    QUARTERS_PER_LEAP_YEAR,
+    VALID_ANNUAL_QUARTERS,
     WeatherColumns,
     validate_market_output_frame,
     validate_weather_dataframe,
 )
+
+
+@dataclass(frozen=True)
+class HistoricalValidationMetrics:
+    """Validation metrics comparing WP1 simulated EPEX prices against realized historical EPEX."""
+
+    n_quarters: int
+    mae_eur_mwh: float
+    rmse_eur_mwh: float
+    bias_eur_mwh: float
+    correlation: float
+    realized_mean_eur_mwh: float
+    simulated_mean_eur_mwh: float
+    realized_negative_hours: float
+    simulated_negative_hours: float
+    negative_hours_diff: float
 
 
 class MarketEngine:
@@ -303,3 +323,135 @@ class MarketEngine:
 
         validated = validate_market_output_frame(output_df, expected_rows=len(weather_df))
         return validated, rl_result
+
+    @staticmethod
+    def from_historical_replay(
+        historical_dataset: Any,
+        allow_partial: Optional[bool] = None,
+    ) -> pd.DataFrame:
+        """Returns a validated realized ``MarketOutputFrame`` directly from a historical dataset.
+
+        Supports both ``HistoricalDataset`` objects (from ``src.shared.weather_loader``) and
+        raw ``pd.DataFrame`` inputs containing realized EPEX (and optional ``ttf_gas_eur_mwh``).
+        """
+        if hasattr(historical_dataset, "market_df"):
+            raw_df = historical_dataset.market_df.copy()
+            inferred_partial = bool(getattr(historical_dataset, "is_partial", len(raw_df) not in VALID_ANNUAL_QUARTERS))
+        elif isinstance(historical_dataset, pd.DataFrame):
+            raw_df = historical_dataset.copy()
+            inferred_partial = len(raw_df) not in VALID_ANNUAL_QUARTERS
+        else:
+            raise TypeError(
+                f"Expected HistoricalDataset or pandas DataFrame, got {type(historical_dataset).__name__}"
+            )
+
+        is_partial = inferred_partial if allow_partial is None else bool(allow_partial)
+
+        if (
+            MarketOutputColumns.EPEX_ACTUAL_EUR_MWH not in raw_df.columns
+            and "epex_eur_mwh" in raw_df.columns
+        ):
+            raw_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] = raw_df["epex_eur_mwh"].astype(float)
+        if (
+            MarketOutputColumns.EPEX_FORECAST_EUR_MWH not in raw_df.columns
+            and MarketOutputColumns.EPEX_ACTUAL_EUR_MWH in raw_df.columns
+        ):
+            raw_df[MarketOutputColumns.EPEX_FORECAST_EUR_MWH] = raw_df[
+                MarketOutputColumns.EPEX_ACTUAL_EUR_MWH
+            ].astype(float)
+        if (
+            MarketOutputColumns.RESIDUAL_LOAD_GW not in raw_df.columns
+            and WeatherColumns.NL_LOAD_GW in raw_df.columns
+        ):
+            raw_df[MarketOutputColumns.RESIDUAL_LOAD_GW] = raw_df[WeatherColumns.NL_LOAD_GW].astype(float)
+
+        cols = [
+            c
+            for c in MarketOutputColumns.REQUIRED_COLUMNS + MarketOutputColumns.OPTIONAL_COLUMNS
+            if c in raw_df.columns
+        ]
+        market_df = raw_df[cols].copy()
+        return validate_market_output_frame(
+            market_df,
+            expected_rows=QUARTERS_PER_LEAP_YEAR if is_partial else len(market_df),
+            check_time_delta=True,
+            allow_partial=is_partial,
+        )
+
+    def evaluate_historical_validation(
+        self,
+        weather_df: pd.DataFrame,
+        realized_market_df: pd.DataFrame,
+        allow_partial: Optional[bool] = None,
+    ) -> tuple[pd.DataFrame, HistoricalValidationMetrics]:
+        """Simulates EPEX prices on historical weather and compares against realized EPEX prices.
+
+        Parameters
+        ----------
+        weather_df : pd.DataFrame
+            Historical WeatherDataFrame (full year, leap year, TTM, or partial YTD).
+        realized_market_df : pd.DataFrame
+            Realized MarketOutputFrame (or DataFrame with ``timestamp`` and ``epex_actual_eur_mwh``).
+        allow_partial : Optional[bool], default None
+            Whether partial-year series are permitted. Inferred from row count if omitted.
+
+        Returns
+        -------
+        tuple[pd.DataFrame, HistoricalValidationMetrics]
+            ``(simulated_market_df, validation_metrics)``
+        """
+        is_partial = (len(weather_df) not in VALID_ANNUAL_QUARTERS) if allow_partial is None else bool(allow_partial)
+        validated_weather = validate_weather_dataframe(
+            weather_df,
+            expected_rows=QUARTERS_PER_LEAP_YEAR if is_partial else len(weather_df),
+            check_time_delta=True,
+            allow_partial=is_partial,
+        )
+        realized_df = self.from_historical_replay(realized_market_df, allow_partial=is_partial)
+
+        simulated_df = self.simulate(validated_weather)
+
+        sim_aligned = pd.DataFrame(
+            {
+                "ts_utc": pd.to_datetime(simulated_df[MarketOutputColumns.TIMESTAMP], utc=True),
+                "sim_epex": simulated_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float),
+            }
+        )
+        real_aligned = pd.DataFrame(
+            {
+                "ts_utc": pd.to_datetime(realized_df[MarketOutputColumns.TIMESTAMP], utc=True),
+                "real_epex": realized_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float),
+            }
+        )
+        merged = pd.merge(sim_aligned, real_aligned, on="ts_utc", how="inner")
+        if merged.empty:
+            raise ValueError("Geen overlappende timestamps tussen weather_df en realized_market_df.")
+
+        sim_arr = merged["sim_epex"].to_numpy(dtype=float)
+        real_arr = merged["real_epex"].to_numpy(dtype=float)
+        err = sim_arr - real_arr
+
+        mae = float(np.mean(np.abs(err)))
+        rmse = float(np.sqrt(np.mean(err ** 2)))
+        bias = float(np.mean(err))
+        if np.std(sim_arr) > 1e-12 and np.std(real_arr) > 1e-12:
+            corr = float(np.corrcoef(sim_arr, real_arr)[0, 1])
+        else:
+            corr = 0.0
+
+        real_neg_h = float(np.sum(real_arr < 0.0) * DT_HOURS)
+        sim_neg_h = float(np.sum(sim_arr < 0.0) * DT_HOURS)
+
+        metrics = HistoricalValidationMetrics(
+            n_quarters=int(len(merged)),
+            mae_eur_mwh=round(mae, 3),
+            rmse_eur_mwh=round(rmse, 3),
+            bias_eur_mwh=round(bias, 3),
+            correlation=round(corr, 4),
+            realized_mean_eur_mwh=round(float(np.mean(real_arr)), 2),
+            simulated_mean_eur_mwh=round(float(np.mean(sim_arr)), 2),
+            realized_negative_hours=round(real_neg_h, 2),
+            simulated_negative_hours=round(sim_neg_h, 2),
+            negative_hours_diff=round(sim_neg_h - real_neg_h, 2),
+        )
+        return simulated_df, metrics

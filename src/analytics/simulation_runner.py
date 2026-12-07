@@ -9,6 +9,7 @@ Streamlit updates and multi-scenario stress tests.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Literal, Optional
 
 import numpy as np
@@ -16,6 +17,7 @@ import pandas as pd
 
 from src.analytics.mca import RobustnessReport, ScenarioStressEntry, evaluate_robustness
 from src.analytics.tariffs import (
+    AnnualBillBreakdown,
     DEFAULT_BOILER_EFFICIENCY,
     DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH,
     DEFAULT_GAS_ENERGY_TAX_EUR_M3,
@@ -23,7 +25,12 @@ from src.analytics.tariffs import (
     DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
     GAS_GCV_KWH_PER_M3,
     TariffCalculator,
+    build_historical_tariff_config,
+    build_historical_vat_series,
     estimate_consumer_gas_price_eur_m3,
+    get_historical_nl_tax_regime,
+    resolve_historical_reference_year,
+    ttf_to_consumer_gas_price_series,
 )
 from src.ems_controller import EMSConfig, MpcConfig, MpcEMS, RuleBasedEMS
 from src.ems_controller.physics import compute_cop_array, compute_supply_temp_array
@@ -44,9 +51,11 @@ from src.shared.contracts import (
     HouseConfig,
     MarketOutputColumns,
     MarketScenarioConfig,
+    QUARTERS_PER_YEAR,
     TariffConfig,
     WeatherColumns,
 )
+from src.shared.weather_loader import HistoricalDataset
 
 
 @dataclass(frozen=True)
@@ -418,7 +427,7 @@ def run_house_simulation(
     house_config: HouseConfig,
     weather_df: pd.DataFrame,
     market_df: pd.DataFrame,
-    tariff_config: TariffConfig,
+    tariff_config: Optional[TariffConfig] = None,
     ems_strategy: Literal["rule_based", "cost_optimal_mpc", "self_consumption"] = "rule_based",
     use_wp2_wp3_loop: bool = False,
     perfect_foresight: bool = False,
@@ -426,6 +435,8 @@ def run_house_simulation(
     extra_pv_kwp: float = 0.0,
     extra_pv_orientation: Literal["south", "east_west", "east", "west"] = "south",
     ev_smart_charging: Optional[bool] = None,
+    gas_price_eur_m3: Optional[float] = None,
+    vat_rate_series: Optional[np.ndarray] = None,
 ) -> pd.DataFrame:
     """Simulates a residential dwelling at 15-minute resolution over the given weather/market frame.
 
@@ -457,11 +468,13 @@ def run_house_simulation(
         Optional override for smart (price/PV-aware) EV charging independent of full MPC EMS.
         If None, defaults to True when `ems_strategy == "cost_optimal_mpc"` and dynamic tariff.
     """
+    eff_tariff = tariff_config if tariff_config is not None else TariffConfig(tariff_type="dynamic")
     n = len(weather_df)
     ts = weather_df[WeatherColumns.TIMESTAMP]
     temp_out = weather_df[WeatherColumns.TEMP_OUT_C].to_numpy(dtype=float)
     ghi = weather_df[WeatherColumns.GHI_W_M2].to_numpy(dtype=float)
     epex = market_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float)
+    has_ttf_series = MarketOutputColumns.TTF_GAS_EUR_MWH in market_df.columns
     base_load, ev_connected, ev_depletion_kwh = _generate_base_load_and_ev_schedule(
         ts,
         has_ev=house_config.ev_battery_kwh > 0.0,
@@ -479,14 +492,14 @@ def run_house_simulation(
         if ems_strategy == "cost_optimal_mpc":
             ems = MpcEMS(
                 house_config=house_config,
-                tariff_config=tariff_config,
+                tariff_config=eff_tariff,
                 config=ems_cfg,
                 mpc_config=MpcConfig(perfect_foresight=perfect_foresight),
             )
         else:
             ems = RuleBasedEMS(
                 house_config=house_config,
-                tariff_config=tariff_config,
+                tariff_config=eff_tariff,
                 config=ems_cfg,
             )
         return ems.run_horizon(
@@ -527,15 +540,57 @@ def run_house_simulation(
         epex=epex,
         pv_gen=pv_gen,
         base_load=base_load,
-        tariff_config=tariff_config,
+        tariff_config=eff_tariff,
         ems_strategy=ems_strategy,
         is_hybrid=(house_config.hp_type == "hybrid"),
         has_hp=(house_config.hp_max_th_kw > 0.0),
         assumptions=assumptions,
     )
 
+    # Quarter-hourly VAT, retail electricity import price, and consumer gas price for economic hybrid switching:
+    # Switch hybrid HP to gas when P_el_import(t) > (P_gas_consumer(t) / (9.77 * eta_boiler)) * COP(t).
+    if vat_rate_series is not None:
+        vat_arr = np.asarray(vat_rate_series, dtype=float)
+        if len(vat_arr) != n:
+            raise ValueError(f"vat_rate_series length ({len(vat_arr)}) does not match weather_df ({n})")
+    else:
+        vat_arr = np.full(n, eff_tariff.vat_rate, dtype=float)
+
+    if eff_tariff.tariff_type == "dynamic":
+        el_comm_arr = epex / 1000.0
+    else:
+        fixed_p = eff_tariff.fixed_price_eur_kwh if eff_tariff.fixed_price_eur_kwh is not None else 0.15
+        el_comm_arr = np.full(n, fixed_p, dtype=float)
+    el_import_price_arr = (
+        el_comm_arr + eff_tariff.supplier_markup_eur_kwh + eff_tariff.energy_tax_eur_kwh
+    ) * (1.0 + vat_arr)
+
+    if has_ttf_series:
+        ttf_arr = market_df[MarketOutputColumns.TTF_GAS_EUR_MWH].to_numpy(dtype=float)
+        gas_price_arr = ttf_to_consumer_gas_price_series(
+            ttf_arr,
+            gas_energy_tax_eur_m3=assumptions.gas_energy_tax_eur_m3,
+            vat_rate_or_series=vat_arr,
+            supplier_margin_eur_m3=assumptions.gas_supplier_markup_eur_m3,
+        )
+    elif gas_price_eur_m3 is not None:
+        ttf_arr = None
+        gas_price_arr = np.full(n, float(gas_price_eur_m3), dtype=float)
+    else:
+        ttf_arr = None
+        default_gas_p = estimate_consumer_gas_price_eur_m3(
+            ttf_gas_eur_mwh=35.0,
+            gas_energy_tax_eur_m3=assumptions.gas_energy_tax_eur_m3,
+            supplier_markup_eur_m3=assumptions.gas_supplier_markup_eur_m3,
+            vat_rate=eff_tariff.vat_rate,
+        )
+        gas_price_arr = np.full(n, default_gas_p, dtype=float)
+
+    gas_eq_el_threshold_arr = (gas_price_arr / (GAS_GCV_KWH_PER_M3 * assumptions.boiler_efficiency)) * cop_arr
+    hybrid_price_switch_arr = el_import_price_arr > gas_eq_el_threshold_arr
+
     # Rolling daily price thresholds for MPC and/or smart EV charging
-    is_dynamic = tariff_config.tariff_type == "dynamic"
+    is_dynamic = eff_tariff.tariff_type == "dynamic"
     is_mpc = ems_strategy == "cost_optimal_mpc" and is_dynamic
     smart_ev = is_mpc if ev_smart_charging is None else bool(ev_smart_charging)
     if (is_mpc or (smart_ev and is_dynamic)) and n >= 96:
@@ -587,7 +642,7 @@ def run_house_simulation(
     ev_kwh = house_config.ev_battery_kwh
     ev_max_kw = house_config.ev_max_kw
     fuse_kw = house_config.main_fuse_kw
-    cap_tariff_active = tariff_config.capacity_tariff_eur_kw_month > 0.0
+    cap_tariff_active = eff_tariff.capacity_tariff_eur_kw_month > 0.0
     soft_peak_cap = min(fuse_kw, 5.5) if (cap_tariff_active and is_mpc) else fuse_kw
     rte = assumptions.battery_one_way_eff
     bivalent_temp = assumptions.hybrid_bivalent_temp_c
@@ -624,8 +679,8 @@ def run_house_simulation(
         dhw_leg_el_kw = float(dhw_leg_el_sched[t])
 
         if hp_max_th > 0.0 and q_need_th > 0.0:
-            if is_hybrid and (temp_out[t] < bivalent_temp or (is_mpc and epex[t] > 180.0)):
-                # Bivalent switch / peak-price switch: HP supplies partial base, gas boiler covers rest
+            if is_hybrid and (temp_out[t] < bivalent_temp or (is_mpc and hybrid_price_switch_arr[t])):
+                # Bivalent switch / economic gas-vs-HP switch: HP supplies partial base, gas boiler covers rest
                 q_hp_th = min(q_need_th, hp_max_th * 0.45)
                 q_backup_th = max(0.0, q_need_th - q_hp_th)
             else:
@@ -711,7 +766,7 @@ def run_house_simulation(
         # Smart PV export curtailment when export credit is negative (avoid paying to feed in)
         pv_curtail = 0.0
         if is_mpc and net_attempt < 0.0 and pv_gen[t] > 0.0:
-            export_credit = (epex[t] / 1000.0) - tariff_config.feed_in_fee_eur_kwh
+            export_credit = (epex[t] / 1000.0) - eff_tariff.feed_in_fee_eur_kwh
             if export_credit < 0.0:
                 pv_curtail = min(pv_gen[t], -net_attempt)
                 net_attempt += pv_curtail
@@ -801,37 +856,192 @@ def run_house_simulation(
         ev_charge_arr[t] = ev_charge_kw
         pv_curtail_arr[t] = pv_curtail
 
-    return pd.DataFrame(
+    out_data: dict[str, object] = {
+        "timestamp": ts.reset_index(drop=True),
+        "epex_actual_eur_mwh": epex,
+        "t_air_c": np.round(t_air, 2),
+        "t_mass_c": np.round(t_mass, 2),
+        "battery_soc": np.round(batt_soc, 4),
+        "ev_soc": np.round(ev_soc, 4),
+        "ev_connected": ev_connected,
+        "grid_import_kw": np.round(grid_import, 3),
+        "grid_export_kw": np.round(grid_export, 3),
+        "net_grid_kw": np.round(grid_import - grid_export, 3),
+        "pv_gen_kw": np.round(pv_gen, 3),
+        "base_load_kw": np.round(base_load, 3),
+        "backup_heat_kw": np.round(backup_heat, 3),
+        "fuse_clamped": fuse_clamped,
+        "q_heat_demand_kw_th": np.round(q_heat_demand, 3),
+        "hp_th_kw": np.round(hp_th_arr, 3),
+        "hp_el_kw": np.round(hp_el_arr, 3),
+        "hp_backup_el_kw": np.round(hp_backup_el_arr, 3),
+        "dhw_gas_kw_th": np.round(dhw_gas_arr, 3),
+        "dhw_hp_th_kw": np.round(dhw_hp_th_arr, 3),
+        "dhw_hp_el_kw": np.round(dhw_hp_el_arr, 3),
+        "dhw_legionella_el_kw": np.round(dhw_leg_el_arr, 3),
+        "cop": np.round(cop_arr, 3),
+        "supply_temp_actual_c": np.round(supply_temp_actual, 2),
+        "battery_charge_kw": np.round(batt_charge_arr, 3),
+        "ev_charge_kw": np.round(ev_charge_arr, 3),
+        "pv_curtail_kw": np.round(pv_curtail_arr, 3),
+    }
+    if ttf_arr is not None:
+        out_data["ttf_gas_eur_mwh"] = np.round(ttf_arr, 3)
+    if vat_rate_series is not None:
+        out_data["vat_rate"] = np.round(vat_arr, 4)
+
+    return pd.DataFrame(out_data)
+
+
+def detect_interesting_zoom_weeks(
+    weather_df: pd.DataFrame,
+    market_df: pd.DataFrame,
+    window_days: int = 7,
+) -> dict[str, tuple[date, date]]:
+    """Automatically detects the coldest/most-expensive and sunniest/cheapest 7-day periods.
+
+    Works on full-year (35,040 / 35,136 rows) as well as partial YTD slices.
+
+    Returns
+    -------
+    dict[str, tuple[date, date]]
+        Dictionary with keys ``"cold_expensive"`` and ``"sunny_cheap"``, each mapping to
+        an inclusive ``(start_date, end_date)`` tuple within ``weather_df``.
+    """
+    if len(weather_df) == 0 or len(market_df) == 0:
+        raise ValueError("weather_df and market_df must be non-empty")
+
+    n = min(len(weather_df), len(market_df))
+    ts = pd.to_datetime(weather_df[WeatherColumns.TIMESTAMP].iloc[:n])
+    daily = pd.DataFrame(
         {
-            "timestamp": ts.values,
-            "epex_actual_eur_mwh": epex,
-            "t_air_c": np.round(t_air, 2),
-            "t_mass_c": np.round(t_mass, 2),
-            "battery_soc": np.round(batt_soc, 4),
-            "ev_soc": np.round(ev_soc, 4),
-            "ev_connected": ev_connected,
-            "grid_import_kw": np.round(grid_import, 3),
-            "grid_export_kw": np.round(grid_export, 3),
-            "net_grid_kw": np.round(grid_import - grid_export, 3),
-            "pv_gen_kw": np.round(pv_gen, 3),
-            "base_load_kw": np.round(base_load, 3),
-            "backup_heat_kw": np.round(backup_heat, 3),
-            "fuse_clamped": fuse_clamped,
-            "q_heat_demand_kw_th": np.round(q_heat_demand, 3),
-            "hp_th_kw": np.round(hp_th_arr, 3),
-            "hp_el_kw": np.round(hp_el_arr, 3),
-            "hp_backup_el_kw": np.round(hp_backup_el_arr, 3),
-            "dhw_gas_kw_th": np.round(dhw_gas_arr, 3),
-            "dhw_hp_th_kw": np.round(dhw_hp_th_arr, 3),
-            "dhw_hp_el_kw": np.round(dhw_hp_el_arr, 3),
-            "dhw_legionella_el_kw": np.round(dhw_leg_el_arr, 3),
-            "cop": np.round(cop_arr, 3),
-            "supply_temp_actual_c": np.round(supply_temp_actual, 2),
-            "battery_charge_kw": np.round(batt_charge_arr, 3),
-            "ev_charge_kw": np.round(ev_charge_arr, 3),
-            "pv_curtail_kw": np.round(pv_curtail_arr, 3),
+            "day": ts.dt.date.to_numpy(),
+            "temp_out_c": weather_df[WeatherColumns.TEMP_OUT_C].iloc[:n].to_numpy(dtype=float),
+            "ghi_w_m2": weather_df[WeatherColumns.GHI_W_M2].iloc[:n].to_numpy(dtype=float),
+            "epex_eur_mwh": market_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[:n].to_numpy(dtype=float),
         }
+    ).groupby("day", sort=True, as_index=False).mean()
+
+    n_days = len(daily)
+    w = max(1, min(int(window_days), n_days))
+    days = daily["day"].tolist()
+
+    if n_days <= w:
+        full_span = (days[0], days[-1])
+        return {"cold_expensive": full_span, "sunny_cheap": full_span}
+
+    roll_temp = daily["temp_out_c"].rolling(w).mean().to_numpy(dtype=float)[w - 1 :]
+    roll_ghi = daily["ghi_w_m2"].rolling(w).mean().to_numpy(dtype=float)[w - 1 :]
+    roll_epex = daily["epex_eur_mwh"].rolling(w).mean().to_numpy(dtype=float)[w - 1 :]
+
+    def _norm(arr: np.ndarray) -> np.ndarray:
+        lo = float(np.min(arr))
+        hi = float(np.max(arr))
+        if hi - lo <= 1e-9:
+            return np.zeros_like(arr)
+        return (arr - lo) / (hi - lo)
+
+    # Coldest & most expensive 7-day window (60% coldness + 40% high EPEX)
+    cold_score = 0.60 * (1.0 - _norm(roll_temp)) + 0.40 * _norm(roll_epex)
+    cold_start_idx = int(np.argmax(cold_score))
+
+    # Sunniest & cheapest 7-day window (60% high GHI + 40% low EPEX)
+    sunny_score = 0.60 * _norm(roll_ghi) + 0.40 * (1.0 - _norm(roll_epex))
+    sunny_start_idx = int(np.argmax(sunny_score))
+
+    return {
+        "cold_expensive": (days[cold_start_idx], days[cold_start_idx + w - 1]),
+        "sunny_cheap": (days[sunny_start_idx], days[sunny_start_idx + w - 1]),
+    }
+
+
+def run_historical_house_simulation(
+    house_config: HouseConfig,
+    dataset: HistoricalDataset,
+    tariff_config: TariffConfig,
+    ems_strategy: Literal["rule_based", "cost_optimal_mpc", "self_consumption"] = "rule_based",
+    assumptions: SimulationAssumptions = SimulationAssumptions(),
+    extra_pv_kwp: float = 0.0,
+    extra_pv_orientation: Literal["south", "east_west", "east", "west"] = "south",
+    ev_smart_charging: Optional[bool] = None,
+    apply_historical_rules: bool = True,
+) -> tuple[pd.DataFrame, AnnualBillBreakdown]:
+    """Runs a house simulation and tariff evaluation directly on a validated `HistoricalDataset`.
+
+    Supports full years (35,040 rows), leap years (35,136 rows), TTM, and partial YTD slices
+    with automatic 2022 H1/H2 VAT handling, time-varying TTF gas pricing, optional historical
+    annual net metering, and pro-rata fixed charges for partial YTD periods.
+    """
+    ref_year = resolve_historical_reference_year(dataset.period)
+    regime = get_historical_nl_tax_regime(ref_year)
+    eff_tariff = build_historical_tariff_config(
+        dataset.period,
+        tariff_config,
+        apply_historical_rules=apply_historical_rules,
     )
+    vat_series = build_historical_vat_series(
+        dataset.weather_df[WeatherColumns.TIMESTAMP],
+        default_vat_rate=eff_tariff.vat_rate,
+        apply_2022_h2_reduction=apply_historical_rules,
+    )
+
+    eff_assumptions = assumptions
+    if apply_historical_rules:
+        eff_assumptions = SimulationAssumptions(
+            **{**assumptions.__dict__, "gas_energy_tax_eur_m3": regime.gas_energy_tax_eur_m3}
+        )
+
+    sim_df = run_house_simulation(
+        house_config=house_config,
+        weather_df=dataset.weather_df,
+        market_df=dataset.market_df,
+        tariff_config=eff_tariff,
+        ems_strategy=ems_strategy,
+        assumptions=eff_assumptions,
+        extra_pv_kwp=extra_pv_kwp,
+        extra_pv_orientation=extra_pv_orientation,
+        ev_smart_charging=ev_smart_charging,
+        vat_rate_series=vat_series,
+    )
+
+    gas_series: Optional[np.ndarray] = None
+    scalar_gas_price = estimate_consumer_gas_price_eur_m3(
+        ttf_gas_eur_mwh=35.0,
+        gas_energy_tax_eur_m3=eff_assumptions.gas_energy_tax_eur_m3,
+        supplier_markup_eur_m3=eff_assumptions.gas_supplier_markup_eur_m3,
+        vat_rate=eff_tariff.vat_rate,
+    )
+    if MarketOutputColumns.TTF_GAS_EUR_MWH in dataset.market_df.columns:
+        gas_series = ttf_to_consumer_gas_price_series(
+            dataset.market_df[MarketOutputColumns.TTF_GAS_EUR_MWH].to_numpy(dtype=float),
+            gas_energy_tax_eur_m3=eff_assumptions.gas_energy_tax_eur_m3,
+            vat_rate_or_series=vat_series,
+            supplier_margin_eur_m3=eff_assumptions.gas_supplier_markup_eur_m3,
+        )
+        scalar_gas_price = float(np.mean(gas_series))
+
+    period_fraction = (len(sim_df) / float(QUARTERS_PER_YEAR)) if dataset.is_partial else 1.0
+    tax_red = regime.tax_reduction_eur_year if apply_historical_rules else 0.0
+
+    calc = TariffCalculator(
+        eff_tariff,
+        gas_price_eur_m3=scalar_gas_price,
+        boiler_efficiency=eff_assumptions.boiler_efficiency,
+        gas_fixed_charges_eur_year=eff_assumptions.gas_fixed_charges_eur_year,
+        tax_reduction_eur_year=tax_red,
+        gas_energy_tax_eur_m3=eff_assumptions.gas_energy_tax_eur_m3,
+        gas_supplier_markup_eur_m3=eff_assumptions.gas_supplier_markup_eur_m3,
+        use_historical_2022_vat=apply_historical_rules,
+    )
+    bill = calc.evaluate(
+        sim_df,
+        keep_gas_connection=eff_assumptions.keep_gas_connection,
+        gas_price_series_eur_m3=gas_series,
+        vat_rate_series=vat_series,
+        period_fraction=period_fraction,
+        tax_reduction_eur_year=tax_red,
+    )
+    return sim_df, bill
 
 
 def run_robustness_stresstest(

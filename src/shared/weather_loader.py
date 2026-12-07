@@ -14,21 +14,30 @@ Provides:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
+import json
 import math
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 import numpy as np
 import pandas as pd
 
 from src.shared.contracts import (
     DEFAULT_TIMEZONE,
     DT_HOURS,
+    MarketOutputColumns,
     QUARTERS_PER_DAY,
+    QUARTERS_PER_LEAP_YEAR,
     QUARTERS_PER_YEAR,
+    VALID_ANNUAL_QUARTERS,
     WeatherColumns,
+    validate_market_output_frame,
     validate_weather_dataframe,
 )
+
+# Default offline cache directory for historical reference years (Parquet + manifest.json)
+DEFAULT_HISTORICAL_DATA_DIR: Path = Path(__file__).resolve().parents[2] / "data" / "historical"
 
 # Coordinates for De Bilt, Netherlands (KNMI Headquarters)
 LATITUDE_DEG_NL: float = 52.10
@@ -437,3 +446,269 @@ def load_knmi_entsoe_csv(
     )
 
     return validate_weather_dataframe(result_df, expected_rows=QUARTERS_PER_YEAR)
+
+
+# ---------------------------------------------------------------------------
+# Historical Reference Years Loader (Parquet Offline Cache)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class HistoricalDataset:
+    """Validated historical weather + realized market dataset loaded from offline Parquet cache."""
+
+    period: str
+    label: str
+    weather_df: pd.DataFrame
+    market_df: pd.DataFrame
+    is_partial: bool
+    start_date: str
+    end_date: str
+    updated_at: Optional[str] = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def _normalize_period_key(period: str) -> str:
+    """Normalizes a historical period identifier (e.g. '2024', '2026_ytd', 'ttm')."""
+    key = str(period).strip().lower().replace(" ", "_").replace("-", "_")
+    if key.startswith("nl_"):
+        key = key[3:]
+    if key.endswith(".parquet"):
+        key = key[:-8]
+    return key
+
+
+def _default_period_label(period_key: str, start_date: str = "", end_date: str = "") -> str:
+    """Generates a user-friendly Dutch label for a historical period."""
+    if period_key == "ttm":
+        if start_date and end_date:
+            return f"TTM (laatste 12 mnd: {start_date} t/m {end_date})"
+        return "TTM (laatste 12 mnd)"
+    if period_key.endswith("_ytd"):
+        year_part = period_key.split("_", 1)[0]
+        if start_date and end_date:
+            return f"{year_part} YTD ({start_date} t/m {end_date})"
+        return f"{year_part} YTD"
+    return period_key
+
+
+def list_available_historical_periods(
+    data_dir: Union[str, Path] = DEFAULT_HISTORICAL_DATA_DIR,
+) -> list[dict[str, Any]]:
+    """Lists all available cached historical periods from ``manifest.json`` (or directory scan).
+
+    Returns a list of dicts sorted for UI presentation (TTM first, then newest year/YTD down to oldest),
+    each containing at least: ``period``, ``label``, ``file``, ``rows``, ``is_partial``,
+    ``start_date``, ``end_date``, and ``updated_at``.
+    """
+    base_dir = Path(data_dir)
+    if not base_dir.is_dir():
+        return []
+
+    manifest_path = base_dir / "manifest.json"
+    entries: list[dict[str, Any]] = []
+
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        raw_periods = manifest.get("periods", [])
+        manifest_updated = manifest.get("updated_at")
+        if isinstance(raw_periods, dict):
+            raw_iter = [{"period": k, **v} for k, v in raw_periods.items() if isinstance(v, dict)]
+        elif isinstance(raw_periods, list):
+            raw_iter = [p for p in raw_periods if isinstance(p, dict)]
+        else:
+            raw_iter = []
+
+        for item in raw_iter:
+            period_key = _normalize_period_key(str(item.get("period", "")))
+            if not period_key:
+                continue
+            file_name = str(item.get("file") or f"nl_{period_key}.parquet")
+            parquet_path = base_dir / file_name
+            if not parquet_path.is_file():
+                continue
+            start_date = str(item.get("start_date") or "")
+            end_date = str(item.get("end_date") or "")
+            is_partial = bool(item.get("is_partial", period_key.endswith("_ytd")))
+            entries.append(
+                {
+                    "period": period_key,
+                    "label": str(item.get("label") or _default_period_label(period_key, start_date, end_date)),
+                    "file": file_name,
+                    "rows": int(item.get("rows") or 0),
+                    "is_partial": is_partial,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "updated_at": item.get("updated_at") or manifest_updated,
+                    "sources": item.get("sources", {}),
+                }
+            )
+    else:
+        # Fallback: scan nl_*.parquet directly
+        for parquet_path in sorted(base_dir.glob("nl_*.parquet")):
+            period_key = _normalize_period_key(parquet_path.stem)
+            is_partial = period_key.endswith("_ytd")
+            entries.append(
+                {
+                    "period": period_key,
+                    "label": _default_period_label(period_key),
+                    "file": parquet_path.name,
+                    "rows": 0,
+                    "is_partial": is_partial,
+                    "start_date": "",
+                    "end_date": "",
+                    "updated_at": None,
+                    "sources": {},
+                }
+            )
+
+    def _sort_key(entry: dict[str, Any]) -> tuple[int, int, str]:
+        p = entry["period"]
+        if p == "ttm":
+            return (0, 0, p)
+        if p.endswith("_ytd"):
+            try:
+                yr = int(p.split("_", 1)[0])
+            except ValueError:
+                yr = 0
+            return (1, -yr, p)
+        try:
+            yr = int(p)
+            return (2, -yr, p)
+        except ValueError:
+            return (3, 0, p)
+
+    entries.sort(key=_sort_key)
+    return entries
+
+
+def load_historical_dataset(
+    period: str,
+    data_dir: Union[str, Path] = DEFAULT_HISTORICAL_DATA_DIR,
+    timezone: str = DEFAULT_TIMEZONE,
+) -> HistoricalDataset:
+    """Loads and validates a cached historical Parquet dataset into ``WeatherDataFrame`` and ``MarketOutputFrame``.
+
+    Parameters
+    ----------
+    period : str
+        Period identifier, e.g. ``"2020"``..``"2025"``, ``"2026_ytd"``, or ``"ttm"``.
+    data_dir : Union[str, Path], default ``DEFAULT_HISTORICAL_DATA_DIR``
+        Directory containing ``nl_<period>.parquet`` and optional ``manifest.json``.
+    timezone : str, default ``"Europe/Amsterdam"``
+        Target timezone for output timestamps (aligned in UTC first to avoid DST anomalies).
+
+    Returns
+    -------
+    HistoricalDataset
+        Dataclass containing validated ``weather_df`` and ``market_df`` plus period metadata.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the requested historical Parquet file does not exist.
+    ValueError
+        If the loaded Parquet fails WeatherDataFrame or MarketOutputFrame schema validation.
+    """
+    base_dir = Path(data_dir)
+    period_key = _normalize_period_key(period)
+
+    # Check manifest metadata if available
+    manifest_entry: dict[str, Any] = {}
+    for entry in list_available_historical_periods(base_dir):
+        if entry["period"] == period_key:
+            manifest_entry = entry
+            break
+
+    file_name = str(manifest_entry.get("file") or f"nl_{period_key}.parquet")
+    parquet_path = base_dir / file_name
+    if not parquet_path.is_file():
+        raise FileNotFoundError(
+            f"Historical dataset for period '{period_key}' not found at {parquet_path}. "
+            "Run scripts/fetch_historical_years.py to build the offline cache."
+        )
+
+    raw_df = pd.read_parquet(parquet_path).copy()
+    if WeatherColumns.TIMESTAMP not in raw_df.columns:
+        if isinstance(raw_df.index, pd.DatetimeIndex):
+            raw_df = raw_df.reset_index().rename(columns={raw_df.index.name or "index": WeatherColumns.TIMESTAMP})
+        else:
+            raise ValueError(f"Historical Parquet '{parquet_path}' is missing required 'timestamp' column")
+
+    # Normalize timestamps strictly via UTC before converting to Europe/Amsterdam
+    ts = pd.to_datetime(raw_df[WeatherColumns.TIMESTAMP], utc=True)
+    raw_df[WeatherColumns.TIMESTAMP] = ts.dt.tz_convert(timezone)
+    raw_df = raw_df.sort_values(WeatherColumns.TIMESTAMP).reset_index(drop=True)
+
+    n_rows = len(raw_df)
+    is_partial = bool(manifest_entry.get("is_partial", period_key.endswith("_ytd") or n_rows not in VALID_ANNUAL_QUARTERS))
+
+    # Build WeatherDataFrame
+    weather_cols = [
+        c for c in WeatherColumns.REQUIRED_COLUMNS + WeatherColumns.OPTIONAL_COLUMNS if c in raw_df.columns
+    ]
+    weather_df = raw_df[weather_cols].copy()
+    weather_df = validate_weather_dataframe(
+        weather_df,
+        expected_rows=QUARTERS_PER_LEAP_YEAR if is_partial else n_rows,
+        check_time_delta=True,
+        allow_partial=is_partial,
+    )
+    if not is_partial and n_rows not in VALID_ANNUAL_QUARTERS:
+        raise ValueError(
+            f"Full-year historical period '{period_key}' has {n_rows} rows; expected one of {VALID_ANNUAL_QUARTERS}"
+        )
+
+    # Build MarketOutputFrame
+    if MarketOutputColumns.EPEX_ACTUAL_EUR_MWH in raw_df.columns:
+        epex_actual = raw_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].astype(float)
+    elif "epex_eur_mwh" in raw_df.columns:
+        epex_actual = raw_df["epex_eur_mwh"].astype(float)
+    else:
+        raise ValueError(
+            f"Historical Parquet '{parquet_path}' must contain '{MarketOutputColumns.EPEX_ACTUAL_EUR_MWH}' or 'epex_eur_mwh'"
+        )
+
+    if MarketOutputColumns.EPEX_FORECAST_EUR_MWH in raw_df.columns:
+        epex_forecast = raw_df[MarketOutputColumns.EPEX_FORECAST_EUR_MWH].astype(float)
+    else:
+        epex_forecast = epex_actual.copy()
+
+    if MarketOutputColumns.RESIDUAL_LOAD_GW in raw_df.columns:
+        residual_load = raw_df[MarketOutputColumns.RESIDUAL_LOAD_GW].astype(float)
+    else:
+        residual_load = raw_df[WeatherColumns.NL_LOAD_GW].astype(float)
+
+    market_dict: dict[str, Any] = {
+        MarketOutputColumns.TIMESTAMP: weather_df[WeatherColumns.TIMESTAMP],
+        MarketOutputColumns.RESIDUAL_LOAD_GW: residual_load.to_numpy(),
+        MarketOutputColumns.EPEX_ACTUAL_EUR_MWH: epex_actual.to_numpy(),
+        MarketOutputColumns.EPEX_FORECAST_EUR_MWH: epex_forecast.to_numpy(),
+    }
+    if MarketOutputColumns.TTF_GAS_EUR_MWH in raw_df.columns:
+        market_dict[MarketOutputColumns.TTF_GAS_EUR_MWH] = raw_df[MarketOutputColumns.TTF_GAS_EUR_MWH].astype(float).to_numpy()
+
+    market_df = pd.DataFrame(market_dict)
+    market_df = validate_market_output_frame(
+        market_df,
+        expected_rows=QUARTERS_PER_LEAP_YEAR if is_partial else n_rows,
+        check_time_delta=True,
+        allow_partial=is_partial,
+    )
+
+    start_date = str(manifest_entry.get("start_date") or weather_df[WeatherColumns.TIMESTAMP].iloc[0].strftime("%Y-%m-%d"))
+    end_date = str(manifest_entry.get("end_date") or weather_df[WeatherColumns.TIMESTAMP].iloc[-1].strftime("%Y-%m-%d"))
+    label = str(manifest_entry.get("label") or _default_period_label(period_key, start_date, end_date))
+
+    return HistoricalDataset(
+        period=period_key,
+        label=label,
+        weather_df=weather_df,
+        market_df=market_df,
+        is_partial=is_partial,
+        start_date=start_date,
+        end_date=end_date,
+        updated_at=manifest_entry.get("updated_at"),
+        metadata=manifest_entry,
+    )

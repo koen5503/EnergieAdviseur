@@ -1320,3 +1320,272 @@ def test_load_calibrated_params_loads_2025_json_and_scales_by_year() -> None:
     # Missing file falls back cleanly to default PriceModelParams()
     p_fallback = load_calibrated_params(path="/nonexistent/calibrated_params.json")
     assert p_fallback == PriceModelParams()
+
+
+# ---------------------------------------------------------------------------
+# Historical Reference Years Pipeline & Validation Tests (Offline / Mocked)
+# ---------------------------------------------------------------------------
+def test_knmi_client_parsing_unit_conversion_and_15min_resampling() -> None:
+    """KnmiClient parses KNMI hourly bulk text, converts T/Q/FH units, and resamples to 15-min."""
+    from unittest.mock import MagicMock
+    from src.market_engine.data_gatherer import KNMI_Q_TO_W_M2, KnmiClient
+
+    sample_knmi_text = "\n".join(
+        [
+            "# BRON: KONINKLIJK NEDERLANDS METEOROLOGISCH INSTITUUT (KNMI)",
+            "# STN,YYYYMMDD,   HH,   FH,    T,    Q",
+            "#",
+            "  260,20240615,    1,   40,  100,    0",   # 00:00 UTC: 4.0 m/s, 10.0 C, 0 W/m2
+            "  260,20240615,    2,   60,  120,    0",   # 01:00 UTC: 6.0 m/s, 12.0 C, 0 W/m2
+            "  260,20240615,    3,   50,  140,   36",   # 02:00 UTC: 5.0 m/s, 14.0 C, 100.0 W/m2
+            "  260,20240615,    4,   50,  160,  108",   # 03:00 UTC: 5.0 m/s, 16.0 C, 300.0 W/m2
+            "  260,20240615,    5,   30,  180,   72",   # 04:00 UTC: 3.0 m/s, 18.0 C, 200.0 W/m2
+            "  260,20240615,   24,   20,  110,    0",   # 23:00 UTC: 2.0 m/s, 11.0 C, 0 W/m2
+        ]
+    )
+
+    parsed = KnmiClient.parse_knmi_hourly_text(sample_knmi_text)
+    assert len(parsed) == 6
+    assert str(parsed.index.tz) == "UTC"
+    assert parsed.index[0] == pd.Timestamp("2024-06-15 00:00:00", tz="UTC")
+    assert parsed.index[-1] == pd.Timestamp("2024-06-15 23:00:00", tz="UTC")
+
+    # Exact unit conversions: T in 0.1 C, Q in J/cm^2 -> W/m^2, FH in 0.1 m/s
+    assert parsed.loc[pd.Timestamp("2024-06-15 00:00:00", tz="UTC"), "temp_out_c"] == pytest.approx(10.0)
+    assert parsed.loc[pd.Timestamp("2024-06-15 00:00:00", tz="UTC"), "wind_speed_ms"] == pytest.approx(4.0)
+    assert parsed.loc[pd.Timestamp("2024-06-15 02:00:00", tz="UTC"), "ghi_w_m2"] == pytest.approx(36.0 * KNMI_Q_TO_W_M2)
+    assert parsed.loc[pd.Timestamp("2024-06-15 03:00:00", tz="UTC"), "ghi_w_m2"] == pytest.approx(300.0)
+
+    # Test HTTP POST wrapper via mocked session
+    mock_session = MagicMock()
+    mock_resp = MagicMock(status_code=200, text=sample_knmi_text)
+    mock_session.post.return_value = mock_resp
+    client = KnmiClient(station=260, session=mock_session)
+    fetched = client.fetch_hourly_weather("2024-06-15T00:00:00Z", "2024-06-15T05:00:00Z")
+    assert len(fetched) == 5
+    mock_session.post.assert_called_once()
+
+    # Resample 5-hour window to 15-min UTC grid (20 quarters)
+    target_utc = pd.date_range("2024-06-15 00:00:00", periods=20, freq="15min", tz="UTC")
+    res_15 = KnmiClient.resample_to_15min(fetched, target_utc)
+    assert len(res_15) == 20
+    assert not res_15.isna().any().any()
+
+    # Linear interpolation check for temp_out_c and wind_speed_ms between 00:00 and 01:00
+    assert res_15.loc[pd.Timestamp("2024-06-15 00:15:00", tz="UTC"), "temp_out_c"] == pytest.approx(10.5)
+    assert res_15.loc[pd.Timestamp("2024-06-15 00:30:00", tz="UTC"), "temp_out_c"] == pytest.approx(11.0)
+    assert res_15.loc[pd.Timestamp("2024-06-15 00:30:00", tz="UTC"), "wind_speed_ms"] == pytest.approx(5.0)
+
+    # Non-negative, zero-at-night, and energy-preserving hourly mean check for ghi_w_m2
+    assert (res_15["ghi_w_m2"] >= 0.0).all()
+    assert (res_15["ghi_w_m2"].iloc[0:8] == 0.0).all()  # Hours 00:00 and 01:00 had Q=0
+    # Hours 02:00 (100 W/m2), 03:00 (300 W/m2), 04:00 (200 W/m2) must conserve hourly energy
+    assert res_15["ghi_w_m2"].iloc[8:12].mean() == pytest.approx(100.0, abs=0.05)
+    assert res_15["ghi_w_m2"].iloc[12:16].mean() == pytest.approx(300.0, abs=0.05)
+    assert res_15["ghi_w_m2"].iloc[16:20].mean() == pytest.approx(200.0, abs=0.05)
+    # Smooth within sunlit hours (not flat staircase)
+    assert len(res_15["ghi_w_m2"].iloc[8:12].unique()) > 1
+
+
+def test_align_epex_to_15min_step_constant_pt60m_and_native_pt15m() -> None:
+    """Pre-Oct 2025 PT60M EPEX uses exact step-constant forward-fill; native PT15M is preserved."""
+    from src.market_engine.data_gatherer import align_epex_to_15min
+
+    # Pre-Oct 2025 hourly PT60M prices
+    target_pt60 = pd.date_range("2024-05-10 00:00:00", periods=12, freq="15min", tz="UTC")
+    hourly_idx = pd.date_range("2024-05-10 00:00:00", periods=3, freq="1h", tz="UTC")
+    epex_pt60 = pd.Series([40.0, 120.0, -25.0], index=hourly_idx)
+
+    aligned_60 = align_epex_to_15min(epex_pt60, target_pt60)
+    # All 4 quarters of each hour MUST be strictly equal (no linear ramp between 40 and 120!)
+    assert np.array_equal(aligned_60.iloc[0:4].to_numpy(), np.array([40.0, 40.0, 40.0, 40.0]))
+    assert np.array_equal(aligned_60.iloc[4:8].to_numpy(), np.array([120.0, 120.0, 120.0, 120.0]))
+    assert np.array_equal(aligned_60.iloc[8:12].to_numpy(), np.array([-25.0, -25.0, -25.0, -25.0]))
+
+    # Post-Oct 2025 native PT15M prices
+    target_pt15 = pd.date_range("2025-10-15 00:00:00", periods=4, freq="15min", tz="UTC")
+    epex_pt15 = pd.Series([55.1, 62.4, 71.8, 48.0], index=target_pt15)
+    aligned_15 = align_epex_to_15min(epex_pt15, target_pt15)
+    assert np.allclose(aligned_15.to_numpy(), [55.1, 62.4, 71.8, 48.0])
+
+
+def test_fetch_historical_year_build_ttm_and_loader_roundtrip(tmp_path: Path) -> None:
+    """Offline end-to-end test: fetch_historical_year -> Parquet -> build_ttm_dataset -> weather_loader."""
+    from datetime import date
+    from unittest.mock import MagicMock
+
+    from src.market_engine.data_gatherer import (
+        KnmiClient,
+        build_ttm_dataset,
+        fetch_historical_year,
+    )
+    from src.shared.contracts import QUARTERS_PER_LEAP_YEAR
+    from src.shared.weather_loader import (
+        list_available_historical_periods,
+        load_historical_dataset,
+    )
+
+    def _make_mock_clients(start_utc: pd.Timestamp, end_utc: pd.Timestamp):
+        idx_h = pd.date_range(start_utc, end_utc, freq="1h", inclusive="left", tz="UTC")
+        idx_d = pd.date_range(start_utc.normalize(), end_utc.normalize(), freq="1D", inclusive="left", tz="UTC")
+        n_h = len(idx_h)
+        hours = np.arange(n_h, dtype=float)
+
+        knmi = MagicMock(spec=KnmiClient)
+        knmi.station = 260
+        knmi.fetch_hourly_weather.return_value = pd.DataFrame(
+            {
+                "temp_out_c": 10.0 + 6.0 * np.sin(2.0 * np.pi * hours / 24.0),
+                "ghi_w_m2": np.maximum(0.0, 500.0 * np.sin(np.pi * (hours % 24.0 - 6.0) / 12.0)),
+                "wind_speed_ms": 5.5 + 2.0 * np.cos(2.0 * np.pi * hours / 48.0),
+            },
+            index=idx_h,
+        )
+        knmi.resample_to_15min.side_effect = KnmiClient.resample_to_15min
+
+        entsoe = MagicMock()
+        entsoe.fetch_nl_day_ahead_prices.return_value = pd.Series(
+            60.0 + 30.0 * np.sin(2.0 * np.pi * hours / 24.0) - 80.0 * ((hours % 24.0 == 13.0).astype(float)),
+            index=idx_h,
+            name="epex_actual_eur_mwh",
+        )
+        entsoe.fetch_nl_actual_load_gw.return_value = pd.Series(
+            13.0 + 2.5 * np.sin(2.0 * np.pi * hours / 24.0),
+            index=idx_h,
+            name="nl_load_gw",
+        )
+        entsoe.fetch_de_wind_gw.return_value = pd.Series(
+            18.0 + 10.0 * np.cos(2.0 * np.pi * hours / 72.0),
+            index=idx_h,
+            name="de_wind_gw",
+        )
+
+        ned = MagicMock()
+        ned.fetch_nl_renewables.return_value = pd.DataFrame(
+            {
+                "pv_gen_gw": np.maximum(0.0, 12.0 * np.sin(np.pi * (hours % 24.0 - 6.0) / 12.0)),
+                "wind_onshore_gw": 2.5 + 1.0 * np.cos(2.0 * np.pi * hours / 48.0),
+                "wind_offshore_gw": 2.0 + 0.8 * np.sin(2.0 * np.pi * hours / 36.0),
+                "wind_gen_gw": 4.5 + 1.5 * np.cos(2.0 * np.pi * hours / 48.0),
+            },
+            index=idx_h,
+        )
+
+        ttf = MagicMock()
+        ttf.fetch_daily_ttf_eur_mwh.return_value = pd.Series(
+            36.5, index=idx_d, name="ttf_gas_eur_mwh"
+        )
+        return knmi, entsoe, ned, ttf
+
+    # 1. Full leap year 2024 (35,136 quarters)
+    knmi_24, entsoe_24, ned_24, ttf_24 = _make_mock_clients(
+        pd.Timestamp("2024-01-01 00:00:00", tz="UTC"),
+        pd.Timestamp("2025-01-01 00:00:00", tz="UTC"),
+    )
+    df_2024 = fetch_historical_year(
+        year=2024,
+        knmi_client=knmi_24,
+        entsoe_client=entsoe_24,
+        ned_client=ned_24,
+        ttf_client=ttf_24,
+    )
+    assert len(df_2024) == QUARTERS_PER_LEAP_YEAR
+    assert not df_2024.isna().any().any()
+    df_2024.to_parquet(tmp_path / "nl_2024.parquet", index=False)
+
+    # 2. Partial 2025 YTD (10 days = 960 quarters)
+    knmi_25, entsoe_25, ned_25, ttf_25 = _make_mock_clients(
+        pd.Timestamp("2025-01-01 00:00:00", tz="UTC"),
+        pd.Timestamp("2025-01-11 00:00:00", tz="UTC"),
+    )
+    df_2025_ytd = fetch_historical_year(
+        year=2025,
+        end_date=date(2025, 1, 10),
+        knmi_client=knmi_25,
+        entsoe_client=entsoe_25,
+        ned_client=ned_25,
+        ttf_client=ttf_25,
+    )
+    assert len(df_2025_ytd) == 10 * 96
+    df_2025_ytd.to_parquet(tmp_path / "nl_2025_ytd.parquet", index=False)
+
+    # 3. Build TTM dataset & manifest.json
+    ttm_df, manifest = build_ttm_dataset(
+        tmp_path,
+        sources_by_period={
+            "2024": df_2024.attrs["sources"],
+            "2025_ytd": df_2025_ytd.attrs["sources"],
+        },
+    )
+    assert len(ttm_df) == QUARTERS_PER_LEAP_YEAR  # Feb 29, 2024 is inside [2024-01-11, 2025-01-10]
+    assert (tmp_path / "nl_ttm.parquet").is_file()
+    assert (tmp_path / "manifest.json").is_file()
+    assert [p["period"] for p in manifest["periods"]] == ["ttm", "2025_ytd", "2024"]
+
+    # 4. Roundtrip through shared weather_loader
+    available = list_available_historical_periods(tmp_path)
+    assert [p["period"] for p in available] == ["ttm", "2025_ytd", "2024"]
+
+    ds_ttm = load_historical_dataset("ttm", data_dir=tmp_path)
+    assert ds_ttm.is_partial is False
+    assert len(ds_ttm.weather_df) == QUARTERS_PER_LEAP_YEAR
+    assert len(ds_ttm.market_df) == QUARTERS_PER_LEAP_YEAR
+    assert MarketOutputColumns.TTF_GAS_EUR_MWH in ds_ttm.market_df.columns
+    assert str(ds_ttm.weather_df[WeatherColumns.TIMESTAMP].dt.tz) == DEFAULT_TIMEZONE
+
+    ds_ytd = load_historical_dataset("2025_ytd", data_dir=tmp_path)
+    assert ds_ytd.is_partial is True
+    assert len(ds_ytd.weather_df) == 960
+    assert len(ds_ytd.market_df) == 960
+
+
+def test_market_engine_historical_replay_and_validation_metrics(weather_2030: pd.DataFrame) -> None:
+    """MarketEngine supports Historical Replay and WP1 Model Validation (MAE, RMSE, negative hours)."""
+    from src.market_engine.engine import HistoricalValidationMetrics
+    from src.shared.weather_loader import HistoricalDataset
+
+    cfg = _base_config(grid_battery_gwh=0.0, grid_battery_gw=0.0, forecast_noise_scale=0.0)
+    engine = MarketEngine(cfg, seed=42)
+
+    # Use a 7-day slice to test both partial-year validation and exact metric calculation
+    week_w = weather_2030.iloc[127 * 96 : 134 * 96].reset_index(drop=True)
+    sim_ref = engine.simulate(week_w)
+
+    # Construct a realized market frame with a known +10 EUR/MWh constant offset and time-varying TTF
+    realized_df = sim_ref.copy()
+    realized_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] = realized_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH] + 10.0
+    realized_df[MarketOutputColumns.EPEX_FORECAST_EUR_MWH] = realized_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH]
+    realized_df[MarketOutputColumns.TTF_GAS_EUR_MWH] = 42.5
+
+    hist_ds = HistoricalDataset(
+        period="2024_sample",
+        label="2024 sample",
+        weather_df=week_w,
+        market_df=realized_df,
+        is_partial=True,
+        start_date="2030-05-08",
+        end_date="2030-05-14",
+    )
+
+    # Mode 1: Historical Replay returns exact realized MarketOutputFrame incl. TTF
+    replayed = MarketEngine.from_historical_replay(hist_ds)
+    assert len(replayed) == len(week_w)
+    assert MarketOutputColumns.TTF_GAS_EUR_MWH in replayed.columns
+    assert np.allclose(
+        replayed[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(),
+        realized_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(),
+    )
+
+    # Mode 2: WP1 Model Validation computes exact MAE, RMSE, bias, correlation & negative hours
+    sim_out, metrics = engine.evaluate_historical_validation(week_w, replayed, allow_partial=True)
+    assert isinstance(metrics, HistoricalValidationMetrics)
+    assert len(sim_out) == len(week_w)
+    assert metrics.n_quarters == len(week_w)
+    assert metrics.mae_eur_mwh == pytest.approx(10.0, abs=1e-2)
+    assert metrics.rmse_eur_mwh == pytest.approx(10.0, abs=1e-2)
+    assert metrics.bias_eur_mwh == pytest.approx(-10.0, abs=1e-2)
+    assert metrics.correlation == pytest.approx(1.0, abs=1e-4)
+    assert metrics.simulated_negative_hours >= metrics.realized_negative_hours
+    assert metrics.negative_hours_diff == pytest.approx(
+        metrics.simulated_negative_hours - metrics.realized_negative_hours, abs=1e-2
+    )

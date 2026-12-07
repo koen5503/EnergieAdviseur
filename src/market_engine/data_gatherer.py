@@ -16,26 +16,66 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+import json
+import logging
 import os
 from pathlib import Path
 import time
-from typing import Callable, Optional, Union
+from typing import Any, Callable, Optional, Union
 import xml.etree.ElementTree as ET
 
 import numpy as np
 import pandas as pd
 import requests
+from scipy.interpolate import PchipInterpolator
 
 from src.market_engine.residual_load import (
     DE_INTERCONNECTOR_CAP_GW,
     DE_WIND_SPILLOVER_WEIGHT,
 )
-from src.shared.contracts import DEFAULT_TIMEZONE, DT_HOURS
+from src.shared.contracts import (
+    DEFAULT_TIMEZONE,
+    DT_HOURS,
+    MarketOutputColumns,
+    QUARTERS_PER_LEAP_YEAR,
+    QUARTERS_PER_YEAR,
+    VALID_ANNUAL_QUARTERS,
+    WeatherColumns,
+    validate_market_output_frame,
+    validate_weather_dataframe,
+)
+
+logger = logging.getLogger(__name__)
 
 NED_BASE_URL: str = "https://api.ned.nl/v1"
 ENTSOE_BASE_URL: str = "https://web-api.tp.entsoe.eu/api"
 YAHOO_CHART_URL: str = "https://query1.finance.yahoo.com/v8/finance/chart/TTF=F"
+KNMI_HOURLY_URL: str = "https://www.daggegevens.knmi.nl/klimatologie/uurgegevens"
+KNMI_DEFAULT_STATION: int = 260
+KNMI_Q_TO_W_M2: float = 10_000.0 / 3_600.0
+
+# Historical annual average TTF natural gas fallback [EUR/MWh_th] when Yahoo Finance has a gap
+HISTORICAL_TTF_FALLBACK_EUR_MWH: dict[int, float] = {
+    2020: 9.5,
+    2021: 47.0,
+    2022: 123.0,
+    2023: 41.0,
+    2024: 34.5,
+    2025: 38.0,
+    2026: 35.0,
+}
+
+# Approximate historical installed Dutch capacities [GW] for CF normalization / residual load fallback
+HISTORICAL_NL_CAPACITIES_GW: dict[int, dict[str, float]] = {
+    2020: {"pv": 10.2, "wind_onshore": 4.2, "wind_offshore": 2.5},
+    2021: {"pv": 14.3, "wind_onshore": 5.2, "wind_offshore": 2.5},
+    2022: {"pv": 18.8, "wind_onshore": 6.1, "wind_offshore": 2.6},
+    2023: {"pv": 24.0, "wind_onshore": 6.8, "wind_offshore": 4.0},
+    2024: {"pv": 27.0, "wind_onshore": 7.0, "wind_offshore": 4.7},
+    2025: {"pv": 29.5, "wind_onshore": 7.2, "wind_offshore": 4.7},
+    2026: {"pv": 31.5, "wind_onshore": 7.4, "wind_offshore": 5.5},
+}
 
 ENTSOE_NL_DOMAIN: str = "10YNL----------L"
 ENTSOE_DE_LU_DOMAIN: str = "10Y1001A1001A82H"
@@ -75,16 +115,33 @@ class DataQualityReport:
 
 
 def load_local_env(env_path: Optional[Union[str, Path]] = None) -> dict[str, str]:
-    """Loads key=value pairs from a local `.env` file into `os.environ` without overwriting."""
+    """Loads key=value pairs from local `.env` files into `os.environ` without overwriting.
+
+    Search order when ``env_path`` is omitted:
+    1. Current working directory ``.env``
+    2. Repository root ``.env``
+    3. Sibling worktree fallback ``../sip-wp1/.env``
+
+    Never logs or prints secret values.
+    """
     loaded: dict[str, str] = {}
-    candidates = [Path(env_path)] if env_path is not None else [
-        Path.cwd() / ".env",
-        Path(__file__).resolve().parents[2] / ".env",
-    ]
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = (
+        [Path(env_path)]
+        if env_path is not None
+        else [
+            Path.cwd() / ".env",
+            repo_root / ".env",
+            repo_root.parent / "sip-wp1" / ".env",
+        ]
+    )
+    seen: set[Path] = set()
     for path in candidates:
-        if not path.is_file():
+        resolved = path.resolve()
+        if resolved in seen or not resolved.is_file():
             continue
-        for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        seen.add(resolved)
+        for raw_line in resolved.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -92,9 +149,9 @@ def load_local_env(env_path: Optional[Union[str, Path]] = None) -> dict[str, str
             key = key.strip()
             value = value.strip().strip("\"'")
             if key and value:
-                os.environ.setdefault(key, value)
-                loaded[key] = value
-        break
+                if key not in os.environ:
+                    os.environ[key] = value
+                loaded.setdefault(key, value)
     return loaded
 
 
@@ -1243,6 +1300,737 @@ def gather_de_lu_profiles(
             df.to_csv(cache_file, index=False)
 
     return df
+
+
+# ---------------------------------------------------------------------------
+# KNMI Open Hourly Weather Client (Station 260 De Bilt, no API key required)
+# ---------------------------------------------------------------------------
+class KnmiClient:
+    """Fetches open hourly bulk weather observations from KNMI (default station 260 De Bilt)."""
+
+    def __init__(
+        self,
+        station: int = KNMI_DEFAULT_STATION,
+        session: Optional[requests.Session] = None,
+    ) -> None:
+        self.station = int(station)
+        self.session = session or requests.Session()
+
+    @staticmethod
+    def parse_knmi_hourly_text(raw_text: str) -> pd.DataFrame:
+        """Parses KNMI hourly bulk text into a UTC-indexed DataFrame (`temp_out_c`, `ghi_w_m2`, `wind_speed_ms`).
+
+        KNMI unit conversions:
+        - ``T`` [0.1 deg C] -> ``temp_out_c`` [deg C]
+        - ``Q`` [J/cm^2 per hour] -> ``ghi_w_m2`` = ``Q * 10000 / 3600`` [W/m^2], clipped >= 0
+        - ``FH`` (or ``FF``) [0.1 m/s] -> ``wind_speed_ms`` [m/s], clipped >= 0
+        - ``YYYYMMDD`` + ``HH`` (1..24 UTC, hour ending) -> interval start UTC timestamp ``(HH - 1):00 UTC``
+        """
+        header_cols: Optional[list[str]] = None
+        data_lines: list[str] = []
+
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                candidate = stripped.lstrip("#").strip()
+                parts = [p.strip().upper() for p in candidate.split(",") if p.strip()]
+                if "YYYYMMDD" in parts and "HH" in parts:
+                    header_cols = parts
+                continue
+            upper_parts = [p.strip().upper() for p in stripped.split(",")]
+            if header_cols is None and "YYYYMMDD" in upper_parts and "HH" in upper_parts:
+                header_cols = upper_parts
+                continue
+            data_lines.append(stripped)
+
+        if not data_lines:
+            return pd.DataFrame(columns=["temp_out_c", "ghi_w_m2", "wind_speed_ms"])
+
+        if header_cols is None:
+            # Default KNMI column layout when header was stripped
+            n_cols = len(data_lines[0].split(","))
+            if n_cols == 6:
+                header_cols = ["STN", "YYYYMMDD", "HH", "FH", "T", "Q"]
+            else:
+                raise DataGatherError(
+                    "KNMI uurgegevens mist kolomheader (YYYYMMDD, HH, T, Q, FH)."
+                )
+
+        rows: list[list[str]] = []
+        n_expected = len(header_cols)
+        for line in data_lines:
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < n_expected:
+                continue
+            rows.append(parts[:n_expected])
+
+        if not rows:
+            return pd.DataFrame(columns=["temp_out_c", "ghi_w_m2", "wind_speed_ms"])
+
+        raw_df = pd.DataFrame(rows, columns=header_cols)
+
+        date_str = raw_df["YYYYMMDD"].astype(str).str.strip()
+        hh_vals = pd.to_numeric(raw_df["HH"], errors="coerce")
+        valid_ts = date_str.str.len().eq(8) & hh_vals.notna()
+        raw_df = raw_df.loc[valid_ts].copy()
+        if raw_df.empty:
+            return pd.DataFrame(columns=["temp_out_c", "ghi_w_m2", "wind_speed_ms"])
+
+        hh_int = hh_vals.loc[valid_ts].astype(int)
+        # KNMI HH is 1..24 in UTC (hour ending at HH:00 UTC -> interval start at (HH-1):00 UTC)
+        timestamps_utc = pd.to_datetime(
+            raw_df["YYYYMMDD"].astype(str).str.strip(),
+            format="%Y%m%d",
+            utc=True,
+        ) + pd.to_timedelta(hh_int - 1, unit="h")
+
+        t_raw = (
+            pd.to_numeric(raw_df["T"], errors="coerce")
+            if "T" in raw_df.columns
+            else pd.Series(np.nan, index=raw_df.index, dtype=float)
+        )
+        q_raw = (
+            pd.to_numeric(raw_df["Q"], errors="coerce")
+            if "Q" in raw_df.columns
+            else pd.Series(np.nan, index=raw_df.index, dtype=float)
+        )
+        wind_col = "FH" if "FH" in raw_df.columns else ("FF" if "FF" in raw_df.columns else None)
+        fh_raw = (
+            pd.to_numeric(raw_df[wind_col], errors="coerce")
+            if wind_col is not None
+            else pd.Series(np.nan, index=raw_df.index, dtype=float)
+        )
+
+        out = pd.DataFrame(
+            {
+                "temp_out_c": (t_raw / 10.0).clip(lower=-40.0, upper=50.0).to_numpy(dtype=float),
+                "ghi_w_m2": (q_raw * KNMI_Q_TO_W_M2).clip(lower=0.0, upper=1400.0).to_numpy(dtype=float),
+                "wind_speed_ms": (fh_raw / 10.0).clip(lower=0.0, upper=75.0).to_numpy(dtype=float),
+            },
+            index=pd.DatetimeIndex(timestamps_utc, name="timestamp"),
+        )
+        out = out[~out.index.duplicated(keep="last")].sort_index()
+        return out
+
+    def fetch_hourly_weather(
+        self,
+        start: Union[str, datetime, pd.Timestamp],
+        end: Union[str, datetime, pd.Timestamp],
+        vars_str: str = "T:Q:FH",
+        max_retries: int = 3,
+    ) -> pd.DataFrame:
+        """Downloads hourly KNMI weather data for ``[start, end)`` in UTC."""
+        start_utc = _to_utc_timestamp(start)
+        end_utc = _to_utc_timestamp(end)
+        # KNMI end parameter is inclusive (YYYYMMDD24); fetch +1 hour buffer for clean boundary interpolation
+        last_inclusive = end_utc - pd.Timedelta(minutes=1)
+        payload = {
+            "stns": str(self.station),
+            "vars": vars_str,
+            "start": start_utc.strftime("%Y%m%d") + "01",
+            "end": last_inclusive.strftime("%Y%m%d") + "24",
+        }
+
+        last_err: Optional[str] = None
+        for attempt in range(max_retries):
+            try:
+                resp = self.session.post(KNMI_HOURLY_URL, data=payload, timeout=60)
+            except requests.RequestException as exc:
+                last_err = f"netwerk-/timeout-fout ({exc})"
+                if attempt < max_retries - 1:
+                    time.sleep(1.5 * (2 ** attempt))
+                    continue
+                raise DataGatherError(f"KNMI API {last_err}") from exc
+
+            if resp.status_code == 200:
+                df = self.parse_knmi_hourly_text(resp.text)
+                return df[(df.index >= start_utc) & (df.index < end_utc)]
+            if (resp.status_code == 429 or resp.status_code >= 500) and attempt < max_retries - 1:
+                time.sleep(1.5 * (2 ** attempt))
+                continue
+            raise DataGatherError(f"KNMI API fout HTTP {resp.status_code}: {resp.text[:300]}")
+
+        raise DataGatherError(f"KNMI API request mislukt na {max_retries} retries ({last_err}).")
+
+    @staticmethod
+    def resample_to_15min(
+        hourly_df: pd.DataFrame,
+        target_utc: pd.DatetimeIndex,
+    ) -> pd.DataFrame:
+        """Resamples hourly KNMI weather onto a 15-min UTC grid.
+
+        - ``temp_out_c`` & ``wind_speed_ms``: linear time interpolation.
+        - ``ghi_w_m2``: smooth, non-negative, energy-preserving interpolation (each hour's
+          4-quarter mean matches the hourly KNMI mean irradiance).
+        """
+        if hourly_df.empty:
+            raise DataGatherError("KNMI hourly DataFrame is leeg; kan niet resamplen naar 15 min.")
+
+        df = hourly_df.copy()
+        if df.index.tz is None:
+            df.index = df.index.tz_localize("UTC")
+        else:
+            df.index = df.index.tz_convert("UTC")
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+
+        # Linear time interpolation for temperature & wind speed
+        union_idx = target_utc.union(df.index)
+        temp_15 = (
+            df["temp_out_c"]
+            .reindex(union_idx)
+            .interpolate(method="time")
+            .ffill()
+            .bfill()
+            .reindex(target_utc)
+            .clip(lower=-40.0, upper=50.0)
+        )
+        wind_15 = (
+            df["wind_speed_ms"]
+            .reindex(union_idx)
+            .interpolate(method="time")
+            .ffill()
+            .bfill()
+            .reindex(target_utc)
+            .clip(lower=0.0, upper=75.0)
+        )
+
+        # Smooth, non-negative, energy-preserving interpolation for GHI
+        ghi_hourly = df["ghi_w_m2"].interpolate(method="time").ffill().bfill().clip(lower=0.0, upper=1400.0)
+        t_origin = target_utc[0]
+        # Place hourly mean at hour midpoint (+30 min) and evaluate at quarter midpoints (+7.5 min)
+        x_hr = ((ghi_hourly.index - t_origin).total_seconds() + 1800.0).to_numpy(dtype=float)
+        y_hr = ghi_hourly.to_numpy(dtype=float)
+        x_q = ((target_utc - t_origin).total_seconds() + 450.0).to_numpy(dtype=float)
+
+        if len(x_hr) >= 2:
+            pchip = PchipInterpolator(x_hr, y_hr, extrapolate=False)
+            ghi_raw = pchip(x_q)
+            nan_mask = np.isnan(ghi_raw)
+            if np.any(nan_mask):
+                ghi_raw[nan_mask] = np.interp(x_q[nan_mask], x_hr, y_hr)
+            ghi_q = np.clip(ghi_raw, 0.0, 1400.0)
+        else:
+            ghi_q = np.full(len(target_utc), float(y_hr[0]) if len(y_hr) else 0.0, dtype=float)
+
+        # Enforce exact per-hour energy conservation and zero-at-night invariant
+        hour_keys = target_utc.floor("h")
+        hourly_target_series = ghi_hourly.reindex(hour_keys.unique()).ffill().bfill().clip(lower=0.0)
+        q_series = pd.Series(ghi_q, index=target_utc, dtype=float)
+        q_hour_mean = q_series.groupby(hour_keys).transform("mean").to_numpy(dtype=float)
+        target_hour_val = hourly_target_series.reindex(hour_keys).to_numpy(dtype=float)
+
+        scale = np.ones_like(q_hour_mean, dtype=float)
+        valid_div = (target_hour_val > 1e-9) & (q_hour_mean > 1e-9)
+        np.divide(target_hour_val, q_hour_mean, out=scale, where=valid_div)
+        ghi_conserved = np.where(
+            target_hour_val <= 1e-9,
+            0.0,
+            np.where(
+                q_hour_mean > 1e-9,
+                ghi_q * scale,
+                target_hour_val,
+            ),
+        )
+        ghi_conserved = np.clip(ghi_conserved, 0.0, 1400.0)
+
+        return pd.DataFrame(
+            {
+                WeatherColumns.TEMP_OUT_C: np.round(temp_15.to_numpy(dtype=float), 2),
+                WeatherColumns.GHI_W_M2: np.round(ghi_conserved, 2),
+                WeatherColumns.WIND_SPEED_MS: np.round(wind_15.to_numpy(dtype=float), 2),
+            },
+            index=target_utc,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Year Historical Dataset Builder & TTM / Manifest Pipeline
+# ---------------------------------------------------------------------------
+def align_epex_to_15min(
+    epex_series: pd.Series,
+    target_utc: pd.DatetimeIndex,
+) -> pd.Series:
+    """Aligns ENTSO-E Day-Ahead EPEX prices onto a 15-min UTC grid.
+
+    - Pre-Oct 2025 ``PT60M`` prices are strictly step-constant forward-filled across the 4
+      quarters of each hour (NO linear interpolation).
+    - Post-Oct 2025 native ``PT15M`` prices are preserved verbatim.
+    - Residual missing gaps (if any) are forward/back-filled so 0 NaNs remain.
+    """
+    if epex_series.empty:
+        raise DataGatherError("ENTSO-E EPEX-prijsreeks is leeg.")
+    aligned = _to_15min_series(epex_series, target_utc, method="ffill", max_gap_steps=3)
+    if aligned.isna().any():
+        missing_n = int(aligned.isna().sum())
+        logger.warning("EPEX-reeks had %d ontbrekende kwartieren; aangevuld met ffill/bfill.", missing_n)
+        aligned = aligned.ffill().bfill()
+    return aligned.astype(float)
+
+
+def _physical_turbine_cf(wind_speed_ms: np.ndarray) -> np.ndarray:
+    """Normalized wind turbine power curve in [0.0, 1.0] matching `src/shared/weather_loader.py`."""
+    cf = np.zeros_like(wind_speed_ms, dtype=float)
+    ramp = (wind_speed_ms >= 3.0) & (wind_speed_ms <= 12.0)
+    cf[ramp] = ((wind_speed_ms[ramp] - 3.0) / 9.0) ** 2.7
+    rated = (wind_speed_ms > 12.0) & (wind_speed_ms <= 25.0)
+    cf[rated] = 1.0
+    storm = (wind_speed_ms > 25.0) & (wind_speed_ms <= 28.0)
+    cf[storm] = 1.0 - (wind_speed_ms[storm] - 25.0) / 3.0
+    return np.clip(cf, 0.0, 1.0)
+
+
+def _fallback_nl_load_gw(target_utc: pd.DatetimeIndex, temp_out_c: np.ndarray) -> np.ndarray:
+    """Physically consistent fallback Dutch national load [GW] derived from time & temperature."""
+    ts_local = target_utc.tz_convert(DEFAULT_TIMEZONE)
+    hour = ts_local.hour.to_numpy(dtype=float) + ts_local.minute.to_numpy(dtype=float) / 60.0
+    is_weekend = (ts_local.dayofweek.to_numpy() >= 5).astype(float)
+    diurnal = (
+        1.0
+        + 0.18 * np.sin(2.0 * np.pi * (hour - 6.0) / 24.0)
+        + 0.08 * np.sin(4.0 * np.pi * (hour - 8.0) / 24.0)
+        - 0.15 * np.exp(-((hour - 4.0) ** 2) / 4.0)
+        + 0.12 * np.exp(-((hour - 19.0) ** 2) / 3.0)
+    )
+    weekly = 1.0 - 0.18 * is_weekend
+    heating = 0.28 * np.maximum(0.0, 15.0 - temp_out_c)
+    return np.maximum(1.0, 11.5 * weekly * diurnal + heating)
+
+
+def _normalize_gen_to_cf(gen_gw: np.ndarray, nominal_cap_gw: Optional[float] = None) -> np.ndarray:
+    """Normalizes generation [GW] to a bounded capacity factor in [0.0, 1.0]."""
+    arr = np.clip(np.asarray(gen_gw, dtype=float), 0.0, None)
+    obs_max = float(np.max(arr)) if len(arr) > 0 else 0.0
+    if nominal_cap_gw is not None and nominal_cap_gw > 0.0:
+        denom = max(float(nominal_cap_gw), obs_max)
+    else:
+        denom = obs_max
+    if denom <= 1e-9:
+        return np.zeros_like(arr, dtype=float)
+    return np.clip(arr / denom, 0.0, 1.0)
+
+
+def fetch_historical_year(
+    year: int,
+    end_date: Optional[date] = None,
+    knmi_client: Optional[KnmiClient] = None,
+    entsoe_client: Optional[EntsoeClient] = None,
+    ned_client: Optional[NedClient] = None,
+    ttf_client: Optional[TtfClient] = None,
+    ned_api_key: Optional[str] = None,
+    entsoe_api_key: Optional[str] = None,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> pd.DataFrame:
+    """Fetches and assembles a validated 15-minute UTC historical dataset for a calendar year or YTD.
+
+    Combines:
+    - KNMI station 260 (De Bilt) hourly open bulk weather -> 15-min (`temp_out_c`, `ghi_w_m2`, `wind_speed_ms`)
+    - ENTSO-E Day-Ahead EPEX NL (`epex_actual_eur_mwh`, step-constant pre-Oct 2025 / native PT15M post-Oct 2025),
+      NL Actual Load (`nl_load_gw`), and DE-LU Wind (`de_wind_cf`)
+    - NED.nl Dutch Solar, Wind Onshore, and Wind Offshore (`nl_pv_cf`, `nl_wind_onshore_cf`, `nl_wind_offshore_cf`, `nl_wind_cf`)
+    - Yahoo Finance daily TTF=F natural gas (`ttf_gas_eur_mwh`, forward-filled, strictly > 0)
+
+    All columns are aligned strictly in UTC (zero DST gaps/duplicates) and validated against
+    both ``validate_weather_dataframe`` and ``validate_market_output_frame``.
+    """
+    load_local_env()
+
+    start_utc = pd.Timestamp(f"{year}-01-01 00:00:00", tz="UTC")
+    full_year_end_utc = pd.Timestamp(f"{year + 1}-01-01 00:00:00", tz="UTC")
+    today_utc = datetime.now(timezone.utc).date()
+
+    if end_date is not None:
+        end_utc = min(
+            pd.Timestamp(end_date, tz="UTC") + pd.Timedelta(days=1),
+            full_year_end_utc,
+        )
+    elif year >= today_utc.year:
+        yesterday = today_utc - timedelta(days=1)
+        end_utc = min(
+            pd.Timestamp(yesterday, tz="UTC") + pd.Timedelta(days=1),
+            full_year_end_utc,
+        )
+    else:
+        end_utc = full_year_end_utc
+
+    if end_utc <= start_utc:
+        raise ValueError(
+            f"Ongeldig datumbereik voor jaar {year}: end_utc ({end_utc}) <= start_utc ({start_utc})."
+        )
+
+    target_utc = pd.date_range(start=start_utc, end=end_utc, freq="15min", inclusive="left", tz="UTC")
+    n_rows = len(target_utc)
+    is_partial = end_utc < full_year_end_utc
+    sources: dict[str, str] = {}
+
+    def _log(msg: str) -> None:
+        if progress_callback:
+            progress_callback(msg)
+
+    # 1. KNMI Weather (Station 260 De Bilt)
+    _log(f"[{year}] KNMI: ophalen uurgegevens station 260 (De Bilt)...")
+    knmi = knmi_client or KnmiClient()
+    knmi_hourly = knmi.fetch_hourly_weather(start_utc, end_utc)
+    weather_15 = knmi.resample_to_15min(knmi_hourly, target_utc)
+    temp_out_c = weather_15[WeatherColumns.TEMP_OUT_C].to_numpy(dtype=float)
+    ghi_w_m2 = weather_15[WeatherColumns.GHI_W_M2].to_numpy(dtype=float)
+    wind_speed_ms = weather_15[WeatherColumns.WIND_SPEED_MS].to_numpy(dtype=float)
+    sources["weather"] = f"KNMI station {knmi.station} (De Bilt)"
+
+    # 2. ENTSO-E (EPEX Day-Ahead, NL Load, DE-LU Wind)
+    entsoe = entsoe_client or EntsoeClient(api_key=entsoe_api_key)
+
+    _log(f"[{year}] ENTSO-E: ophalen NL Day-Ahead EPEX-prijzen (A44)...")
+    epex_raw = entsoe.fetch_nl_day_ahead_prices(start_utc, end_utc)
+    epex_15 = align_epex_to_15min(epex_raw, target_utc)
+    sources["epex"] = "ENTSO-E A44 (PT60M step-ffill / PT15M native)"
+
+    _log(f"[{year}] ENTSO-E: ophalen NL Actual Total Load (A65)...")
+    try:
+        nl_load_raw = entsoe.fetch_nl_actual_load_gw(start_utc, end_utc)
+    except DataGatherError as exc:
+        logger.warning("[%d] ENTSO-E NL Load mislukt (%s); gebruik fysieke fallback.", year, exc)
+        nl_load_raw = pd.Series(dtype=float)
+
+    if not nl_load_raw.empty:
+        nl_load_series = (
+            _to_15min_series(nl_load_raw, target_utc, method="time", max_gap_steps=8)
+            .ffill()
+            .bfill()
+            .clip(lower=1.0, upper=50.0)
+        )
+        nl_load_gw = nl_load_series.to_numpy(dtype=float)
+        sources["nl_load"] = "ENTSO-E A65"
+    else:
+        nl_load_gw = _fallback_nl_load_gw(target_utc, temp_out_c)
+        sources["nl_load"] = "fallback_knmi_profile"
+
+    _log(f"[{year}] ENTSO-E: ophalen DE-LU Wind (A75 B18/B19)...")
+    try:
+        de_wind_raw = entsoe.fetch_de_wind_gw(start_utc, end_utc)
+    except DataGatherError as exc:
+        logger.warning("[%d] ENTSO-E DE-LU Wind mislukt (%s); gebruik fysieke fallback.", year, exc)
+        de_wind_raw = pd.Series(dtype=float)
+
+    # 3. NED.nl (NL Solar, Wind Onshore, Wind Offshore)
+    caps = HISTORICAL_NL_CAPACITIES_GW.get(year, HISTORICAL_NL_CAPACITIES_GW[2025])
+    ned_df = pd.DataFrame()
+    if ned_client is not None:
+        ned_active: Optional[NedClient] = ned_client
+    else:
+        try:
+            ned_active = NedClient(api_key=ned_api_key)
+        except ValueError:
+            ned_active = None
+            logger.warning("[%d] NED_API_KEY ontbreekt; gebruik KNMI-afgeleide CF fallback.", year)
+
+    if ned_active is not None:
+        _log(f"[{year}] NED.nl: ophalen NL Zon-PV & Wind opwek...")
+        try:
+            ned_df = ned_active.fetch_nl_renewables(start_utc, end_utc, progress_callback=progress_callback)
+        except DataGatherError as exc:
+            logger.warning("[%d] NED.nl ophalen mislukt (%s); gebruik KNMI-afgeleide CF fallback.", year, exc)
+            ned_df = pd.DataFrame()
+
+    # Physical KNMI-derived PV & Wind CFs (used directly when NED is absent or to fill NaN gaps)
+    cell_temp = temp_out_c + 0.03 * ghi_w_m2
+    temp_derate = 1.0 - 0.004 * np.maximum(0.0, cell_temp - 25.0)
+    fallback_pv_cf = np.clip((ghi_w_m2 / 1000.0) * temp_derate, 0.0, 1.0)
+    fallback_pv_cf[ghi_w_m2 <= 0.0] = 0.0
+
+    wind_smooth = pd.Series(wind_speed_ms).rolling(window=6, min_periods=1, center=True).mean().to_numpy(dtype=float)
+    fallback_won_cf = _physical_turbine_cf(np.maximum(0.1, 1.18 * wind_smooth + 0.25))
+    fallback_woff_cf = _physical_turbine_cf(np.maximum(0.1, 1.26 * wind_smooth + 1.45))
+
+    has_ned_pv = not ned_df.empty and "pv_gen_gw" in ned_df.columns and not ned_df["pv_gen_gw"].dropna().empty
+    if has_ned_pv:
+        pv_gen_s = _to_15min_series(ned_df["pv_gen_gw"], target_utc, method="time", max_gap_steps=8)
+        pv_gen_gw = pv_gen_s.fillna(pd.Series(fallback_pv_cf * caps["pv"], index=target_utc)).clip(lower=0.0).to_numpy(dtype=float)
+        nl_pv_cf = _normalize_gen_to_cf(pv_gen_gw, nominal_cap_gw=caps["pv"])
+        sources["nl_pv"] = "NED.nl Solar"
+    else:
+        nl_pv_cf = fallback_pv_cf
+        pv_gen_gw = nl_pv_cf * caps["pv"]
+        sources["nl_pv"] = "fallback_knmi_ghi"
+
+    has_ned_won = not ned_df.empty and "wind_onshore_gw" in ned_df.columns and not ned_df["wind_onshore_gw"].dropna().empty
+    if has_ned_won:
+        won_s = _to_15min_series(ned_df["wind_onshore_gw"], target_utc, method="time", max_gap_steps=8)
+        won_gw = won_s.fillna(pd.Series(fallback_won_cf * caps["wind_onshore"], index=target_utc)).clip(lower=0.0).to_numpy(dtype=float)
+        nl_wind_onshore_cf = _normalize_gen_to_cf(won_gw, nominal_cap_gw=caps["wind_onshore"])
+        sources["nl_wind_onshore"] = "NED.nl Wind"
+    else:
+        nl_wind_onshore_cf = fallback_won_cf
+        won_gw = nl_wind_onshore_cf * caps["wind_onshore"]
+        sources["nl_wind_onshore"] = "fallback_knmi_wind"
+
+    has_ned_woff = not ned_df.empty and "wind_offshore_gw" in ned_df.columns and not ned_df["wind_offshore_gw"].dropna().empty
+    if has_ned_woff:
+        woff_s = _to_15min_series(ned_df["wind_offshore_gw"], target_utc, method="time", max_gap_steps=8)
+        woff_gw = woff_s.fillna(pd.Series(fallback_woff_cf * caps["wind_offshore"], index=target_utc)).clip(lower=0.0).to_numpy(dtype=float)
+        nl_wind_offshore_cf = _normalize_gen_to_cf(woff_gw, nominal_cap_gw=caps["wind_offshore"])
+        sources["nl_wind_offshore"] = "NED.nl WindOffshoreC"
+    else:
+        nl_wind_offshore_cf = fallback_woff_cf
+        woff_gw = nl_wind_offshore_cf * caps["wind_offshore"]
+        sources["nl_wind_offshore"] = "fallback_knmi_wind"
+
+    wind_gen_gw = won_gw + woff_gw
+    total_wind_cap = caps["wind_onshore"] + caps["wind_offshore"]
+    nl_wind_cf = np.clip(
+        (caps["wind_onshore"] * nl_wind_onshore_cf + caps["wind_offshore"] * nl_wind_offshore_cf) / total_wind_cap,
+        0.0,
+        1.0,
+    )
+
+    if not de_wind_raw.empty:
+        de_wind_15 = (
+            _to_15min_series(de_wind_raw, target_utc, method="time", max_gap_steps=8)
+            .ffill()
+            .bfill()
+            .clip(lower=0.0)
+            .to_numpy(dtype=float)
+        )
+        de_wind_cf = _normalize_gen_to_cf(de_wind_15)
+        sources["de_wind"] = "ENTSO-E A75 DE_LU"
+    else:
+        de_wind_cf = np.clip(0.85 * fallback_won_cf + 0.15 * fallback_woff_cf, 0.0, 1.0)
+        sources["de_wind"] = "fallback_knmi_wind"
+
+    # 4. TTF Natural Gas (Daily Yahoo Finance TTF=F -> forward-fill to 15 min, strictly > 0)
+    _log(f"[{year}] Yahoo Finance: ophalen dagelijkse TTF-aardgasprijzen (TTF=F)...")
+    ttf_cli = ttf_client or TtfClient()
+    fallback_ttf = float(HISTORICAL_TTF_FALLBACK_EUR_MWH.get(year, 35.0))
+    try:
+        daily_ttf = ttf_cli.fetch_daily_ttf_eur_mwh(start_utc, end_utc)
+    except DataGatherError as exc:
+        logger.warning("[%d] Yahoo Finance TTF mislukt (%s); gebruik jaargemiddelde fallback %.2f EUR/MWh.", year, exc, fallback_ttf)
+        daily_ttf = pd.Series(dtype=float)
+
+    if not daily_ttf.empty:
+        s_ttf = daily_ttf.copy()
+        if s_ttf.index.tz is None:
+            s_ttf.index = s_ttf.index.tz_localize("UTC")
+        else:
+            s_ttf.index = s_ttf.index.tz_convert("UTC")
+        s_ttf = s_ttf[s_ttf > 0.0]
+        s_ttf = s_ttf[~s_ttf.index.duplicated(keep="last")].sort_index()
+        if not s_ttf.empty:
+            ttf_15 = (
+                s_ttf.reindex(target_utc.union(s_ttf.index))
+                .ffill()
+                .bfill()
+                .reindex(target_utc)
+                .fillna(fallback_ttf)
+                .clip(lower=0.01)
+                .to_numpy(dtype=float)
+            )
+            sources["ttf"] = "Yahoo Finance TTF=F"
+        else:
+            ttf_15 = np.full(n_rows, fallback_ttf, dtype=float)
+            sources["ttf"] = f"fallback_annual_mean_{year}"
+    else:
+        ttf_15 = np.full(n_rows, fallback_ttf, dtype=float)
+        sources["ttf"] = f"fallback_annual_mean_{year}"
+
+    residual_load_gw = nl_load_gw - (pv_gen_gw + wind_gen_gw)
+    epex_arr = np.round(epex_15.to_numpy(dtype=float), 2)
+
+    df = pd.DataFrame(
+        {
+            WeatherColumns.TIMESTAMP: target_utc,
+            WeatherColumns.TEMP_OUT_C: np.round(temp_out_c, 2),
+            WeatherColumns.GHI_W_M2: np.round(ghi_w_m2, 2),
+            WeatherColumns.WIND_SPEED_MS: np.round(wind_speed_ms, 2),
+            WeatherColumns.NL_LOAD_GW: np.round(nl_load_gw, 3),
+            WeatherColumns.NL_PV_CF: np.round(nl_pv_cf, 4),
+            WeatherColumns.NL_WIND_CF: np.round(nl_wind_cf, 4),
+            WeatherColumns.NL_WIND_ONSHORE_CF: np.round(nl_wind_onshore_cf, 4),
+            WeatherColumns.NL_WIND_OFFSHORE_CF: np.round(nl_wind_offshore_cf, 4),
+            WeatherColumns.DE_WIND_CF: np.round(de_wind_cf, 4),
+            MarketOutputColumns.RESIDUAL_LOAD_GW: np.round(residual_load_gw, 3),
+            MarketOutputColumns.EPEX_ACTUAL_EUR_MWH: epex_arr,
+            MarketOutputColumns.EPEX_FORECAST_EUR_MWH: epex_arr.copy(),
+            MarketOutputColumns.TTF_GAS_EUR_MWH: np.round(ttf_15, 2),
+        }
+    )
+
+    # Validate strictly against shared contracts before returning
+    weather_cols = [c for c in WeatherColumns.REQUIRED_COLUMNS + WeatherColumns.OPTIONAL_COLUMNS if c in df.columns]
+    validate_weather_dataframe(
+        df[weather_cols],
+        expected_rows=QUARTERS_PER_LEAP_YEAR if is_partial else n_rows,
+        check_time_delta=True,
+        allow_partial=is_partial,
+    )
+    market_cols = [c for c in MarketOutputColumns.REQUIRED_COLUMNS + MarketOutputColumns.OPTIONAL_COLUMNS if c in df.columns]
+    validate_market_output_frame(
+        df[market_cols],
+        expected_rows=QUARTERS_PER_LEAP_YEAR if is_partial else n_rows,
+        check_time_delta=True,
+        allow_partial=is_partial,
+    )
+
+    df.attrs["sources"] = sources
+    return df
+
+
+def _period_label(period_key: str, start_date: str, end_date: str) -> str:
+    """Formats a user-facing Dutch label matching `src/shared/weather_loader.py`."""
+    if period_key == "ttm":
+        return f"TTM (laatste 12 mnd: {start_date} t/m {end_date})"
+    if period_key.endswith("_ytd"):
+        year_part = period_key.split("_", 1)[0]
+        return f"{year_part} YTD ({start_date} t/m {end_date})"
+    return period_key
+
+
+def write_historical_manifest(
+    data_dir: Union[str, Path],
+    sources_by_period: Optional[dict[str, dict[str, str]]] = None,
+) -> dict[str, Any]:
+    """Scans ``data_dir`` for ``nl_*.parquet`` files and writes/updates ``manifest.json``."""
+    base_dir = Path(data_dir)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = base_dir / "manifest.json"
+
+    existing_sources: dict[str, dict[str, str]] = {}
+    if manifest_path.is_file():
+        try:
+            old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for item in old_manifest.get("periods", []):
+                if isinstance(item, dict) and item.get("period") and isinstance(item.get("sources"), dict):
+                    existing_sources[str(item["period"])] = dict(item["sources"])
+        except (OSError, ValueError):
+            pass
+
+    if sources_by_period:
+        for k, v in sources_by_period.items():
+            existing_sources[str(k)] = dict(v)
+
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    periods: list[dict[str, Any]] = []
+
+    for parquet_path in sorted(base_dir.glob("nl_*.parquet")):
+        stem = parquet_path.stem
+        period_key = stem[3:] if stem.startswith("nl_") else stem
+        df = pd.read_parquet(parquet_path, columns=[WeatherColumns.TIMESTAMP])
+        if df.empty:
+            continue
+        ts_local = pd.to_datetime(df[WeatherColumns.TIMESTAMP], utc=True).dt.tz_convert(DEFAULT_TIMEZONE)
+        start_date = ts_local.iloc[0].strftime("%Y-%m-%d")
+        end_date = ts_local.iloc[-1].strftime("%Y-%m-%d")
+        n_rows = len(df)
+        is_partial = period_key.endswith("_ytd") or n_rows not in VALID_ANNUAL_QUARTERS
+
+        periods.append(
+            {
+                "period": period_key,
+                "label": _period_label(period_key, start_date, end_date),
+                "file": parquet_path.name,
+                "rows": int(n_rows),
+                "is_partial": bool(is_partial),
+                "start_date": start_date,
+                "end_date": end_date,
+                "updated_at": now_iso,
+                "sources": existing_sources.get(period_key, {}),
+            }
+        )
+
+    def _sort_key(entry: dict[str, Any]) -> tuple[int, int, str]:
+        p = entry["period"]
+        if p == "ttm":
+            return (0, 0, p)
+        if p.endswith("_ytd"):
+            try:
+                return (1, -int(p.split("_", 1)[0]), p)
+            except ValueError:
+                return (1, 0, p)
+        try:
+            return (2, -int(p), p)
+        except ValueError:
+            return (3, 0, p)
+
+    periods.sort(key=_sort_key)
+    manifest: dict[str, Any] = {
+        "updated_at": now_iso,
+        "periods": periods,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest
+
+
+def build_ttm_dataset(
+    data_dir: Union[str, Path],
+    output_filename: str = "nl_ttm.parquet",
+    sources_by_period: Optional[dict[str, dict[str, str]]] = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Builds the rolling Trailing Twelve Months (TTM) dataset from cached year/YTD Parquets.
+
+    Selects the most recent 365 or 366 contiguous days (35,040 or 35,136 quarter-hours,
+    choosing 35,136 when Feb 29 falls inside the trailing 12-month window), writes
+    ``nl_ttm.parquet``, and updates ``manifest.json``.
+    """
+    base_dir = Path(data_dir)
+    if not base_dir.is_dir():
+        raise FileNotFoundError(f"Historische datamap niet gevonden: {base_dir}")
+
+    source_files = sorted(
+        p for p in base_dir.glob("nl_*.parquet") if p.name != output_filename
+    )
+    if not source_files:
+        raise DataGatherError(f"Geen jaar- of YTD-Parquet bestanden gevonden in {base_dir}.")
+
+    frames: list[pd.DataFrame] = []
+    for path in source_files:
+        df_part = pd.read_parquet(path)
+        if WeatherColumns.TIMESTAMP not in df_part.columns:
+            continue
+        df_part = df_part.copy()
+        df_part[WeatherColumns.TIMESTAMP] = pd.to_datetime(df_part[WeatherColumns.TIMESTAMP], utc=True)
+        frames.append(df_part)
+
+    if not frames:
+        raise DataGatherError("Geen geldige historische Parquet-data beschikbaar voor TTM.")
+
+    combined = pd.concat(frames, ignore_index=True)
+    combined = (
+        combined.drop_duplicates(subset=[WeatherColumns.TIMESTAMP], keep="last")
+        .sort_values(WeatherColumns.TIMESTAMP)
+        .reset_index(drop=True)
+    )
+
+    if len(combined) < QUARTERS_PER_YEAR:
+        raise DataGatherError(
+            f"Onvoldoende kwartieren voor TTM: {len(combined)} beschikbaar, minimaal {QUARTERS_PER_YEAR} vereist."
+        )
+
+    # Determine whether trailing 12-month window includes a leap day (Feb 29)
+    end_exclusive = combined[WeatherColumns.TIMESTAMP].iloc[-1] + pd.Timedelta(minutes=15)
+    one_year_ago = end_exclusive - pd.DateOffset(years=1)
+    expected_days = int((end_exclusive - one_year_ago).total_seconds() // 86400)
+    target_rows = (
+        QUARTERS_PER_LEAP_YEAR
+        if expected_days >= 366 and len(combined) >= QUARTERS_PER_LEAP_YEAR
+        else QUARTERS_PER_YEAR
+    )
+
+    ttm_df = combined.iloc[-target_rows:].reset_index(drop=True)
+
+    # Verify strict 15-min UTC continuity and schema contracts
+    weather_cols = [c for c in WeatherColumns.REQUIRED_COLUMNS + WeatherColumns.OPTIONAL_COLUMNS if c in ttm_df.columns]
+    validate_weather_dataframe(ttm_df[weather_cols], expected_rows=target_rows, check_time_delta=True)
+    market_cols = [c for c in MarketOutputColumns.REQUIRED_COLUMNS + MarketOutputColumns.OPTIONAL_COLUMNS if c in ttm_df.columns]
+    validate_market_output_frame(ttm_df[market_cols], expected_rows=target_rows, check_time_delta=True)
+
+    ttm_path = base_dir / output_filename
+    ttm_df.to_parquet(ttm_path, index=False)
+
+    merged_sources = dict(sources_by_period or {})
+    merged_sources["ttm"] = {"derived_from": ", ".join(p.name for p in source_files)}
+    manifest = write_historical_manifest(base_dir, sources_by_period=merged_sources)
+    return ttm_df, manifest
 
 
 def _cli() -> None:

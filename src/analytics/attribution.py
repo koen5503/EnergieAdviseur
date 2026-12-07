@@ -19,6 +19,11 @@ from typing import Collection, Literal, Optional, Sequence
 import numpy as np
 import pandas as pd
 
+from src.analytics.house_builder import (
+    INSULATION_MEASURES,
+    compute_measure_delta_ua_w_k,
+    get_component_u_old,
+)
 from src.analytics.mca import (
     CapExAssumptions,
     RobustnessReport,
@@ -45,10 +50,12 @@ from src.analytics.upgrade_model import (
     UpgradePackage,
     build_step_spec,
     get_active_measure_keys,
+    get_granular_insulation_areas,
     measure_capex_eur,
     measure_footprint_m2,
     measure_label,
     measure_lead_time_days,
+    resolve_build_period,
 )
 from src.shared.contracts import DT_HOURS, MarketScenarioConfig, TariffConfig
 
@@ -431,7 +438,20 @@ def _build_measure_attribution(
         _, ev_dumb_price, _ = _compute_ev_metrics(dumb_sim, prices_after, tariff_config)
 
     # Concise 1-sentence Dutch physical explanation tailored to each measure
-    if measure_key == "insulation":
+    if measure_key in INSULATION_MEASURES:
+        spec = INSULATION_MEASURES[measure_key]
+        bp = resolve_build_period(existing, upgrade)
+        area_m2 = get_granular_insulation_areas(upgrade)[measure_key]
+        u_old = get_component_u_old(measure_key, bp)
+        u_new = spec.u_new_w_m2_k
+        delta_ua = compute_measure_delta_ua_w_k(measure_key, area_m2, bp)
+        red_pct = (abs(delta_heat_kwh_th) / heat_before * 100.0) if heat_before > 1e-6 else 0.0
+        summary = (
+            f"{area_m2:.0f} m² (U: {u_old:.2f} → {u_new:.2f} W/m²K, ΔUA -{delta_ua:.1f} W/K): "
+            f"verlaagt warmtevraag met {abs(delta_heat_kwh_th):,.0f} kWh_th/jr (-{red_pct:.0f}%), "
+            f"gas {delta_gas_m3:+.0f} m³ (CapEx € {capex:,.0f})."
+        )
+    elif measure_key == "insulation":
         red_pct = (abs(delta_heat_kwh_th) / heat_before * 100.0) if heat_before > 1e-6 else 0.0
         summary = (
             f"Verlaagt warmtevraag met {abs(delta_heat_kwh_th):,.0f} kWh_th/jr (-{red_pct:.0f}%), "

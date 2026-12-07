@@ -28,6 +28,7 @@ from src.shared.contracts import (
     MarketOutputColumns,
     MarketOutputFrame,
     MarketScenarioConfig,
+    QUARTERS_PER_LEAP_YEAR,
     QUARTERS_PER_YEAR,
     TariffConfig,
     WeatherColumns,
@@ -36,7 +37,10 @@ from src.shared.contracts import (
     validate_weather_dataframe,
 )
 from src.shared.weather_loader import (
+    HistoricalDataset,
     generate_synthetic_weather_profile,
+    list_available_historical_periods,
+    load_historical_dataset,
     load_knmi_entsoe_csv,
 )
 
@@ -550,3 +554,119 @@ def test_district_transformer_analytics() -> None:
     assert res["peak_transformer_import_kw"] == 8.0  # At index 1: 4.0 + 3.0 + 1.0 = 8.0 kW
     assert res["peak_transformer_export_kw"] == 3.5  # At index 2: 1.0 + 2.0 + 0.5 = 3.5 kW
     assert 0.0 < res["coincidence_factor_import"] <= 1.0
+
+
+# ===========================================================================
+# 6. Historical Reference Years & Shared Contract Extensions
+# ===========================================================================
+def test_leap_year_dst_and_partial_validation() -> None:
+    """Verifies leap-year (35,136 rows), DST transitions, partial YTD, and optional TTF column."""
+    # Build a 2024 leap-year UTC timeline -> Europe/Amsterdam (covers spring & autumn DST cleanly)
+    ts_utc = pd.date_range("2024-01-01 00:00:00", periods=QUARTERS_PER_LEAP_YEAR, freq="15min", tz="UTC")
+    ts_ams = ts_utc.tz_convert("Europe/Amsterdam")
+
+    leap_weather = pd.DataFrame(
+        {
+            WeatherColumns.TIMESTAMP: ts_ams,
+            WeatherColumns.TEMP_OUT_C: 10.0,
+            WeatherColumns.GHI_W_M2: 100.0,
+            WeatherColumns.WIND_SPEED_MS: 5.0,
+            WeatherColumns.NL_LOAD_GW: 13.0,
+            WeatherColumns.NL_PV_CF: 0.1,
+            WeatherColumns.NL_WIND_CF: 0.3,
+            WeatherColumns.DE_WIND_CF: 0.25,
+        }
+    )
+    validated_leap = validate_weather_dataframe(leap_weather, expected_rows=QUARTERS_PER_LEAP_YEAR)
+    assert len(validated_leap) == QUARTERS_PER_LEAP_YEAR
+
+    # Partial YTD slice (e.g. 960 quarters = 10 days)
+    ytd_weather = leap_weather.iloc[:960].copy()
+    validated_ytd = validate_weather_dataframe(
+        ytd_weather, expected_rows=QUARTERS_PER_LEAP_YEAR, allow_partial=True
+    )
+    assert len(validated_ytd) == 960
+
+    # MarketOutputFrame with optional ttf_gas_eur_mwh
+    market_ytd = pd.DataFrame(
+        {
+            MarketOutputColumns.TIMESTAMP: ts_ams[:960],
+            MarketOutputColumns.RESIDUAL_LOAD_GW: 6.5,
+            MarketOutputColumns.EPEX_ACTUAL_EUR_MWH: 85.0,
+            MarketOutputColumns.EPEX_FORECAST_EUR_MWH: 84.0,
+            MarketOutputColumns.TTF_GAS_EUR_MWH: 42.5,
+        }
+    )
+    validated_mkt = validate_market_output_frame(
+        market_ytd, expected_rows=QUARTERS_PER_LEAP_YEAR, allow_partial=True
+    )
+    assert MarketOutputColumns.TTF_GAS_EUR_MWH in validated_mkt.columns
+
+    # Non-positive TTF must be rejected
+    bad_mkt = market_ytd.copy()
+    bad_mkt.loc[0, MarketOutputColumns.TTF_GAS_EUR_MWH] = 0.0
+    with pytest.raises(ValueError, match="ttf_gas_eur_mwh"):
+        validate_market_output_frame(bad_mkt, allow_partial=True)
+
+
+def test_tariff_config_net_metering_flag() -> None:
+    """Verifies TariffConfig.net_metering_enabled defaults to False and can be enabled."""
+    default_t = TariffConfig(tariff_type="dynamic")
+    assert default_t.net_metering_enabled is False
+
+    hist_t = TariffConfig(tariff_type="dynamic", net_metering_enabled=True)
+    assert hist_t.net_metering_enabled is True
+
+
+def test_historical_parquet_loader_and_manifest(tmp_path) -> None:
+    """Verifies list_available_historical_periods and load_historical_dataset with Parquet cache."""
+    import json
+
+    ts_utc = pd.date_range("2026-01-01 00:00:00", periods=192, freq="15min", tz="UTC")
+    ytd_df = pd.DataFrame(
+        {
+            WeatherColumns.TIMESTAMP: ts_utc,
+            WeatherColumns.TEMP_OUT_C: 4.0,
+            WeatherColumns.GHI_W_M2: 50.0,
+            WeatherColumns.WIND_SPEED_MS: 6.0,
+            WeatherColumns.NL_LOAD_GW: 14.0,
+            WeatherColumns.NL_PV_CF: 0.05,
+            WeatherColumns.NL_WIND_CF: 0.4,
+            WeatherColumns.DE_WIND_CF: 0.35,
+            "epex_eur_mwh": 95.0,
+            MarketOutputColumns.TTF_GAS_EUR_MWH: 38.0,
+        }
+    )
+    ytd_df.to_parquet(tmp_path / "nl_2026_ytd.parquet", index=False)
+
+    manifest = {
+        "updated_at": "2026-12-07",
+        "periods": [
+            {
+                "period": "2026_ytd",
+                "file": "nl_2026_ytd.parquet",
+                "rows": 192,
+                "is_partial": True,
+                "start_date": "2026-01-01",
+                "end_date": "2026-01-02",
+            }
+        ],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    periods = list_available_historical_periods(tmp_path)
+    assert len(periods) == 1
+    assert periods[0]["period"] == "2026_ytd"
+    assert periods[0]["is_partial"] is True
+
+    ds = load_historical_dataset("2026_ytd", data_dir=tmp_path)
+    assert isinstance(ds, HistoricalDataset)
+    assert ds.is_partial is True
+    assert len(ds.weather_df) == 192
+    assert len(ds.market_df) == 192
+    assert str(ds.weather_df[WeatherColumns.TIMESTAMP].dt.tz) == "Europe/Amsterdam"
+    assert float(ds.market_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].iloc[0]) == 95.0
+    assert float(ds.market_df[MarketOutputColumns.TTF_GAS_EUR_MWH].iloc[0]) == 38.0
+
+    with pytest.raises(FileNotFoundError):
+        load_historical_dataset("2019", data_dir=tmp_path)
