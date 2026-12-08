@@ -11,9 +11,12 @@ import pytest
 from src.analytics.simulation_runner import MARKET_PRESETS, run_market_simulation
 from src.market_engine import (
     HistoricalValidationMetrics,
+    MarketModelComparisonResult,
     MeritOrderMarketEngine,
     MeritOrderParams,
+    build_historical_scenario_config,
     clear_two_node_step,
+    compare_market_models,
     get_default_nl_de_fleets,
 )
 from src.market_engine.merit_order import CoupledNodePricer, compile_supply_curve
@@ -365,3 +368,112 @@ def test_evaluate_historical_validation_and_runner_integration() -> None:
     assert metrics.n_quarters == len(weather)
     assert metrics.mae_eur_mwh >= 0.0
     assert metrics.rmse_eur_mwh >= metrics.mae_eur_mwh - 1e-6
+
+
+# ---------------------------------------------------------------------------
+# 8. Historical Presets (2020-2026), Time-Varying TTF & Model Comparison
+# ---------------------------------------------------------------------------
+
+
+def test_build_historical_scenario_config_presets_and_ttf_override() -> None:
+    """Verifies 2020-2026 NL/DE capacity & ETS presets, 2026_ytd/ttm handling, and realized TTF mean."""
+    cfg_2020 = build_historical_scenario_config(2020)
+    cfg_2022 = build_historical_scenario_config("2022")
+    cfg_2025 = build_historical_scenario_config("2025")
+    cfg_2026_ytd = build_historical_scenario_config("2026_ytd")
+
+    assert cfg_2020.year == 2020
+    assert cfg_2020.nl_pv_gw == pytest.approx(10.5, abs=0.1)
+    assert cfg_2025.nl_pv_gw == pytest.approx(26.5, abs=0.1)
+    assert cfg_2020.nl_wind_onshore_gw == pytest.approx(4.2, abs=0.1)
+    assert cfg_2025.nl_wind_offshore_gw == pytest.approx(4.7, abs=0.1)
+    assert cfg_2020.de_pv_gw == pytest.approx(54.0, abs=0.5)
+    assert cfg_2025.de_pv_gw == pytest.approx(100.0, abs=0.5)
+    assert cfg_2020.nl_nuclear_gw == pytest.approx(0.485, abs=1e-3)
+    assert cfg_2020.co2_eur_ton == pytest.approx(25.0, abs=0.1)
+    assert cfg_2022.co2_eur_ton == pytest.approx(81.0, abs=0.1)
+    assert cfg_2025.co2_eur_ton == pytest.approx(70.0, abs=0.1)
+    assert cfg_2026_ytd.year == 2026
+    assert cfg_2026_ytd.co2_eur_ton == pytest.approx(72.0, abs=0.1)
+    assert cfg_2020.share_financial_cfd == 0.0
+    assert cfg_2025.share_financial_cfd == 0.0
+    assert cfg_2025.grid_battery_gw == pytest.approx(0.5, abs=0.05)
+
+    # Realized TTF mean from market_df overrides scalar default
+    weather = _make_short_weather(n_days=4, year=2025)
+    market_df = pd.DataFrame(
+        {
+            MarketOutputColumns.TIMESTAMP: weather[WeatherColumns.TIMESTAMP],
+            MarketOutputColumns.TTF_GAS_EUR_MWH: np.linspace(100.0, 200.0, len(weather)),
+        }
+    )
+    cfg_override = build_historical_scenario_config("ttm", weather_df=weather, market_df=market_df)
+    assert cfg_override.year == 2025
+    assert cfg_override.ttf_gas_eur_mwh == pytest.approx(150.0, abs=0.1)
+
+
+def test_time_varying_ttf_shifts_daily_merit_order_prices() -> None:
+    """Time-varying TTF raises EPEX on high-TTF days vs. low-TTF days inside MeritOrderMarketEngine."""
+    weather = _make_short_weather(n_days=6, year=2022)
+    n = len(weather)
+    half = n // 2
+    ttf_series = np.concatenate([np.full(half, 35.0), np.full(n - half, 180.0)])
+
+    cfg = build_historical_scenario_config(2022).model_copy(
+        update={"grid_battery_gw": 0.0, "grid_battery_gwh": 0.0}
+    )
+    engine = MeritOrderMarketEngine(config=cfg)
+    out = engine.simulate(weather, ttf_series_eur_mwh=ttf_series)
+
+    prices = out[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy()
+    assert MarketOutputColumns.TTF_GAS_EUR_MWH in out.columns
+    assert float(np.mean(prices[half:])) > float(np.mean(prices[:half])) + 40.0
+
+
+def test_compare_market_models_historical_and_future_fixtures() -> None:
+    """compare_market_models returns clean stats_df and validation metrics for historical and future modes."""
+    # 1. Historical mode with explicit fixture + time-varying TTF
+    w_hist = _make_short_weather(n_days=6, year=2022)
+    n = len(w_hist)
+    ttf_arr = np.concatenate([np.full(n // 2, 70.0), np.full(n - n // 2, 190.0)])
+    # Synthesize a realistic realized EPEX fixture correlated with load & TTF
+    real_epex = 2.0 * ttf_arr + 0.4 * 81.0 + 3.0 * (w_hist[WeatherColumns.NL_LOAD_GW].to_numpy() - 13.0)
+    m_hist = pd.DataFrame(
+        {
+            MarketOutputColumns.TIMESTAMP: w_hist[WeatherColumns.TIMESTAMP],
+            MarketOutputColumns.RESIDUAL_LOAD_GW: w_hist[WeatherColumns.NL_LOAD_GW].to_numpy(),
+            MarketOutputColumns.EPEX_ACTUAL_EUR_MWH: real_epex,
+            MarketOutputColumns.EPEX_FORECAST_EUR_MWH: real_epex,
+            MarketOutputColumns.TTF_GAS_EUR_MWH: ttf_arr,
+        }
+    )
+
+    res_hist = compare_market_models(
+        "hist:2022",
+        use_time_varying_ttf=True,
+        weather_df=w_hist,
+        market_df=m_hist,
+    )
+    assert isinstance(res_hist, MarketModelComparisonResult)
+    assert res_hist.is_historical is True
+    assert res_hist.use_time_varying_ttf is True
+    assert res_hist.epex_realized is not None
+    assert len(res_hist.epex_scurve) == n
+    assert len(res_hist.epex_merit_order) == n
+    assert res_hist.scurve_validation is not None
+    assert res_hist.merit_order_validation is not None
+    assert list(res_hist.stats_df["Model"]) == ["Echte EPEX", "S-curve", "Merit-Order Stack"]
+    for col in ("Gem. [€/MWh]", "Std [€/MWh]", "P10 [€/MWh]", "P50 [€/MWh]", "P90 [€/MWh]", "MAE [€/MWh]", "RMSE [€/MWh]", "Bias [€/MWh]", "Correlatie r"):
+        assert col in res_hist.stats_df.columns
+
+    # 2. Future scenario mode with synthetic weather fixture
+    w_fut = _make_short_weather(n_days=6, year=2030)
+    res_fut = compare_market_models("future:2030", weather_df=w_fut)
+    assert res_fut.is_historical is False
+    assert res_fut.epex_realized is None
+    assert res_fut.scurve_validation is None
+    assert res_fut.merit_order_validation is None
+    assert list(res_fut.stats_df["Model"]) == ["S-curve", "Merit-Order Stack"]
+    assert "MAE [€/MWh]" not in res_fut.stats_df.columns
+    assert len(res_fut.epex_scurve) == len(w_fut)
+    assert len(res_fut.epex_merit_order) == len(w_fut)

@@ -23,19 +23,26 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.market_engine.demand_model import DemandScenarioConfig, compute_scenario_load
+from src.market_engine.demand_model import (
+    DemandScenarioConfig,
+    build_demand_config_for_year,
+    compute_scenario_load,
+    get_nl_year_defaults,
+)
 from src.market_engine.engine import HistoricalValidationMetrics, MarketEngine
 from src.market_engine.price_model import (
     CFD_CURTAIL_PRICE_EUR_MWH,
     LEGACY_SDE_FLOOR_EUR_MWH,
     PriceModelParams,
     generate_epex_forecast,
+    load_calibrated_params,
 )
 from src.market_engine.residual_load import (
     GRID_BATTERY_DEFAULT_DEG_COST_EUR_MWH,
@@ -994,32 +1001,32 @@ class MeritOrderMarketEngine:
         rl_de_gw = rl_de_pre_nuc - de_nuc_gw
         return rl_nl_gw, rl_de_gw, nl_pv_gen, nl_wind_gen
 
-    def simulate(self, weather_df: pd.DataFrame) -> pd.DataFrame:
-        """Simulates 15-minute EPEX wholesale prices and returns a validated MarketOutputFrame."""
-        output_df, _ = self.simulate_detailed(weather_df)
-        return output_df
+    def _fleet_with_ttf(self, fleet: NodeFleetConfig, ttf_eur_mwh: float) -> NodeFleetConfig:
+        """Returns a fleet copy with CCGT/OCGT gas tranches updated to ``ttf_eur_mwh``."""
+        ttf_val = max(0.0, float(ttf_eur_mwh))
+        updated_tranches = tuple(
+            t.model_copy(update={"fuel_eur_mwh_th": ttf_val})
+            if t.tech_group in ("ccgt", "ocgt")
+            else t
+            for t in fleet.tranches
+        )
+        return fleet.model_copy(update={"tranches": updated_tranches})
 
-    def simulate_detailed(
+    def _build_pricer_pair(
         self,
-        weather_df: pd.DataFrame,
-    ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Runs the full 2-node merit-order simulation and returns ``(market_output_df, diagnostics_df)``."""
-        weather_df = validate_weather_dataframe(weather_df)
-        timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
-        n = len(weather_df)
-
-        # 1. Residual loads (with onshore/offshore wind splits & nuclear must-run)
-        rl_nl_raw, rl_de_raw, nl_pv_gen, nl_wind_gen = self._compute_nl_and_de_residual_loads(weather_df)
-
-        # 2. Compile continuous 5-tranche supply curves & coupled electrolyzer equilibrium pricers
+        ttf_eur_mwh: Optional[float] = None,
+    ) -> tuple[CompiledSupplyCurve, CompiledSupplyCurve, CoupledNodePricer, CoupledNodePricer]:
+        """Compiles NL & DE supply curves and coupled pricers (optionally at an overridden TTF price)."""
+        nl_f = self._fleet_with_ttf(self.nl_fleet, ttf_eur_mwh) if ttf_eur_mwh is not None else self.nl_fleet
+        de_f = self._fleet_with_ttf(self.de_fleet, ttf_eur_mwh) if ttf_eur_mwh is not None else self.de_fleet
         nl_curve = compile_supply_curve(
-            fleet=self.nl_fleet,
+            fleet=nl_f,
             co2_eur_ton=self.config.co2_eur_ton,
             share_financial_cfd=self.config.share_financial_cfd,
             params=self.params,
         )
         de_curve = compile_supply_curve(
-            fleet=self.de_fleet,
+            fleet=de_f,
             co2_eur_ton=self.config.co2_eur_ton,
             share_financial_cfd=self.config.share_financial_cfd,
             params=self.params,
@@ -1030,17 +1037,119 @@ class MeritOrderMarketEngine:
             wtp_eur_mwh=self.electrolyzer_wtp_eur_mwh,
         )
         de_pricer = CoupledNodePricer.build(curve=de_curve, electrolyzer_gw=0.0)
+        return nl_curve, de_curve, nl_pricer, de_pricer
 
+    def simulate(
+        self,
+        weather_df: pd.DataFrame,
+        ttf_series_eur_mwh: Optional[np.ndarray] = None,
+    ) -> pd.DataFrame:
+        """Simulates 15-minute EPEX wholesale prices and returns a validated MarketOutputFrame."""
+        output_df, _ = self.simulate_detailed(weather_df, ttf_series_eur_mwh=ttf_series_eur_mwh)
+        return output_df
+
+    def simulate_detailed(
+        self,
+        weather_df: pd.DataFrame,
+        ttf_series_eur_mwh: Optional[np.ndarray] = None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Runs the full 2-node merit-order simulation and returns ``(market_output_df, diagnostics_df)``.
+
+        Parameters
+        ----------
+        weather_df : pd.DataFrame
+            Validated WeatherDataFrame.
+        ttf_series_eur_mwh : Optional[np.ndarray], default None
+            Optional time-varying TTF natural gas price series [EUR/MWh_th] of length
+            ``len(weather_df)``. When provided and non-constant, CCGT/OCGT marginal costs
+            (and coal/CCGT merit-order switching) are updated per 1 EUR/MWh TTF bucket.
+        """
+        weather_df = validate_weather_dataframe(weather_df)
+        timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
+        n = len(weather_df)
+
+        ttf_arr: Optional[np.ndarray] = None
+        if ttf_series_eur_mwh is not None:
+            ttf_arr = np.asarray(ttf_series_eur_mwh, dtype=float)
+            if len(ttf_arr) != n:
+                raise ValueError(
+                    f"ttf_series_eur_mwh length ({len(ttf_arr)}) must match weather_df length ({n})"
+                )
+            # Fill any NaN defensively with scenario scalar TTF
+            if not np.all(np.isfinite(ttf_arr)):
+                ttf_arr = np.where(np.isfinite(ttf_arr), ttf_arr, float(self.config.ttf_gas_eur_mwh))
+
+        # 1. Residual loads (with onshore/offshore wind splits & nuclear must-run)
+        rl_nl_raw, rl_de_raw, nl_pv_gen, nl_wind_gen = self._compute_nl_and_de_residual_loads(weather_df)
+
+        # 2. Compile continuous 5-tranche supply curves & coupled electrolyzer equilibrium pricers
+        use_bucketed_ttf = ttf_arr is not None and n > 0 and float(np.ptp(ttf_arr)) >= 0.25
         ntc_gw = float(self.config.nl_de_ntc_gw)
 
+        if use_bucketed_ttf:
+            assert ttf_arr is not None
+            ttf_buckets = np.round(np.maximum(0.0, ttf_arr), 0)
+            unique_buckets = np.unique(ttf_buckets)
+            bucket_cache: dict[
+                float,
+                tuple[np.ndarray, CompiledSupplyCurve, CoupledNodePricer, CoupledNodePricer],
+            ] = {}
+            for b_val in unique_buckets:
+                nl_c_b, _, nl_p_b, de_p_b = self._build_pricer_pair(ttf_eur_mwh=float(b_val))
+                bucket_cache[float(b_val)] = (
+                    np.flatnonzero(ttf_buckets == b_val),
+                    nl_c_b,
+                    nl_p_b,
+                    de_p_b,
+                )
+
+            def _clear_all(rl_nl_in: np.ndarray, rl_de_in: np.ndarray) -> TwoNodeClearingResult:
+                p_nl = np.empty(n, dtype=float)
+                p_de = np.empty(n, dtype=float)
+                flow = np.empty(n, dtype=float)
+                msplit = np.empty(n, dtype=bool)
+                ely = np.empty(n, dtype=float)
+                nl_eff = np.empty(n, dtype=float)
+                de_eff = np.empty(n, dtype=float)
+                for idx_arr, _, nl_p_b, de_p_b in bucket_cache.values():
+                    sub = clear_two_node_step(
+                        rl_nl_gw=rl_nl_in[idx_arr],
+                        rl_de_gw=rl_de_in[idx_arr],
+                        nl_pricer=nl_p_b,
+                        de_pricer=de_p_b,
+                        ntc_gw=ntc_gw,
+                    )
+                    p_nl[idx_arr] = sub.p_nl_eur_mwh
+                    p_de[idx_arr] = sub.p_de_eur_mwh
+                    flow[idx_arr] = sub.nl_de_flow_gw
+                    msplit[idx_arr] = sub.market_split
+                    ely[idx_arr] = sub.electrolyzer_load_gw
+                    nl_eff[idx_arr] = sub.nl_effective_load_gw
+                    de_eff[idx_arr] = sub.de_effective_load_gw
+                return TwoNodeClearingResult(
+                    p_nl_eur_mwh=p_nl,
+                    p_de_eur_mwh=p_de,
+                    nl_de_flow_gw=flow,
+                    market_split=msplit,
+                    electrolyzer_load_gw=ely,
+                    nl_effective_load_gw=nl_eff,
+                    de_effective_load_gw=de_eff,
+                )
+        else:
+            ttf_const = float(np.mean(ttf_arr)) if (ttf_arr is not None and n > 0) else None
+            nl_curve, _, nl_pricer, de_pricer = self._build_pricer_pair(ttf_eur_mwh=ttf_const)
+
+            def _clear_all(rl_nl_in: np.ndarray, rl_de_in: np.ndarray) -> TwoNodeClearingResult:
+                return clear_two_node_step(
+                    rl_nl_gw=rl_nl_in,
+                    rl_de_gw=rl_de_in,
+                    nl_pricer=nl_pricer,
+                    de_pricer=de_pricer,
+                    ntc_gw=ntc_gw,
+                )
+
         # 3. Baseline 2-node clearing (no BESS yet)
-        clearing = clear_two_node_step(
-            rl_nl_gw=rl_nl_raw,
-            rl_de_gw=rl_de_raw,
-            nl_pricer=nl_pricer,
-            de_pricer=de_pricer,
-            ntc_gw=ntc_gw,
-        )
+        clearing = _clear_all(rl_nl_raw, rl_de_raw)
 
         # 4. Coupled rolling 36-hour BESS arbitrage with damped price-feedback iterations
         da_factor = float(getattr(self.config, "da_availability_factor", 1.0))
@@ -1070,13 +1179,7 @@ class MeritOrderMarketEngine:
 
             # Coupled feedback iterations: re-clear 2-node market, re-optimize BESS, damp & project SoC
             for _ in range(self.params.bess_coupling_iterations):
-                clearing = clear_two_node_step(
-                    rl_nl_gw=rl_nl_raw + battery_dispatch_gw,
-                    rl_de_gw=rl_de_raw,
-                    nl_pricer=nl_pricer,
-                    de_pricer=de_pricer,
-                    ntc_gw=ntc_gw,
-                )
+                clearing = _clear_all(rl_nl_raw + battery_dispatch_gw, rl_de_raw)
                 bess_new, _ = dispatch_rolling_bess_arbitrage(
                     prices_eur_mwh=clearing.p_nl_eur_mwh,
                     raw_rl_nl_gw=rl_nl_raw,
@@ -1093,18 +1196,22 @@ class MeritOrderMarketEngine:
                 )
 
             # Final exact 2-node clearing with final SoC-feasible BESS dispatch
-            clearing = clear_two_node_step(
-                rl_nl_gw=rl_nl_raw + battery_dispatch_gw,
-                rl_de_gw=rl_de_raw,
-                nl_pricer=nl_pricer,
-                de_pricer=de_pricer,
-                ntc_gw=ntc_gw,
-            )
+            clearing = _clear_all(rl_nl_raw + battery_dispatch_gw, rl_de_raw)
 
         # 5. Extract diagnostics
         epex_actual = clearing.p_nl_eur_mwh
-        reserve_margin_nl, scarcity_adder_nl = nl_curve.scarcity_adder(clearing.nl_effective_load_gw)
-        marginal_tech_nl = nl_curve.marginal_technology(clearing.nl_effective_load_gw)
+        if use_bucketed_ttf:
+            reserve_margin_nl = np.empty(n, dtype=float)
+            scarcity_adder_nl = np.empty(n, dtype=float)
+            marginal_tech_nl = np.empty(n, dtype=object)
+            for idx_arr, nl_c_b, _, _ in bucket_cache.values():
+                rm_b, sc_b = nl_c_b.scarcity_adder(clearing.nl_effective_load_gw[idx_arr])
+                reserve_margin_nl[idx_arr] = rm_b
+                scarcity_adder_nl[idx_arr] = sc_b
+                marginal_tech_nl[idx_arr] = nl_c_b.marginal_technology(clearing.nl_effective_load_gw[idx_arr])
+        else:
+            reserve_margin_nl, scarcity_adder_nl = nl_curve.scarcity_adder(clearing.nl_effective_load_gw)
+            marginal_tech_nl = nl_curve.marginal_technology(clearing.nl_effective_load_gw)
 
         # Day-Ahead forecast prices (reuse WP1 correlated forecast generator)
         forecast_params = PriceModelParams(
@@ -1126,7 +1233,9 @@ class MeritOrderMarketEngine:
             MarketOutputColumns.EPEX_ACTUAL_EUR_MWH: np.round(epex_actual, 2),
             MarketOutputColumns.EPEX_FORECAST_EUR_MWH: np.round(epex_forecast, 2),
         }
-        if MarketOutputColumns.TTF_GAS_EUR_MWH in weather_df.columns:
+        if ttf_arr is not None:
+            out_data[MarketOutputColumns.TTF_GAS_EUR_MWH] = ttf_arr
+        elif MarketOutputColumns.TTF_GAS_EUR_MWH in weather_df.columns:
             out_data[MarketOutputColumns.TTF_GAS_EUR_MWH] = weather_df[
                 MarketOutputColumns.TTF_GAS_EUR_MWH
             ].to_numpy(dtype=float)
@@ -1214,3 +1323,458 @@ class MeritOrderMarketEngine:
             simulated_negative_hours=round(sim_neg_h, 2),
             negative_hours_diff=round(sim_neg_h - real_neg_h, 2),
         )
+
+
+# ---------------------------------------------------------------------------
+# Historical Backtesting Presets (2020-2026) & Model Comparison Helper
+# ---------------------------------------------------------------------------
+
+HISTORICAL_PRESET_ANCHORS: dict[str, list[tuple[int, float]]] = {
+    "nl_pv_gw": [
+        (2020, 10.5),
+        (2021, 14.3),
+        (2022, 19.0),
+        (2023, 23.5),
+        (2024, 25.5),
+        (2025, 26.5),
+        (2026, 28.0),
+    ],
+    "nl_wind_onshore_gw": [
+        (2020, 4.2),
+        (2021, 5.0),
+        (2022, 5.7),
+        (2023, 6.2),
+        (2024, 6.6),
+        (2025, 6.8),
+        (2026, 7.0),
+    ],
+    "nl_wind_offshore_gw": [
+        (2020, 2.5),
+        (2021, 2.5),
+        (2022, 2.8),
+        (2023, 4.5),
+        (2024, 4.7),
+        (2025, 4.7),
+        (2026, 6.0),
+    ],
+    "de_pv_gw": [
+        (2020, 54.0),
+        (2021, 59.0),
+        (2022, 67.0),
+        (2023, 82.0),
+        (2024, 93.0),
+        (2025, 100.0),
+        (2026, 115.0),
+    ],
+    "de_wind_onshore_gw": [
+        (2020, 55.0),
+        (2021, 56.0),
+        (2022, 58.0),
+        (2023, 61.0),
+        (2024, 62.5),
+        (2025, 64.0),
+        (2026, 68.0),
+    ],
+    "de_wind_offshore_gw": [
+        (2020, 7.8),
+        (2021, 7.8),
+        (2022, 8.1),
+        (2023, 8.5),
+        (2024, 8.9),
+        (2025, 9.2),
+        (2026, 10.0),
+    ],
+    "co2_eur_ton": [
+        (2020, 25.0),
+        (2021, 53.0),
+        (2022, 81.0),
+        (2023, 85.0),
+        (2024, 65.0),
+        (2025, 70.0),
+        (2026, 72.0),
+    ],
+    "ttf_gas_eur_mwh": [
+        (2020, 10.0),
+        (2021, 47.0),
+        (2022, 130.0),
+        (2023, 41.0),
+        (2024, 34.0),
+        (2025, 38.0),
+        (2026, 38.0),
+    ],
+    "grid_battery_gw": [
+        (2020, 0.05),
+        (2021, 0.08),
+        (2022, 0.12),
+        (2023, 0.20),
+        (2024, 0.35),
+        (2025, 0.50),
+        (2026, 0.75),
+    ],
+    "grid_battery_gwh": [
+        (2020, 0.10),
+        (2021, 0.16),
+        (2022, 0.25),
+        (2023, 0.40),
+        (2024, 0.70),
+        (2025, 1.00),
+        (2026, 1.50),
+    ],
+}
+
+
+def _resolve_historical_year_int(
+    year_or_period: Union[int, str],
+    weather_df: Optional[pd.DataFrame] = None,
+    market_df: Optional[pd.DataFrame] = None,
+) -> int:
+    """Resolves a historical period key ('2022', '2026_ytd', 'ttm', 2025) to a reference year int."""
+    if isinstance(year_or_period, (int, np.integer)):
+        return int(np.clip(int(year_or_period), 2020, 2050))
+
+    raw = str(year_or_period).strip().lower()
+    if raw.startswith("hist:"):
+        raw = raw[5:].strip()
+    if raw.startswith("future:"):
+        raw = raw[7:].strip()
+    if raw.endswith("_ytd"):
+        raw = raw[:-4]
+    if raw == "ttm":
+        for df in (market_df, weather_df):
+            if df is not None and WeatherColumns.TIMESTAMP in df.columns and len(df) > 0:
+                ts = pd.to_datetime(df[WeatherColumns.TIMESTAMP], utc=True)
+                # Use the majority / median calendar year of the trailing 12 months
+                return int(np.clip(int(ts.dt.year.median()), 2020, 2050))
+        return 2025
+    try:
+        return int(np.clip(int(raw), 2020, 2050))
+    except ValueError as exc:
+        raise ValueError(f"Onbekend historisch jaar of periode: {year_or_period!r}") from exc
+
+
+def build_historical_scenario_config(
+    year: Union[int, str],
+    weather_df: Optional[pd.DataFrame] = None,
+    market_df: Optional[pd.DataFrame] = None,
+) -> MarketScenarioConfig:
+    """Builds a realistic historical NL-DE ``MarketScenarioConfig`` for backtesting (2020-2026).
+
+    Uses historical installed NL/DE PV & wind capacities, Borssele nuclear (0.485 GW),
+    historical EU ETS CO2 prices, modest historical grid BESS, ``share_financial_cfd = 0.0``
+    for 2020-2025, and the actual mean TTF gas price from ``market_df['ttf_gas_eur_mwh']``
+    (or ``weather_df``) when present.
+    """
+    yr = _resolve_historical_year_int(year, weather_df=weather_df, market_df=market_df)
+
+    nl_pv = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["nl_pv_gw"])
+    nl_won = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["nl_wind_onshore_gw"])
+    nl_woff = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["nl_wind_offshore_gw"])
+    de_pv = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["de_pv_gw"])
+    de_won = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["de_wind_onshore_gw"])
+    de_woff = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["de_wind_offshore_gw"])
+    co2 = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["co2_eur_ton"])
+    bess_gw = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["grid_battery_gw"])
+    bess_gwh = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["grid_battery_gwh"])
+    ttf = _interp_year(yr, HISTORICAL_PRESET_ANCHORS["ttf_gas_eur_mwh"])
+
+    # Override TTF scalar anchor with actual realized mean TTF if available
+    for df in (market_df, weather_df):
+        if df is not None and MarketOutputColumns.TTF_GAS_EUR_MWH in df.columns:
+            vals = pd.to_numeric(df[MarketOutputColumns.TTF_GAS_EUR_MWH], errors="coerce").to_numpy(dtype=float)
+            finite = vals[np.isfinite(vals)]
+            if len(finite) > 0:
+                ttf = max(1.0, float(np.mean(finite)))
+                break
+
+    share_cfd = 0.0 if yr <= 2025 else 0.05
+
+    return MarketScenarioConfig(
+        year=yr,
+        nl_pv_gw=round(nl_pv, 2),
+        nl_wind_gw=round(nl_won + nl_woff, 2),
+        nl_wind_onshore_gw=round(nl_won, 2),
+        nl_wind_offshore_gw=round(nl_woff, 2),
+        nl_nuclear_gw=0.485,
+        de_wind_gw=round(de_won + de_woff, 2),
+        de_pv_gw=round(de_pv, 2),
+        de_wind_onshore_gw=round(de_won, 2),
+        de_wind_offshore_gw=round(de_woff, 2),
+        de_new_gas_gw=0.0,
+        nl_de_ntc_gw=4.5,
+        share_financial_cfd=share_cfd,
+        grid_battery_gw=round(bess_gw, 3),
+        grid_battery_gwh=round(bess_gwh, 3),
+        da_availability_factor=0.70,
+        ttf_gas_eur_mwh=round(ttf, 2),
+        co2_eur_ton=round(co2, 2),
+    )
+
+
+@dataclass(frozen=True)
+class MarketModelComparisonResult:
+    """Side-by-side comparison of S-curve (MarketEngine) vs. Merit-Order Stack (MeritOrderMarketEngine)."""
+
+    is_historical: bool
+    period_key: str
+    label: str
+    scenario_config: MarketScenarioConfig
+    use_time_varying_ttf: bool
+    timestamps: pd.DatetimeIndex
+    residual_load_gw: np.ndarray
+    epex_realized: Optional[np.ndarray]
+    epex_scurve: np.ndarray
+    epex_merit_order: np.ndarray
+    stats_df: pd.DataFrame
+    scurve_validation: Optional[HistoricalValidationMetrics] = None
+    merit_order_validation: Optional[HistoricalValidationMetrics] = None
+
+
+def _compute_validation_metrics(sim_arr: np.ndarray, real_arr: np.ndarray) -> HistoricalValidationMetrics:
+    err = sim_arr - real_arr
+    mae = float(np.mean(np.abs(err)))
+    rmse = float(np.sqrt(np.mean(err ** 2)))
+    bias = float(np.mean(err))
+    if np.std(sim_arr) > 1e-12 and np.std(real_arr) > 1e-12:
+        corr = float(np.corrcoef(sim_arr, real_arr)[0, 1])
+    else:
+        corr = 0.0
+    real_neg_h = float(np.sum(real_arr < 0.0) * DT_HOURS)
+    sim_neg_h = float(np.sum(sim_arr < 0.0) * DT_HOURS)
+    return HistoricalValidationMetrics(
+        n_quarters=int(len(sim_arr)),
+        mae_eur_mwh=round(mae, 3),
+        rmse_eur_mwh=round(rmse, 3),
+        bias_eur_mwh=round(bias, 3),
+        correlation=round(corr, 4),
+        realized_mean_eur_mwh=round(float(np.mean(real_arr)), 2),
+        simulated_mean_eur_mwh=round(float(np.mean(sim_arr)), 2),
+        realized_negative_hours=round(real_neg_h, 2),
+        simulated_negative_hours=round(sim_neg_h, 2),
+        negative_hours_diff=round(sim_neg_h - real_neg_h, 2),
+    )
+
+
+def _series_summary_row(
+    model_name: str,
+    prices: np.ndarray,
+    validation: Optional[HistoricalValidationMetrics] = None,
+    include_validation_cols: bool = False,
+) -> dict[str, object]:
+    row: dict[str, object] = {
+        "Model": model_name,
+        "Gem. [€/MWh]": round(float(np.mean(prices)), 2),
+        "Std [€/MWh]": round(float(np.std(prices)), 2),
+        "P10 [€/MWh]": round(float(np.quantile(prices, 0.10)), 2),
+        "P50 [€/MWh]": round(float(np.quantile(prices, 0.50)), 2),
+        "P90 [€/MWh]": round(float(np.quantile(prices, 0.90)), 2),
+        "Neg. uren (< €0)": round(float(np.sum(prices < 0.0) * DT_HOURS), 1),
+        "Piekuren (> €200)": round(float(np.sum(prices > 200.0) * DT_HOURS), 1),
+    }
+    if include_validation_cols:
+        if validation is not None:
+            row["MAE [€/MWh]"] = round(float(validation.mae_eur_mwh), 2)
+            row["RMSE [€/MWh]"] = round(float(validation.rmse_eur_mwh), 2)
+            row["Bias [€/MWh]"] = round(float(validation.bias_eur_mwh), 2)
+            row["Correlatie r"] = round(float(validation.correlation), 4)
+        else:
+            row["MAE [€/MWh]"] = np.nan
+            row["RMSE [€/MWh]"] = np.nan
+            row["Bias [€/MWh]"] = np.nan
+            row["Correlatie r"] = np.nan
+    return row
+
+
+def compare_market_models(
+    year_or_period: Union[int, str],
+    *,
+    use_time_varying_ttf: bool = True,
+    weather_df: Optional[pd.DataFrame] = None,
+    market_df: Optional[pd.DataFrame] = None,
+    scenario_config: Optional[MarketScenarioConfig] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+    seed: int = 42,
+) -> MarketModelComparisonResult:
+    """Runs both ``MarketEngine`` (S-curve) and ``MeritOrderMarketEngine`` side by side.
+
+    Supports both historical periods (``"2020"``..``"2025"``, ``"2026_ytd"``, ``"ttm"``, or
+    prefixed ``"hist:<period>"``) and future scenario years (``"2026"``, ``"2030"``, ``"2032"``,
+    ``"2050"``, or prefixed ``"future:<year>"``).
+    """
+    from src.shared.weather_loader import (
+        DEFAULT_HISTORICAL_DATA_DIR,
+        generate_synthetic_weather_profile,
+        load_historical_dataset,
+    )
+
+    raw_key = str(year_or_period).strip().lower()
+    if raw_key.startswith("hist:"):
+        is_historical = True
+        period_key = raw_key[5:].strip()
+    elif raw_key.startswith("future:"):
+        is_historical = False
+        period_key = raw_key[7:].strip()
+    elif market_df is not None:
+        is_historical = True
+        period_key = raw_key
+    elif raw_key in {"2020", "2021", "2022", "2023", "2024", "2025", "2026_ytd", "ttm"}:
+        is_historical = True
+        period_key = raw_key
+    else:
+        is_historical = False
+        period_key = raw_key
+
+    hist_dir = Path(data_dir) if data_dir is not None else DEFAULT_HISTORICAL_DATA_DIR
+
+    if is_historical:
+        if weather_df is None or market_df is None:
+            ds = load_historical_dataset(period_key, data_dir=hist_dir)
+            w_df = weather_df if weather_df is not None else ds.weather_df
+            m_df = market_df if market_df is not None else ds.market_df
+            label = f"Historisch: {ds.label}"
+        else:
+            w_df = weather_df
+            m_df = market_df
+            label = f"Historisch: {period_key.upper()}"
+
+        cfg = (
+            scenario_config
+            if scenario_config is not None
+            else build_historical_scenario_config(period_key, weather_df=w_df, market_df=m_df)
+        )
+
+        # Optional daily/time-varying TTF gas price series
+        ttf_series: Optional[np.ndarray] = None
+        if use_time_varying_ttf:
+            for src_df in (m_df, w_df):
+                if MarketOutputColumns.TTF_GAS_EUR_MWH in src_df.columns:
+                    arr = pd.to_numeric(
+                        src_df[MarketOutputColumns.TTF_GAS_EUR_MWH], errors="coerce"
+                    ).to_numpy(dtype=float)
+                    if len(arr) == len(w_df) and np.any(np.isfinite(arr)):
+                        ttf_series = np.where(np.isfinite(arr), arr, float(cfg.ttf_gas_eur_mwh))
+                        break
+
+        sc_params = load_calibrated_params(year=cfg.year)
+        sc_engine = MarketEngine(
+            config=cfg,
+            params=sc_params,
+            demand_config=None,
+            electrolyzer_gw=0.0,
+            use_fast_bess=True,
+            seed=seed,
+        )
+        mo_engine = MeritOrderMarketEngine(
+            config=cfg,
+            demand_config=None,
+            electrolyzer_gw=0.0,
+            seed=seed,
+        )
+
+        sc_out = sc_engine.simulate(w_df, ttf_series_eur_mwh=ttf_series)
+        mo_out = mo_engine.simulate(w_df, ttf_series_eur_mwh=ttf_series)
+
+        real_epex = m_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float)
+        sc_epex = sc_out[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float)
+        mo_epex = mo_out[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float)
+        rl_gw = sc_out[MarketOutputColumns.RESIDUAL_LOAD_GW].to_numpy(dtype=float)
+        timestamps = pd.DatetimeIndex(sc_out[MarketOutputColumns.TIMESTAMP])
+
+        sc_val = _compute_validation_metrics(sc_epex, real_epex)
+        mo_val = _compute_validation_metrics(mo_epex, real_epex)
+        stats_df = pd.DataFrame(
+            [
+                _series_summary_row("Echte EPEX", real_epex, validation=None, include_validation_cols=True),
+                _series_summary_row("S-curve", sc_epex, validation=sc_val, include_validation_cols=True),
+                _series_summary_row("Merit-Order Stack", mo_epex, validation=mo_val, include_validation_cols=True),
+            ]
+        )
+
+        return MarketModelComparisonResult(
+            is_historical=True,
+            period_key=period_key,
+            label=label,
+            scenario_config=cfg,
+            use_time_varying_ttf=(ttf_series is not None),
+            timestamps=timestamps,
+            residual_load_gw=rl_gw,
+            epex_realized=real_epex,
+            epex_scurve=sc_epex,
+            epex_merit_order=mo_epex,
+            stats_df=stats_df,
+            scurve_validation=sc_val,
+            merit_order_validation=mo_val,
+        )
+
+    # Future scenario mode (2026 / 2030 / 2032 / 2050)
+    if scenario_config is not None:
+        cfg = scenario_config
+    else:
+        from src.analytics.simulation_runner import MARKET_PRESETS
+
+        if period_key not in MARKET_PRESETS:
+            raise ValueError(
+                f"Onbekend toekomstjaar '{period_key}'. Kies uit: {sorted(MARKET_PRESETS.keys())}"
+            )
+        cfg = MARKET_PRESETS[period_key]
+
+    if weather_df is not None:
+        w_df = weather_df
+    else:
+        # Prefer 2025 real weather year if cached offline, else synthetic weather profile
+        try:
+            w_df = load_historical_dataset("2025", data_dir=hist_dir).weather_df
+        except Exception:
+            w_df = generate_synthetic_weather_profile(year=cfg.year, seed=seed)
+
+    demand_cfg = build_demand_config_for_year(cfg.year)
+    el_gw = float(get_nl_year_defaults(cfg.year)["electrolyzer_gw"])
+    el_wtp = 45.0 if cfg.year >= 2045 else 30.0
+
+    sc_params = load_calibrated_params(year=cfg.year)
+    sc_engine = MarketEngine(
+        config=cfg,
+        params=sc_params,
+        demand_config=demand_cfg,
+        electrolyzer_gw=el_gw,
+        electrolyzer_wtp_eur_mwh=el_wtp,
+        use_fast_bess=True,
+        seed=seed,
+    )
+    mo_engine = MeritOrderMarketEngine(
+        config=cfg,
+        demand_config=demand_cfg,
+        electrolyzer_gw=el_gw,
+        electrolyzer_wtp_eur_mwh=el_wtp,
+        seed=seed,
+    )
+
+    sc_out = sc_engine.simulate(w_df)
+    mo_out = mo_engine.simulate(w_df)
+
+    sc_epex = sc_out[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float)
+    mo_epex = mo_out[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float)
+    rl_gw = sc_out[MarketOutputColumns.RESIDUAL_LOAD_GW].to_numpy(dtype=float)
+    timestamps = pd.DatetimeIndex(sc_out[MarketOutputColumns.TIMESTAMP])
+
+    stats_df = pd.DataFrame(
+        [
+            _series_summary_row("S-curve", sc_epex, validation=None, include_validation_cols=False),
+            _series_summary_row("Merit-Order Stack", mo_epex, validation=None, include_validation_cols=False),
+        ]
+    )
+
+    return MarketModelComparisonResult(
+        is_historical=False,
+        period_key=str(cfg.year),
+        label=f"Toekomst: {cfg.year}",
+        scenario_config=cfg,
+        use_time_varying_ttf=False,
+        timestamps=timestamps,
+        residual_load_gw=rl_gw,
+        epex_realized=None,
+        epex_scurve=sc_epex,
+        epex_merit_order=mo_epex,
+        stats_df=stats_df,
+        scurve_validation=None,
+        merit_order_validation=None,
+    )

@@ -94,13 +94,20 @@ class MarketEngine:
         self.bess_forecast_error_std: float = float(bess_forecast_error_std)
         self.last_residual_load: Optional[ResidualLoadResult] = None
 
-    def simulate(self, weather_df: pd.DataFrame) -> pd.DataFrame:
+    def simulate(
+        self,
+        weather_df: pd.DataFrame,
+        ttf_series_eur_mwh: Optional[np.ndarray] = None,
+    ) -> pd.DataFrame:
         """Simulates EPEX day-ahead market pricing for the weather time series.
 
         Parameters
         ----------
         weather_df : pd.DataFrame
             Validated WeatherDataFrame (e.g. 35,040 quarter-hours for a full year).
+        ttf_series_eur_mwh : Optional[np.ndarray], default None
+            Optional time-varying TTF natural gas price series [EUR/MWh_th] of length
+            ``len(weather_df)``. When omitted, scalar ``self.config.ttf_gas_eur_mwh`` is used.
 
         Returns
         -------
@@ -108,12 +115,13 @@ class MarketEngine:
             Validated MarketOutputFrame containing:
             ``['timestamp', 'residual_load_gw', 'epex_actual_eur_mwh', 'epex_forecast_eur_mwh']``
         """
-        output_df, _ = self.simulate_detailed(weather_df)
+        output_df, _ = self.simulate_detailed(weather_df, ttf_series_eur_mwh=ttf_series_eur_mwh)
         return output_df
 
     def simulate_detailed(
         self,
         weather_df: pd.DataFrame,
+        ttf_series_eur_mwh: Optional[np.ndarray] = None,
     ) -> tuple[pd.DataFrame, ResidualLoadResult]:
         """Runs the full market simulation and returns both MarketOutputFrame and diagnostics.
 
@@ -121,6 +129,8 @@ class MarketEngine:
         ----------
         weather_df : pd.DataFrame
             Validated WeatherDataFrame.
+        ttf_series_eur_mwh : Optional[np.ndarray], default None
+            Optional time-varying TTF gas price series [EUR/MWh_th] of length ``len(weather_df)``.
 
         Returns
         -------
@@ -130,6 +140,14 @@ class MarketEngine:
         weather_df = validate_weather_dataframe(weather_df)
         timestamps = weather_df[WeatherColumns.TIMESTAMP].reset_index(drop=True)
         ts_index = pd.DatetimeIndex(timestamps)
+
+        ttf_arr: Optional[np.ndarray] = None
+        if ttf_series_eur_mwh is not None:
+            ttf_arr = np.asarray(ttf_series_eur_mwh, dtype=float)
+            if len(ttf_arr) != len(weather_df):
+                raise ValueError(
+                    f"ttf_series_eur_mwh length ({len(ttf_arr)}) must match weather_df length ({len(weather_df)})"
+                )
 
         # Pre-compute monotonic S-curve threshold L_wtp once per simulation via 1D bisection
         l_wtp_gw: Optional[float] = (
@@ -155,6 +173,7 @@ class MarketEngine:
                     timestamps=ts_index[win_slice],
                     config=self.config,
                     params=self.params,
+                    ttf_gas_series_eur_mwh=(ttf_arr[win_slice] if ttf_arr is not None else None),
                 )
 
             rl_result = compute_residual_load(
@@ -199,6 +218,7 @@ class MarketEngine:
                 de_params=self.de_params,
                 nl_res_gen_gw=nl_res_gen_gw,
                 de_res_gen_gw=rl_result.de_res_gen_gw,
+                ttf_gas_series_eur_mwh=ttf_arr,
             )
             nl_de_flow_gw = coupling_res.nl_de_flow_gw
             de_epex_eur_mwh = coupling_res.p_de_coupled_eur_mwh
@@ -212,6 +232,7 @@ class MarketEngine:
             timestamps=timestamps,
             config=self.config,
             params=self.params,
+            ttf_gas_series_eur_mwh=ttf_arr,
             res_gen_gw=nl_res_gen_gw,
         )
 
@@ -227,6 +248,7 @@ class MarketEngine:
                 timestamps=timestamps,
                 config=self.config,
                 params=self.params,
+                ttf_gas_series_eur_mwh=ttf_arr,
                 res_gen_gw=nl_res_gen_gw,
             )
             elec[epex_pre_elec >= wtp] = 0.0
@@ -236,6 +258,7 @@ class MarketEngine:
                 timestamps=timestamps,
                 config=self.config,
                 params=self.params,
+                ttf_gas_series_eur_mwh=ttf_arr,
                 res_gen_gw=nl_res_gen_gw,
             )
 
@@ -251,6 +274,7 @@ class MarketEngine:
                     timestamps=timestamps,
                     config=self.config,
                     params=self.params,
+                    ttf_gas_series_eur_mwh=ttf_arr,
                     res_gen_gw=nl_res_gen_gw,
                 )
 

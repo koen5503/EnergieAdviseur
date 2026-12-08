@@ -38,12 +38,16 @@ from src.market_engine.demand_model import (
 )
 from src.market_engine.engine import HistoricalValidationMetrics, MarketEngine
 from src.market_engine.merit_order import (
+    HISTORICAL_PRESET_ANCHORS,
+    MarketModelComparisonResult,
     MeritOrderMarketEngine,
     MeritOrderParams,
     NodeFleetConfig,
     TechTranche,
     TwoNodeClearingResult,
+    build_historical_scenario_config,
     clear_two_node_step,
+    compare_market_models,
     get_default_nl_de_fleets,
 )
 from src.market_engine.equilibrium import (
@@ -89,9 +93,11 @@ __all__ = [
     "EntsoeClient",
     "EquilibriumObjective",
     "EquilibriumResult",
+    "HISTORICAL_PRESET_ANCHORS",
     "HistoricalValidationMetrics",
     "LcoeParams",
     "MarketEngine",
+    "MarketModelComparisonResult",
     "MeritOrderMarketEngine",
     "MeritOrderParams",
     "NL_PROJECTION_ANCHORS",
@@ -106,8 +112,10 @@ __all__ = [
     "TwoNodeClearingResult",
     "base_scurve_price_scalar",
     "build_demand_config_for_year",
+    "build_historical_scenario_config",
     "calibrate_price_model",
     "clear_two_node_step",
+    "compare_market_models",
     "compute_epex_actual",
     "compute_fleet_cop",
     "compute_residual_load",

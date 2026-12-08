@@ -112,7 +112,11 @@ from src.analytics.upgrade_model import (
     resolve_baseline_and_candidate,
 )
 from src.house_twin.physics import calculate_supply_temp_c
-from src.market_engine import get_nl_year_defaults
+from src.market_engine import (
+    MarketModelComparisonResult,
+    compare_market_models,
+    get_nl_year_defaults,
+)
 from src.shared.contracts import (
     DT_HOURS,
     HouseConfig,
@@ -565,6 +569,17 @@ def _cached_weather(year: int) -> pd.DataFrame:
 @st.cache_data(show_spinner=False, max_entries=16)
 def _cached_historical_dataset(period: str) -> HistoricalDataset:
     return load_historical_dataset(period)
+
+
+@st.cache_data(show_spinner="Marktmodellen vergelijken...", max_entries=24)
+def _cached_compare_market_models(
+    year_or_period: str,
+    use_time_varying_ttf: bool,
+) -> MarketModelComparisonResult:
+    return compare_market_models(
+        year_or_period=year_or_period,
+        use_time_varying_ttf=use_time_varying_ttf,
+    )
 
 
 def _resolve_weather_and_market(
@@ -1493,6 +1508,7 @@ def _measure_toggle_label(
     tab_matrix,
     tab_grid,
     tab_market_assumptions,
+    tab_model_compare,
 ) = st.tabs(
     [
         ":material/home: 1. Huidige situatie",
@@ -1503,6 +1519,7 @@ def _measure_toggle_label(
         ":material/public: 6. Marktscenario's",
         ":material/electrical_services: 7. Wijktrafo",
         ":material/tune: 8. Markt & Aannames",
+        ":material/compare_arrows: 9. Marktmodel-vergelijking",
     ],
     on_change="rerun",
 )
@@ -4241,3 +4258,480 @@ with tab_market_assumptions:
                 f":material/history: Historische referentiedataset (`data/historical/manifest.json`) "
                 f"laatst bijgewerkt: **{_hist_updated_dates[-1]}** ({len(_avail_hist_periods)} periodes beschikbaar)."
             )
+
+
+# ===========================================================================
+# TAB 9: Marktmodel-vergelijking (lazy-loaded only when open)
+# ===========================================================================
+if tab_model_compare.open:
+    with tab_model_compare:
+        st.subheader("Marktmodel-vergelijking: S-curve vs. Merit-Order Stack")
+        st.markdown(
+            "Vergelijk het gekalibreerde **S-curve** marktmodel (`MarketEngine`) rechtstreeks met de "
+            "bottom-up 2-knoops **Merit-Order Stack** (`MeritOrderMarketEngine`) — voor historische "
+            "referentiejaren inclusief validatie tegen de **echte EPEX**, en voor toekomstscenario's (2026–2050)."
+        )
+
+        # Build selectable options: all cached historical periods first, then future presets
+        _mc_options: list[str] = []
+        _mc_labels: dict[str, str] = {}
+        for _entry in _avail_hist_periods:
+            _p_code = str(_entry["period"])
+            _opt_key = f"hist:{_p_code}"
+            _mc_options.append(_opt_key)
+            _disp = "TTM" if _p_code == "ttm" else _p_code.upper().replace("_", " ")
+            _mc_labels[_opt_key] = f"Historisch: {_disp}"
+
+        for _f_yr in ["2026", "2030", "2032", "2050"]:
+            _opt_key = f"future:{_f_yr}"
+            _mc_options.append(_opt_key)
+            _mc_labels[_opt_key] = f"Toekomst: {_f_yr}"
+
+        _default_mc_key = "hist:2025" if "hist:2025" in _mc_options else _mc_options[0]
+        _default_mc_idx = _mc_options.index(_default_mc_key)
+
+        with st.container(border=True):
+            mc_c1, mc_c2 = st.columns([2.2, 1.8], vertical_alignment="bottom")
+            _selected_mc_key = mc_c1.selectbox(
+                "Te vergelijken jaar / periode",
+                options=_mc_options,
+                index=_default_mc_idx,
+                format_func=lambda k: _mc_labels.get(k, k),
+                key="mc_period_select",
+            )
+            _is_hist_sel = _selected_mc_key.startswith("hist:")
+            _use_var_ttf = (
+                mc_c2.checkbox(
+                    "Tijdvariërende dagelijkse TTF-gasprijs gebruiken",
+                    value=True,
+                    key="mc_use_time_varying_ttf",
+                    help=(
+                        "Schuift de marginale kosten van gascentrales (CCGT/OCGT) dagelijks mee met "
+                        "de werkelijke TTF-gasprijs uit de historische dataset (essentieel voor o.a. 2022)."
+                    ),
+                )
+                if _is_hist_sel
+                else False
+            )
+
+        mc_res = _cached_compare_market_models(_selected_mc_key, _use_var_ttf)
+        _cfg_mc = mc_res.scenario_config
+        st.caption(
+            f":material/tune: **Gebruikte scenario-aannames ({mc_res.label})**: "
+            f"NL PV {_cfg_mc.nl_pv_gw:.1f} GW · NL Wind {_cfg_mc.nl_wind_gw:.1f} GW · "
+            f"NL Kern {_cfg_mc.nl_nuclear_gw:.2f} GW · DE PV {(_cfg_mc.de_pv_gw or 0.0):.0f} GW · "
+            f"DE Wind {_cfg_mc.de_wind_gw:.1f} GW · Grid BESS {_cfg_mc.grid_battery_gw:.2f} GW / "
+            f"{_cfg_mc.grid_battery_gwh:.2f} GWh · CO₂ € {_cfg_mc.co2_eur_ton:.0f}/ton · "
+            f"TTF gem. € {_cfg_mc.ttf_gas_eur_mwh:.1f}/MWh"
+            + (" (tijdvariërend)" if mc_res.use_time_varying_ttf else " (jaargemiddelde)")
+            + f" · Financial CfD {_cfg_mc.share_financial_cfd * 100:.0f}%."
+        )
+
+        # ---- 1. Validatie- & Statistiektabel ----
+        st.markdown("#### 1. Validatie & statistieken")
+        _sc_arr = mc_res.epex_scurve
+        _mo_arr = mc_res.epex_merit_order
+        _real_arr = mc_res.epex_realized
+        _sc_neg_h = float(np.sum(_sc_arr < 0.0) * DT_HOURS)
+        _mo_neg_h = float(np.sum(_mo_arr < 0.0) * DT_HOURS)
+
+        if mc_res.is_historical and _real_arr is not None and mc_res.scurve_validation and mc_res.merit_order_validation:
+            _sv = mc_res.scurve_validation
+            _mv = mc_res.merit_order_validation
+            _real_neg_h = float(np.sum(_real_arr < 0.0) * DT_HOURS)
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(
+                "Echte EPEX gem.",
+                f"€ {_sv.realized_mean_eur_mwh:.2f}/MWh",
+                delta=f"Std € {float(np.std(_real_arr)):.1f}/MWh",
+                delta_color="off",
+                border=True,
+            )
+            k2.metric(
+                "MAE S-curve",
+                f"€ {_sv.mae_eur_mwh:.2f}/MWh",
+                delta=f"Bias {_sv.bias_eur_mwh:+.1f} €/MWh · r={_sv.correlation:.2f}",
+                delta_color="off",
+                border=True,
+            )
+            k3.metric(
+                "MAE Merit-Order Stack",
+                f"€ {_mv.mae_eur_mwh:.2f}/MWh",
+                delta=f"Bias {_mv.bias_eur_mwh:+.1f} €/MWh · r={_mv.correlation:.2f}",
+                delta_color="off",
+                border=True,
+            )
+            k4.metric(
+                "Negatieve uren (< €0)",
+                f"{_real_neg_h:.0f} u (echt)",
+                delta=f"S-curve {_sc_neg_h:.0f} u · Stack {_mo_neg_h:.0f} u",
+                delta_color="off",
+                border=True,
+            )
+        else:
+            _sc_mean = float(np.mean(_sc_arr))
+            _mo_mean = float(np.mean(_mo_arr))
+            _sc_std = float(np.std(_sc_arr))
+            _mo_std = float(np.std(_mo_arr))
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(
+                "S-curve gem. EPEX",
+                f"€ {_sc_mean:.2f}/MWh",
+                delta=f"P50 € {float(np.quantile(_sc_arr, 0.50)):.1f}/MWh",
+                delta_color="off",
+                border=True,
+            )
+            k2.metric(
+                "Merit-Order Stack gem. EPEX",
+                f"€ {_mo_mean:.2f}/MWh",
+                delta=f"{_mo_mean - _sc_mean:+.2f} €/MWh t.o.v. S-curve",
+                delta_color="off",
+                border=True,
+            )
+            k3.metric(
+                "Negatieve uren (< €0)",
+                f"{_mo_neg_h:.0f} u (Stack)",
+                delta=f"{_mo_neg_h - _sc_neg_h:+.0f} u t.o.v. S-curve ({_sc_neg_h:.0f} u)",
+                delta_color="off",
+                border=True,
+            )
+            k4.metric(
+                "Prijsvolatiliteit (Std)",
+                f"€ {_mo_std:.1f}/MWh (Stack)",
+                delta=f"{_mo_std - _sc_std:+.1f} €/MWh t.o.v. S-curve (€ {_sc_std:.1f})",
+                delta_color="off",
+                border=True,
+            )
+
+        st.dataframe(
+            mc_res.stats_df,
+            width="stretch",
+            hide_index=True,
+            alt="Vergelijkingstabel EPEX-statistieken en validatiemetrics voor S-curve en Merit-Order Stack",
+        )
+
+        # Consistent palette across all Tab 9 charts
+        _COL_REAL = "#1f2937"
+        _COL_SCURVE = "#1f77b4"
+        _COL_MERIT = "#ff7f0e"
+
+        # ---- 2. Prijsduurkromme (Price Duration Curve) ----
+        st.markdown("#### 2. Prijsduurkromme (Price Duration Curve)")
+        _n_pts = len(_sc_arr)
+        _pdc_idx = np.unique(np.linspace(0, _n_pts - 1, min(_n_pts, 1200)).astype(int))
+        _pdc_pct = (_pdc_idx / max(1, _n_pts - 1)) * 100.0
+        _pdc_hours = _pdc_idx * DT_HOURS
+
+        fig_pdc = go.Figure()
+        if _real_arr is not None:
+            _real_sorted = np.sort(_real_arr)[::-1][_pdc_idx]
+            fig_pdc.add_trace(
+                go.Scatter(
+                    x=_pdc_pct,
+                    y=_real_sorted,
+                    mode="lines",
+                    name="Echte EPEX",
+                    line=dict(color=_COL_REAL, width=2.2),
+                    customdata=_pdc_hours,
+                    hovertemplate="Echte EPEX: € %{y:.2f}/MWh<br>%{x:.1f}% (%{customdata:.0f} u)<extra></extra>",
+                )
+            )
+        _sc_sorted = np.sort(_sc_arr)[::-1][_pdc_idx]
+        _mo_sorted = np.sort(_mo_arr)[::-1][_pdc_idx]
+        fig_pdc.add_trace(
+            go.Scatter(
+                x=_pdc_pct,
+                y=_sc_sorted,
+                mode="lines",
+                name="S-curve",
+                line=dict(color=_COL_SCURVE, width=2.0),
+                customdata=_pdc_hours,
+                hovertemplate="S-curve: € %{y:.2f}/MWh<br>%{x:.1f}% (%{customdata:.0f} u)<extra></extra>",
+            )
+        )
+        fig_pdc.add_trace(
+            go.Scatter(
+                x=_pdc_pct,
+                y=_mo_sorted,
+                mode="lines",
+                name="Merit-Order Stack",
+                line=dict(color=_COL_MERIT, width=2.0),
+                customdata=_pdc_hours,
+                hovertemplate="Merit-Order Stack: € %{y:.2f}/MWh<br>%{x:.1f}% (%{customdata:.0f} u)<extra></extra>",
+            )
+        )
+        fig_pdc.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.2)
+        fig_pdc.update_layout(
+            xaxis_title="Percentage van de periode [%]",
+            yaxis_title="EPEX-prijs [€/MWh]",
+            height=380,
+            margin=dict(l=40, r=20, t=20, b=40),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+            hovermode="x unified",
+        )
+        st.plotly_chart(
+            fig_pdc,
+            width="stretch",
+            alt="Prijsduurkromme met gesorteerde EPEX-prijzen voor Echte EPEX, S-curve en Merit-Order Stack",
+        )
+
+        # ---- 3. Gemiddeld Dagprofiel (0-23 uur) & Maandgemiddelden ----
+        st.markdown("#### 3. Gemiddeld dagprofiel & maandgemiddelden")
+        _prof_df = pd.DataFrame(
+            {
+                "hour": mc_res.timestamps.hour,
+                "month": mc_res.timestamps.month,
+                "scurve": _sc_arr,
+                "merit": _mo_arr,
+            }
+        )
+        if _real_arr is not None:
+            _prof_df["real"] = _real_arr
+
+        _hourly = _prof_df.groupby("hour", as_index=False).mean(numeric_only=True)
+        _monthly = _prof_df.groupby("month", as_index=False).mean(numeric_only=True)
+        _month_names = {
+            1: "jan", 2: "feb", 3: "mrt", 4: "apr", 5: "mei", 6: "jun",
+            7: "jul", 8: "aug", 9: "sep", 10: "okt", 11: "nov", 12: "dec",
+        }
+        _monthly["month_lbl"] = _monthly["month"].map(_month_names)
+
+        col_day, col_mon = st.columns(2)
+        with col_day:
+            fig_day = go.Figure()
+            if _real_arr is not None:
+                fig_day.add_trace(
+                    go.Scatter(
+                        x=_hourly["hour"],
+                        y=_hourly["real"],
+                        mode="lines+markers",
+                        name="Echte EPEX",
+                        line=dict(color=_COL_REAL, width=2.2),
+                        marker=dict(size=5),
+                    )
+                )
+            fig_day.add_trace(
+                go.Scatter(
+                    x=_hourly["hour"],
+                    y=_hourly["scurve"],
+                    mode="lines+markers",
+                    name="S-curve",
+                    line=dict(color=_COL_SCURVE, width=2.0),
+                    marker=dict(size=5),
+                )
+            )
+            fig_day.add_trace(
+                go.Scatter(
+                    x=_hourly["hour"],
+                    y=_hourly["merit"],
+                    mode="lines+markers",
+                    name="Merit-Order Stack",
+                    line=dict(color=_COL_MERIT, width=2.0),
+                    marker=dict(size=5),
+                )
+            )
+            fig_day.update_layout(
+                title="Gemiddeld dagprofiel (0–23 uur)",
+                xaxis_title="Uur van de dag",
+                yaxis_title="Gem. EPEX [€/MWh]",
+                xaxis=dict(dtick=2),
+                height=350,
+                margin=dict(l=40, r=15, t=45, b=40),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+                hovermode="x unified",
+            )
+            st.plotly_chart(
+                fig_day,
+                width="stretch",
+                alt="Gemiddeld uurprofiel van de EPEX-prijs over de dag (0 tot 23 uur)",
+            )
+
+        with col_mon:
+            fig_mon = go.Figure()
+            if _real_arr is not None:
+                fig_mon.add_trace(
+                    go.Bar(
+                        x=_monthly["month_lbl"],
+                        y=_monthly["real"],
+                        name="Echte EPEX",
+                        marker_color=_COL_REAL,
+                    )
+                )
+            fig_mon.add_trace(
+                go.Bar(
+                    x=_monthly["month_lbl"],
+                    y=_monthly["scurve"],
+                    name="S-curve",
+                    marker_color=_COL_SCURVE,
+                )
+            )
+            fig_mon.add_trace(
+                go.Bar(
+                    x=_monthly["month_lbl"],
+                    y=_monthly["merit"],
+                    name="Merit-Order Stack",
+                    marker_color=_COL_MERIT,
+                )
+            )
+            fig_mon.update_layout(
+                title="Maandgemiddelden",
+                barmode="group",
+                xaxis_title="Maand",
+                yaxis_title="Gem. EPEX [€/MWh]",
+                height=350,
+                margin=dict(l=40, r=15, t=45, b=40),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+                hovermode="x unified",
+            )
+            st.plotly_chart(
+                fig_mon,
+                width="stretch",
+                alt="Maandgemiddelde EPEX-prijzen per model",
+            )
+
+        # ---- 4. Interactieve Week-Zoom Tijdreeks ----
+        st.markdown("#### 4. Interactieve week-zoom tijdreeks")
+        _ref_series = pd.Series(_real_arr if _real_arr is not None else _mo_arr, index=mc_res.timestamps)
+        _week_steps = 7 * 96
+        if len(_ref_series) >= _week_steps:
+            _roll_mean = _ref_series.rolling(_week_steps, min_periods=_week_steps).mean()
+            _end_expensive = int(np.nanargmax(_roll_mean.to_numpy()))
+            _start_expensive = max(0, _end_expensive - _week_steps + 1)
+            _end_cheap = int(np.nanargmin(_roll_mean.to_numpy()))
+            _start_cheap = max(0, _end_cheap - _week_steps + 1)
+        else:
+            _start_expensive, _end_expensive = 0, len(_ref_series) - 1
+            _start_cheap, _end_cheap = 0, len(_ref_series) - 1
+
+        _week_preset = st.segmented_control(
+            "Periode-snelkeuze",
+            options=["Duurste / koudste week", "Zonnigste / goedkoopste week", "Eigen periode"],
+            default="Duurste / koudste week",
+            required=True,
+            key="mc_week_preset",
+        )
+
+        _min_date = mc_res.timestamps.min().date()
+        _max_date = mc_res.timestamps.max().date()
+        if _week_preset == "Duurste / koudste week":
+            _zoom_mask = (np.arange(_n_pts) >= _start_expensive) & (np.arange(_n_pts) <= _end_expensive)
+        elif _week_preset == "Zonnigste / goedkoopste week":
+            _zoom_mask = (np.arange(_n_pts) >= _start_cheap) & (np.arange(_n_pts) <= _end_cheap)
+        else:
+            _def_end = min(_max_date, _min_date + pd.Timedelta(days=6))
+            zd1, zd2 = st.columns(2)
+            _z_start = zd1.date_input(
+                "Begindatum",
+                value=_min_date,
+                min_value=_min_date,
+                max_value=_max_date,
+                key="mc_zoom_start",
+            )
+            _z_end = zd2.date_input(
+                "Einddatum",
+                value=_def_end,
+                min_value=_min_date,
+                max_value=_max_date,
+                key="mc_zoom_end",
+            )
+            if _z_end < _z_start:
+                _z_start, _z_end = _z_end, _z_start
+            _ts_dates = mc_res.timestamps.date
+            _zoom_mask = (_ts_dates >= _z_start) & (_ts_dates <= _z_end)
+
+        _z_ts = mc_res.timestamps[_zoom_mask]
+        fig_zoom = go.Figure()
+        if _real_arr is not None:
+            fig_zoom.add_trace(
+                go.Scatter(
+                    x=_z_ts,
+                    y=_real_arr[_zoom_mask],
+                    mode="lines",
+                    name="Echte EPEX",
+                    line=dict(color=_COL_REAL, width=2.2),
+                )
+            )
+        fig_zoom.add_trace(
+            go.Scatter(
+                x=_z_ts,
+                y=_sc_arr[_zoom_mask],
+                mode="lines",
+                name="S-curve",
+                line=dict(color=_COL_SCURVE, width=1.9),
+            )
+        )
+        fig_zoom.add_trace(
+            go.Scatter(
+                x=_z_ts,
+                y=_mo_arr[_zoom_mask],
+                mode="lines",
+                name="Merit-Order Stack",
+                line=dict(color=_COL_MERIT, width=1.9),
+            )
+        )
+        fig_zoom.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+        fig_zoom.update_layout(
+            xaxis_title="Datum / tijd",
+            yaxis_title="EPEX-prijs [€/MWh]",
+            height=380,
+            margin=dict(l=40, r=20, t=20, b=40),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+            hovermode="x unified",
+        )
+        st.plotly_chart(
+            fig_zoom,
+            width="stretch",
+            alt="Kwartiertijdreeks EPEX-prijzen in geselecteerde zoom-week",
+        )
+
+        # ---- 5. Merit-Order Scatter (EPEX vs. Residual Load) ----
+        st.markdown("#### 5. Merit-Order scatter: EPEX [€/MWh] vs. restvraag [GW]")
+        _stride = 4  # Hourly downsampling for smooth browser rendering
+        _rl_ds = mc_res.residual_load_gw[::_stride]
+        _sc_ds = _sc_arr[::_stride]
+        _mo_ds = _mo_arr[::_stride]
+
+        fig_scat = go.Figure()
+        if _real_arr is not None:
+            _real_ds = _real_arr[::_stride]
+            fig_scat.add_trace(
+                go.Scattergl(
+                    x=_rl_ds,
+                    y=_real_ds,
+                    mode="markers",
+                    name="Echte EPEX",
+                    marker=dict(color="rgba(107, 114, 128, 0.30)", size=4),
+                )
+            )
+        fig_scat.add_trace(
+            go.Scattergl(
+                x=_rl_ds,
+                y=_sc_ds,
+                mode="markers",
+                name="S-curve",
+                marker=dict(color="rgba(31, 119, 180, 0.45)", size=4),
+            )
+        )
+        fig_scat.add_trace(
+            go.Scattergl(
+                x=_rl_ds,
+                y=_mo_ds,
+                mode="markers",
+                name="Merit-Order Stack",
+                marker=dict(color="rgba(255, 127, 14, 0.45)", size=4),
+            )
+        )
+        fig_scat.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+        fig_scat.add_vline(x=0.0, line_dash="dot", line_color="#6b7280", line_width=1.0)
+        fig_scat.update_layout(
+            xaxis_title="Nederlandse restvraag (Residual Load) [GW]",
+            yaxis_title="EPEX-prijs [€/MWh]",
+            height=400,
+            margin=dict(l=40, r=20, t=20, b=40),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+        )
+        st.plotly_chart(
+            fig_scat,
+            width="stretch",
+            alt="Scatterplot van EPEX-prijs tegen Nederlandse restvraag voor Echte EPEX, S-curve en Merit-Order Stack",
+        )
