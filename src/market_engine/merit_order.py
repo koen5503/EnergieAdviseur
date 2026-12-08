@@ -1420,6 +1420,16 @@ HISTORICAL_PRESET_ANCHORS: dict[str, list[tuple[int, float]]] = {
         (2025, 1.00),
         (2026, 1.50),
     ],
+    # Effective share of RES curtailing near 0 EUR/MWh (SDE++ negative-price hours clause & merchant PV/wind)
+    "share_financial_cfd": [
+        (2020, 0.00),
+        (2021, 0.00),
+        (2022, 0.15),
+        (2023, 0.30),
+        (2024, 0.45),
+        (2025, 0.55),
+        (2026, 0.60),
+    ],
 }
 
 
@@ -1486,7 +1496,7 @@ def build_historical_scenario_config(
                 ttf = max(1.0, float(np.mean(finite)))
                 break
 
-    share_cfd = 0.0 if yr <= 2025 else 0.05
+    share_cfd = round(_interp_year(yr, HISTORICAL_PRESET_ANCHORS["share_financial_cfd"]), 3)
 
     return MarketScenarioConfig(
         year=yr,

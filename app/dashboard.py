@@ -4618,21 +4618,26 @@ if tab_model_compare.open:
         elif _week_preset == "Zonnigste / goedkoopste week":
             _zoom_mask = (np.arange(_n_pts) >= _start_cheap) & (np.arange(_n_pts) <= _end_cheap)
         else:
+            st.caption(
+                f"Beschikbaar datumbereik voor **{mc_res.label}**: `{_min_date}` t/m `{_max_date}` "
+                "(kies bovenaan een ander jaar of `Historisch: 2026 YTD` voor andere datums)."
+            )
             _def_end = min(_max_date, _min_date + pd.Timedelta(days=6))
+            _choice_slug = str(_mc_choice).replace(" ", "_").replace(":", "")
             zd1, zd2 = st.columns(2)
             _z_start = zd1.date_input(
                 "Begindatum",
                 value=_min_date,
                 min_value=_min_date,
                 max_value=_max_date,
-                key="mc_zoom_start",
+                key=f"mc_zoom_start_{_choice_slug}",
             )
             _z_end = zd2.date_input(
                 "Einddatum",
                 value=_def_end,
                 min_value=_min_date,
                 max_value=_max_date,
-                key="mc_zoom_end",
+                key=f"mc_zoom_end_{_choice_slug}",
             )
             if _z_end < _z_start:
                 _z_start, _z_end = _z_end, _z_start

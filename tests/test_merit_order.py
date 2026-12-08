@@ -396,7 +396,7 @@ def test_build_historical_scenario_config_presets_and_ttf_override() -> None:
     assert cfg_2026_ytd.year == 2026
     assert cfg_2026_ytd.co2_eur_ton == pytest.approx(72.0, abs=0.1)
     assert cfg_2020.share_financial_cfd == 0.0
-    assert cfg_2025.share_financial_cfd == 0.0
+    assert cfg_2025.share_financial_cfd == pytest.approx(0.55, abs=0.05)
     assert cfg_2025.grid_battery_gw == pytest.approx(0.5, abs=0.05)
 
     # Realized TTF mean from market_df overrides scalar default
