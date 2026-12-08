@@ -4623,7 +4623,7 @@ if tab_model_compare.open:
                 "(kies bovenaan een ander jaar of `Historisch: 2026 YTD` voor andere datums)."
             )
             _def_end = min(_max_date, _min_date + pd.Timedelta(days=6))
-            _choice_slug = str(_mc_choice).replace(" ", "_").replace(":", "")
+            _choice_slug = str(mc_res.label).replace(" ", "_").replace(":", "")
             zd1, zd2 = st.columns(2)
             _z_start = zd1.date_input(
                 "Begindatum",
