@@ -1589,3 +1589,134 @@ def test_market_engine_historical_replay_and_validation_metrics(weather_2030: pd
     assert metrics.negative_hours_diff == pytest.approx(
         metrics.simulated_negative_hours - metrics.realized_negative_hours, abs=1e-2
     )
+
+
+def test_fetch_historical_year_includes_full_de_lu_columns() -> None:
+    """fetch_historical_year populates DE_LU load, PV & onshore/offshore wind CFs with 0 NaNs and graceful fallback."""
+    from datetime import date
+    from unittest.mock import MagicMock
+
+    from src.market_engine.data_gatherer import (
+        DataGatherError,
+        HISTORICAL_DE_CAPACITIES_GW,
+        KnmiClient,
+        fetch_historical_year,
+    )
+    from src.shared.contracts import validate_weather_dataframe
+
+    start_utc = pd.Timestamp("2024-01-01 00:00:00", tz="UTC")
+    end_utc = pd.Timestamp("2024-01-04 00:00:00", tz="UTC")
+    idx_h = pd.date_range(start_utc, end_utc, freq="1h", inclusive="left", tz="UTC")
+    idx_d = pd.date_range(start_utc.normalize(), end_utc.normalize(), freq="1D", inclusive="left", tz="UTC")
+    hours = np.arange(len(idx_h), dtype=float)
+
+    knmi = MagicMock(spec=KnmiClient)
+    knmi.station = 260
+    knmi.fetch_hourly_weather.return_value = pd.DataFrame(
+        {
+            "temp_out_c": 4.0 + 3.0 * np.sin(2.0 * np.pi * hours / 24.0),
+            "ghi_w_m2": np.maximum(0.0, 250.0 * np.sin(np.pi * (hours % 24.0 - 8.0) / 8.0)),
+            "wind_speed_ms": 5.0 + 2.0 * np.cos(2.0 * np.pi * hours / 48.0),
+        },
+        index=idx_h,
+    )
+    knmi.resample_to_15min.side_effect = KnmiClient.resample_to_15min
+
+    entsoe = MagicMock()
+    entsoe.fetch_nl_day_ahead_prices.return_value = pd.Series(85.0, index=idx_h, name="epex_actual_eur_mwh")
+    entsoe.fetch_nl_actual_load_gw.return_value = pd.Series(14.0, index=idx_h, name="nl_load_gw")
+    entsoe.fetch_de_actual_load_gw.return_value = pd.Series(
+        62.0 + 8.0 * np.sin(2.0 * np.pi * hours / 24.0), index=idx_h, name="de_load_gw"
+    )
+    # Include a slight peak above nominal offshore capacity to exercise max(cap, p995) protection
+    entsoe.fetch_de_generation_by_type_gw.return_value = pd.DataFrame(
+        {
+            "de_pv_gw": np.maximum(0.0, 30.0 * np.sin(np.pi * (hours % 24.0 - 8.0) / 8.0)),
+            "de_wind_onshore_gw": 25.0 + 10.0 * np.cos(2.0 * np.pi * hours / 36.0),
+            "de_wind_offshore_gw": np.linspace(2.0, 9.5, len(idx_h)),
+        },
+        index=idx_h,
+    )
+
+    ned = MagicMock()
+    ned.fetch_nl_renewables.return_value = pd.DataFrame(
+        {
+            "pv_gen_gw": np.maximum(0.0, 5.0 * np.sin(np.pi * (hours % 24.0 - 8.0) / 8.0)),
+            "wind_onshore_gw": 2.5 + 0.8 * np.cos(2.0 * np.pi * hours / 36.0),
+            "wind_offshore_gw": 2.0 + 0.6 * np.sin(2.0 * np.pi * hours / 24.0),
+            "wind_gen_gw": 4.5 + 1.0 * np.cos(2.0 * np.pi * hours / 36.0),
+        },
+        index=idx_h,
+    )
+    ttf = MagicMock()
+    ttf.fetch_daily_ttf_eur_mwh.return_value = pd.Series(34.5, index=idx_d, name="ttf_gas_eur_mwh")
+
+    df = fetch_historical_year(
+        year=2024,
+        end_date=date(2024, 1, 3),
+        knmi_client=knmi,
+        entsoe_client=entsoe,
+        ned_client=ned,
+        ttf_client=ttf,
+    )
+
+    for col in (
+        WeatherColumns.DE_LOAD_GW,
+        WeatherColumns.DE_PV_CF,
+        WeatherColumns.DE_WIND_ONSHORE_CF,
+        WeatherColumns.DE_WIND_OFFSHORE_CF,
+        WeatherColumns.DE_WIND_CF,
+    ):
+        assert col in df.columns
+        assert not df[col].isna().any()
+
+    assert float(df[WeatherColumns.DE_LOAD_GW].min()) >= 10.0
+    assert float(df[WeatherColumns.DE_LOAD_GW].max()) <= 140.0
+    for cf_col in (
+        WeatherColumns.DE_PV_CF,
+        WeatherColumns.DE_WIND_ONSHORE_CF,
+        WeatherColumns.DE_WIND_OFFSHORE_CF,
+        WeatherColumns.DE_WIND_CF,
+    ):
+        assert float(df[cf_col].min()) >= 0.0
+        assert float(df[cf_col].max()) <= 1.0
+
+    # Verify weighted DE wind CF matches onshore + offshore weights from HISTORICAL_DE_CAPACITIES_GW[2024]
+    caps_24 = HISTORICAL_DE_CAPACITIES_GW[2024]
+    expected_de_wind_cf = (
+        caps_24["wind_onshore"] * df[WeatherColumns.DE_WIND_ONSHORE_CF]
+        + caps_24["wind_offshore"] * df[WeatherColumns.DE_WIND_OFFSHORE_CF]
+    ) / (caps_24["wind_onshore"] + caps_24["wind_offshore"])
+    assert np.allclose(df[WeatherColumns.DE_WIND_CF], expected_de_wind_cf, atol=2e-4)
+
+    # Sources metadata logs all DE_LU ENTSO-E series
+    sources = df.attrs["sources"]
+    assert "ENTSO-E" in sources["de_load"]
+    assert "ENTSO-E" in sources["de_pv"]
+    assert "ENTSO-E" in sources["de_wind_onshore"]
+    assert "ENTSO-E" in sources["de_wind_offshore"]
+    assert "ENTSO-E" in sources["de_wind"]
+
+    # Strict contract validation
+    weather_cols = [c for c in WeatherColumns.REQUIRED_COLUMNS + WeatherColumns.OPTIONAL_COLUMNS if c in df.columns]
+    validate_weather_dataframe(df[weather_cols], allow_partial=True)
+
+    # Graceful DataGatherError fallback when DE_LU endpoints fail
+    entsoe_err = MagicMock()
+    entsoe_err.fetch_nl_day_ahead_prices.return_value = entsoe.fetch_nl_day_ahead_prices.return_value
+    entsoe_err.fetch_nl_actual_load_gw.return_value = entsoe.fetch_nl_actual_load_gw.return_value
+    entsoe_err.fetch_de_actual_load_gw.side_effect = DataGatherError("DE load unavailable")
+    entsoe_err.fetch_de_generation_by_type_gw.side_effect = DataGatherError("DE gen unavailable")
+    entsoe_err.fetch_de_wind_gw.return_value = pd.Series(22.0, index=idx_h, name="de_wind_gw")
+
+    df_fb = fetch_historical_year(
+        year=2024,
+        end_date=date(2024, 1, 3),
+        knmi_client=knmi,
+        entsoe_client=entsoe_err,
+        ned_client=ned,
+        ttf_client=ttf,
+    )
+    assert WeatherColumns.DE_LOAD_GW not in df_fb.columns
+    assert WeatherColumns.DE_WIND_CF in df_fb.columns
+    assert not df_fb.isna().any().any()

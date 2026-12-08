@@ -136,20 +136,21 @@ class MeritOrderParams(BaseModel):
     nuclear_fuel_eur_mwh_th: float = Field(default=3.0, ge=0.0, description="Nuclear fuel cost [EUR/MWh_th]")
 
     # Availability & scarcity pricing: adder = scarcity_a * exp(-scarcity_b * RM)
+    # 0.85 accounts for planned maintenance, unplanned outages, and winter CHP/must-run inflexibility.
     thermal_availability: float = Field(
-        default=0.90,
+        default=0.85,
         gt=0.1,
         le=1.0,
         description="Average dispatchable thermal fleet availability factor [-]",
     )
     scarcity_a_eur_mwh: float = Field(
-        default=220.0,
+        default=700.0,
         ge=0.0,
         le=3000.0,
         description="Scarcity adder amplitude A at zero reserve margin [EUR/MWh]",
     )
     scarcity_b_rate: float = Field(
-        default=14.0,
+        default=22.0,
         gt=0.0,
         le=50.0,
         description="Scarcity adder exponential decay rate B w.r.t. reserve margin [-]",
@@ -454,7 +455,7 @@ class CompiledSupplyCurve:
         rm = (self.cap_avail_gw - load_gw) / denom
         # Only active in positive-load regime (at L <= 0, adder is identically 0)
         exp_arg = np.clip(-p.scarcity_b_rate * rm, -60.0, 20.0)
-        raw_adder = p.scarcity_a_eur_mwh * np.exp(exp_arg)
+        raw_adder = np.clip(p.scarcity_a_eur_mwh * np.exp(exp_arg), 0.0, p.price_cap_eur_mwh)
         adder = np.where(load_gw > 0.0, raw_adder, 0.0)
         return rm, adder
 

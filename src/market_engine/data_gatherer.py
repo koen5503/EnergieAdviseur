@@ -77,6 +77,18 @@ HISTORICAL_NL_CAPACITIES_GW: dict[int, dict[str, float]] = {
     2026: {"pv": 31.5, "wind_onshore": 7.4, "wind_offshore": 5.5},
 }
 
+# Approximate historical installed German (DE_LU) capacities [GW] for CF normalization
+# Consistent with HISTORICAL_PRESET_ANCHORS in src/market_engine/merit_order.py
+HISTORICAL_DE_CAPACITIES_GW: dict[int, dict[str, float]] = {
+    2020: {"pv": 54.0, "wind_onshore": 55.0, "wind_offshore": 7.8},
+    2021: {"pv": 59.0, "wind_onshore": 56.0, "wind_offshore": 7.8},
+    2022: {"pv": 67.0, "wind_onshore": 58.0, "wind_offshore": 8.1},
+    2023: {"pv": 82.0, "wind_onshore": 61.0, "wind_offshore": 8.5},
+    2024: {"pv": 93.0, "wind_onshore": 62.5, "wind_offshore": 8.9},
+    2025: {"pv": 100.0, "wind_onshore": 64.0, "wind_offshore": 9.2},
+    2026: {"pv": 115.0, "wind_onshore": 68.0, "wind_offshore": 10.0},
+}
+
 ENTSOE_NL_DOMAIN: str = "10YNL----------L"
 ENTSOE_DE_LU_DOMAIN: str = "10Y1001A1001A82H"
 
@@ -1611,6 +1623,16 @@ def _normalize_gen_to_cf(gen_gw: np.ndarray, nominal_cap_gw: Optional[float] = N
     return np.clip(arr / denom, 0.0, 1.0)
 
 
+def _normalize_de_gen_to_cf(gen_gw: np.ndarray, nominal_cap_gw: float) -> np.ndarray:
+    """Normalizes DE_LU generation [GW] to [0.0, 1.0] using max(nominal_cap_gw, p99.5)."""
+    arr = np.clip(np.asarray(gen_gw, dtype=float), 0.0, None)
+    p995 = float(np.nanpercentile(arr, 99.5)) if len(arr) > 0 else 0.0
+    denom = max(float(nominal_cap_gw), p995)
+    if denom <= 1e-9:
+        return np.zeros_like(arr, dtype=float)
+    return np.clip(arr / denom, 0.0, 1.0)
+
+
 def fetch_historical_year(
     year: int,
     end_date: Optional[date] = None,
@@ -1706,12 +1728,48 @@ def fetch_historical_year(
         nl_load_gw = _fallback_nl_load_gw(target_utc, temp_out_c)
         sources["nl_load"] = "fallback_knmi_profile"
 
-    _log(f"[{year}] ENTSO-E: ophalen DE-LU Wind (A75 B18/B19)...")
-    try:
-        de_wind_raw = entsoe.fetch_de_wind_gw(start_utc, end_utc)
-    except DataGatherError as exc:
-        logger.warning("[%d] ENTSO-E DE-LU Wind mislukt (%s); gebruik fysieke fallback.", year, exc)
-        de_wind_raw = pd.Series(dtype=float)
+    # 2b. ENTSO-E DE_LU Actual Total Load (A65) & Generation by Type (A75 B16/B18/B19)
+    de_load_raw = pd.Series(dtype=float)
+    if hasattr(entsoe, "fetch_de_actual_load_gw") and callable(entsoe.fetch_de_actual_load_gw):
+        _log(f"[{year}] ENTSO-E: ophalen DE_LU Actual Total Load (A65)...")
+        try:
+            fetched_de_load = entsoe.fetch_de_actual_load_gw(start_utc, end_utc)
+            if isinstance(fetched_de_load, pd.Series) and not fetched_de_load.empty:
+                de_load_raw = fetched_de_load
+        except DataGatherError as exc:
+            logger.warning("[%d] ENTSO-E DE_LU Load mislukt (%s); de_load_gw weggelaten.", year, exc)
+
+    de_gen_raw = pd.DataFrame()
+    if hasattr(entsoe, "fetch_de_generation_by_type_gw") and callable(entsoe.fetch_de_generation_by_type_gw):
+        _log(f"[{year}] ENTSO-E: ophalen DE_LU Solar & Wind (A75 B16/B18/B19)...")
+        try:
+            fetched_de_gen = entsoe.fetch_de_generation_by_type_gw(start_utc, end_utc)
+            if isinstance(fetched_de_gen, pd.DataFrame) and not fetched_de_gen.empty:
+                de_gen_raw = fetched_de_gen
+        except DataGatherError as exc:
+            logger.warning(
+                "[%d] ENTSO-E DE_LU Generation by Type mislukt (%s); val terug op DE_LU Wind.",
+                year,
+                exc,
+            )
+
+    de_wind_raw = pd.Series(dtype=float)
+    has_de_gen_wind = (
+        not de_gen_raw.empty
+        and "de_wind_onshore_gw" in de_gen_raw.columns
+        and "de_wind_offshore_gw" in de_gen_raw.columns
+        and not de_gen_raw["de_wind_onshore_gw"].dropna().empty
+        and not de_gen_raw["de_wind_offshore_gw"].dropna().empty
+    )
+    if not has_de_gen_wind:
+        _log(f"[{year}] ENTSO-E: ophalen DE-LU Wind (A75 B18/B19)...")
+        try:
+            fetched_de_wind = entsoe.fetch_de_wind_gw(start_utc, end_utc)
+            if isinstance(fetched_de_wind, pd.Series) and not fetched_de_wind.empty:
+                de_wind_raw = fetched_de_wind
+        except DataGatherError as exc:
+            logger.warning("[%d] ENTSO-E DE-LU Wind mislukt (%s); gebruik fysieke fallback.", year, exc)
+            de_wind_raw = pd.Series(dtype=float)
 
     # 3. NED.nl (NL Solar, Wind Onshore, Wind Offshore)
     caps = HISTORICAL_NL_CAPACITIES_GW.get(year, HISTORICAL_NL_CAPACITIES_GW[2025])
@@ -1784,7 +1842,79 @@ def fetch_historical_year(
         1.0,
     )
 
-    if not de_wind_raw.empty:
+    de_caps = HISTORICAL_DE_CAPACITIES_GW.get(year, HISTORICAL_DE_CAPACITIES_GW[2025])
+    de_load_gw: Optional[np.ndarray] = None
+    de_pv_cf: Optional[np.ndarray] = None
+    de_wind_onshore_cf: Optional[np.ndarray] = None
+    de_wind_offshore_cf: Optional[np.ndarray] = None
+
+    if not de_load_raw.empty:
+        de_load_gw = (
+            _to_15min_series(de_load_raw, target_utc, method="time", max_gap_steps=8)
+            .ffill()
+            .bfill()
+            .clip(lower=10.0, upper=140.0)
+            .to_numpy(dtype=float)
+        )
+        sources["de_load"] = "ENTSO-E A65 DE_LU"
+
+    if not de_gen_raw.empty and "de_pv_gw" in de_gen_raw.columns and not de_gen_raw["de_pv_gw"].dropna().empty:
+        de_pv_15 = (
+            _to_15min_series(de_gen_raw["de_pv_gw"], target_utc, method="time", max_gap_steps=8)
+            .ffill()
+            .bfill()
+            .fillna(0.0)
+            .clip(lower=0.0)
+            .to_numpy(dtype=float)
+        )
+        de_pv_cf = _normalize_de_gen_to_cf(de_pv_15, nominal_cap_gw=de_caps["pv"])
+        sources["de_pv"] = "ENTSO-E A75 B16 DE_LU"
+
+    if (
+        not de_gen_raw.empty
+        and "de_wind_onshore_gw" in de_gen_raw.columns
+        and not de_gen_raw["de_wind_onshore_gw"].dropna().empty
+    ):
+        de_won_15 = (
+            _to_15min_series(de_gen_raw["de_wind_onshore_gw"], target_utc, method="time", max_gap_steps=8)
+            .ffill()
+            .bfill()
+            .fillna(0.0)
+            .clip(lower=0.0)
+            .to_numpy(dtype=float)
+        )
+        de_wind_onshore_cf = _normalize_de_gen_to_cf(de_won_15, nominal_cap_gw=de_caps["wind_onshore"])
+        sources["de_wind_onshore"] = "ENTSO-E A75 B19 DE_LU"
+
+    if (
+        not de_gen_raw.empty
+        and "de_wind_offshore_gw" in de_gen_raw.columns
+        and not de_gen_raw["de_wind_offshore_gw"].dropna().empty
+    ):
+        de_woff_15 = (
+            _to_15min_series(de_gen_raw["de_wind_offshore_gw"], target_utc, method="time", max_gap_steps=8)
+            .ffill()
+            .bfill()
+            .fillna(0.0)
+            .clip(lower=0.0)
+            .to_numpy(dtype=float)
+        )
+        de_wind_offshore_cf = _normalize_de_gen_to_cf(de_woff_15, nominal_cap_gw=de_caps["wind_offshore"])
+        sources["de_wind_offshore"] = "ENTSO-E A75 B18 DE_LU"
+
+    if de_wind_onshore_cf is not None and de_wind_offshore_cf is not None:
+        de_total_wind_cap = de_caps["wind_onshore"] + de_caps["wind_offshore"]
+        de_wind_cf = np.clip(
+            (
+                de_caps["wind_onshore"] * de_wind_onshore_cf
+                + de_caps["wind_offshore"] * de_wind_offshore_cf
+            )
+            / de_total_wind_cap,
+            0.0,
+            1.0,
+        )
+        sources["de_wind"] = "ENTSO-E A75 B18/B19 DE_LU"
+    elif not de_wind_raw.empty:
         de_wind_15 = (
             _to_15min_series(de_wind_raw, target_utc, method="time", max_gap_steps=8)
             .ffill()
@@ -1837,24 +1967,36 @@ def fetch_historical_year(
     residual_load_gw = nl_load_gw - (pv_gen_gw + wind_gen_gw)
     epex_arr = np.round(epex_15.to_numpy(dtype=float), 2)
 
-    df = pd.DataFrame(
+    df_cols: dict[str, Any] = {
+        WeatherColumns.TIMESTAMP: target_utc,
+        WeatherColumns.TEMP_OUT_C: np.round(temp_out_c, 2),
+        WeatherColumns.GHI_W_M2: np.round(ghi_w_m2, 2),
+        WeatherColumns.WIND_SPEED_MS: np.round(wind_speed_ms, 2),
+        WeatherColumns.NL_LOAD_GW: np.round(nl_load_gw, 3),
+        WeatherColumns.NL_PV_CF: np.round(nl_pv_cf, 4),
+        WeatherColumns.NL_WIND_CF: np.round(nl_wind_cf, 4),
+        WeatherColumns.NL_WIND_ONSHORE_CF: np.round(nl_wind_onshore_cf, 4),
+        WeatherColumns.NL_WIND_OFFSHORE_CF: np.round(nl_wind_offshore_cf, 4),
+        WeatherColumns.DE_WIND_CF: np.round(de_wind_cf, 4),
+    }
+    if de_load_gw is not None:
+        df_cols[WeatherColumns.DE_LOAD_GW] = np.round(de_load_gw, 3)
+    if de_pv_cf is not None:
+        df_cols[WeatherColumns.DE_PV_CF] = np.round(de_pv_cf, 4)
+    if de_wind_onshore_cf is not None:
+        df_cols[WeatherColumns.DE_WIND_ONSHORE_CF] = np.round(de_wind_onshore_cf, 4)
+    if de_wind_offshore_cf is not None:
+        df_cols[WeatherColumns.DE_WIND_OFFSHORE_CF] = np.round(de_wind_offshore_cf, 4)
+
+    df_cols.update(
         {
-            WeatherColumns.TIMESTAMP: target_utc,
-            WeatherColumns.TEMP_OUT_C: np.round(temp_out_c, 2),
-            WeatherColumns.GHI_W_M2: np.round(ghi_w_m2, 2),
-            WeatherColumns.WIND_SPEED_MS: np.round(wind_speed_ms, 2),
-            WeatherColumns.NL_LOAD_GW: np.round(nl_load_gw, 3),
-            WeatherColumns.NL_PV_CF: np.round(nl_pv_cf, 4),
-            WeatherColumns.NL_WIND_CF: np.round(nl_wind_cf, 4),
-            WeatherColumns.NL_WIND_ONSHORE_CF: np.round(nl_wind_onshore_cf, 4),
-            WeatherColumns.NL_WIND_OFFSHORE_CF: np.round(nl_wind_offshore_cf, 4),
-            WeatherColumns.DE_WIND_CF: np.round(de_wind_cf, 4),
             MarketOutputColumns.RESIDUAL_LOAD_GW: np.round(residual_load_gw, 3),
             MarketOutputColumns.EPEX_ACTUAL_EUR_MWH: epex_arr,
             MarketOutputColumns.EPEX_FORECAST_EUR_MWH: epex_arr.copy(),
             MarketOutputColumns.TTF_GAS_EUR_MWH: np.round(ttf_15, 2),
         }
     )
+    df = pd.DataFrame(df_cols)
 
     # Validate strictly against shared contracts before returning
     weather_cols = [c for c in WeatherColumns.REQUIRED_COLUMNS + WeatherColumns.OPTIONAL_COLUMNS if c in df.columns]
@@ -2017,6 +2159,13 @@ def build_ttm_dataset(
     )
 
     ttm_df = combined.iloc[-target_rows:].reset_index(drop=True)
+
+    # Drop optional columns that are incomplete across stitched source files (e.g. DE_LU columns)
+    optional_cols = set(WeatherColumns.OPTIONAL_COLUMNS) | set(MarketOutputColumns.OPTIONAL_COLUMNS)
+    incomplete_opt = [c for c in list(ttm_df.columns) if c in optional_cols and ttm_df[c].isna().any()]
+    if incomplete_opt:
+        logger.warning("TTM: laat onvolledige optionele kolommen weg: %s", incomplete_opt)
+        ttm_df = ttm_df.drop(columns=incomplete_opt)
 
     # Verify strict 15-min UTC continuity and schema contracts
     weather_cols = [c for c in WeatherColumns.REQUIRED_COLUMNS + WeatherColumns.OPTIONAL_COLUMNS if c in ttm_df.columns]

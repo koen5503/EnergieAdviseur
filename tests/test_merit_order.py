@@ -477,3 +477,37 @@ def test_compare_market_models_historical_and_future_fixtures() -> None:
     assert "MAE [€/MWh]" not in res_fut.stats_df.columns
     assert len(res_fut.epex_scurve) == len(w_fut)
     assert len(res_fut.epex_merit_order) == len(w_fut)
+
+
+def test_thermal_availability_and_dunkelflaute_scarcity_adder() -> None:
+    """Default thermal availability is 0.84-0.86; scarcity adder stays < 5 EUR/MWh at RM>=0.25 and spikes to 400-900 EUR/MWh in Dunkelflaute."""
+    params = MeritOrderParams()
+    assert 0.84 <= params.thermal_availability <= 0.86
+
+    cfg = build_historical_scenario_config(2024)
+    _, de_fleet = get_default_nl_de_fleets(2024, cfg, params)
+    curve = compile_supply_curve(
+        fleet=de_fleet,
+        co2_eur_ton=cfg.co2_eur_ton,
+        share_financial_cfd=cfg.share_financial_cfd,
+        params=params,
+    )
+
+    cap = curve.cap_avail_gw
+    # RM = (cap - L) / L  =>  L = cap / (1 + RM)
+    l_ample = np.array([cap / 1.30, cap / 1.25])  # RM = 0.30, 0.25
+    rm_ample, adder_ample = curve.scarcity_adder(l_ample)
+    assert np.all(rm_ample >= 0.25 - 1e-9)
+    assert np.all(adder_ample < 5.0), f"Scarcity adder too high at RM>=0.25: {adder_ample}"
+
+    # Winter Dunkelflaute: RM = 0.04, 0.02, 0.00 -> total EPEX strongly in 400..900 EUR/MWh
+    l_dunkel = np.array([cap / 1.04, cap / 1.02, cap])
+    p_dunkel = curve.price(l_dunkel)
+    assert 400.0 <= float(p_dunkel[0]) <= 900.0, f"Expected 400-900 EUR/MWh at RM=0.04, got {p_dunkel[0]:.1f}"
+    assert 400.0 <= float(p_dunkel[2]) <= 950.0, f"Expected strong scarcity at RM=0.00, got {p_dunkel[2]:.1f}"
+
+    # Extreme deficit (RM < 0): bounded strictly at price_cap_eur_mwh (3000 EUR/MWh)
+    l_extreme = np.array([cap * 1.15, cap * 1.50])
+    p_extreme = curve.price(l_extreme)
+    assert np.all(p_extreme <= params.price_cap_eur_mwh + 1e-9)
+    assert float(p_extreme[-1]) == pytest.approx(params.price_cap_eur_mwh, abs=1e-6)
