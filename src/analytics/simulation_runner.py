@@ -42,6 +42,7 @@ from src.house_twin import (
 )
 from src.market_engine import (
     MarketEngine,
+    MeritOrderMarketEngine,
     build_demand_config_for_year,
     get_nl_year_defaults,
     load_calibrated_params,
@@ -214,9 +215,9 @@ def run_market_simulation(
     use_demand_model: bool = True,
     electrolyzer_gw: Optional[float] = None,
     electrolyzer_wtp_eur_mwh: Optional[float] = None,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ) -> pd.DataFrame:
-    """Runs WP1 MarketEngine using 2025 calibrated parameters, year-projected NL demand, and electrolyzers."""
-    params = load_calibrated_params(year=scenario_config.year)
+    """Runs WP1 MarketEngine (S-curve) or MeritOrderMarketEngine (technology-block stack)."""
     demand_cfg = build_demand_config_for_year(scenario_config.year) if use_demand_model else None
     el_gw = (
         float(get_nl_year_defaults(scenario_config.year)["electrolyzer_gw"])
@@ -228,6 +229,16 @@ def run_market_simulation(
         if electrolyzer_wtp_eur_mwh is None
         else float(electrolyzer_wtp_eur_mwh)
     )
+    if market_model_type == "merit_order":
+        engine = MeritOrderMarketEngine(
+            config=scenario_config,
+            demand_config=demand_cfg,
+            electrolyzer_gw=el_gw,
+            electrolyzer_wtp_eur_mwh=el_wtp,
+        )
+        return engine.simulate(weather_df)
+
+    params = load_calibrated_params(year=scenario_config.year)
     engine = MarketEngine(
         config=scenario_config,
         params=params,

@@ -240,6 +240,7 @@ WIDGET_DEFAULTS: dict[str, Any] = {
     "sb_market_year": "2030",
     "sb_ttf_gas": float(MARKET_PRESETS["2030"].ttf_gas_eur_mwh),
     "sb_co2_price": float(MARKET_PRESETS["2030"].co2_eur_ton),
+    "mkt_model_type": "s_curve",
 }
 
 
@@ -572,13 +573,20 @@ def _resolve_weather_and_market(
     electrolyzer_gw: float,
     electrolyzer_wtp_eur_mwh: float,
     hist_period: Optional[str] = None,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Returns `(weather_df, market_df)` for either a future model scenario or a cached historical period."""
     if hist_period:
         ds = _cached_historical_dataset(hist_period)
         return ds.weather_df, ds.market_df
     weather = _cached_weather(year)
-    market = _cached_market(scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh)
+    market = _cached_market(
+        scenario_json,
+        year,
+        electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh,
+        market_model_type=market_model_type,
+    )
     return weather, market
 
 
@@ -588,6 +596,7 @@ def _cached_market(
     year: int,
     electrolyzer_gw: float,
     electrolyzer_wtp_eur_mwh: float,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ) -> pd.DataFrame:
     cfg = MarketScenarioConfig.model_validate_json(scenario_json)
     weather = _cached_weather(year)
@@ -596,6 +605,7 @@ def _cached_market(
         weather,
         electrolyzer_gw=electrolyzer_gw,
         electrolyzer_wtp_eur_mwh=electrolyzer_wtp_eur_mwh,
+        market_model_type=market_model_type,
     )
 
 
@@ -607,10 +617,16 @@ def _cached_fair_fixed_price(
     electrolyzer_wtp_eur_mwh: float,
     risk_markup_eur_kwh: float,
     hist_period: Optional[str] = None,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ) -> tuple[float, float, float, float]:
     """Returns `(fair_fixed_bare, profile_weighted_epex, profile_factor, mean_epex_mwh)`."""
     weather, market = _resolve_weather_and_market(
-        scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh, hist_period=hist_period
+        scenario_json,
+        year,
+        electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh,
+        hist_period=hist_period,
+        market_model_type=market_model_type,
     )
     base_load, _, _ = _generate_base_load_and_ev_schedule(weather["timestamp"], has_ev=False, base_load_scale=1.0)
     portfolio_import_kw = build_representative_portfolio_import_kw(weather, base_load)
@@ -630,7 +646,10 @@ def _cached_fair_fixed_price(
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
-def _cached_scenario_markets(year: int) -> dict[str, pd.DataFrame]:
+def _cached_scenario_markets(
+    year: int,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
+) -> dict[str, pd.DataFrame]:
     """Precomputes the 5 distinct MarketEngine profiles reused across the 7 stress scenarios."""
     weather = _cached_weather(year)
     m_2030_shock = MARKET_PRESETS["2030"].model_copy(update={"ttf_gas_eur_mwh": 75.0, "co2_eur_ton": 145.0})
@@ -641,7 +660,10 @@ def _cached_scenario_markets(year: int) -> dict[str, pd.DataFrame]:
         "2032": MARKET_PRESETS["2032"],
         "2050": MARKET_PRESETS["2050"],
     }
-    return {k: run_market_simulation(cfg, weather) for k, cfg in configs.items()}
+    return {
+        k: run_market_simulation(cfg, weather, market_model_type=market_model_type)
+        for k, cfg in configs.items()
+    }
 
 
 def _serialize_existing(ex: ExistingHouseProfile) -> tuple:
@@ -690,11 +712,12 @@ def _cached_scenario_matrix(
     year: int,
     capex_assump: CapExAssumptions,
     sim_assump: SimulationAssumptions,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ) -> MeasureScenarioMatrix:
     ex = _deserialize_existing(existing_tok)
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather = _cached_weather(year)
-    market_dfs = _cached_scenario_markets(year)
+    market_dfs = _cached_scenario_markets(year, market_model_type=market_model_type)
     return run_measure_scenario_matrix(
         existing=ex,
         upgrade=upgrade,
@@ -722,16 +745,30 @@ def _cached_attribution(
     sim_assump: SimulationAssumptions,
     rob_min_items: tuple[tuple[str, float], ...] = (),
     hist_period: Optional[str] = None,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ) -> AttributionReport:
     ex = _deserialize_existing(existing_tok)
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather, market = _resolve_weather_and_market(
-        scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh, hist_period=hist_period
+        scenario_json,
+        year,
+        electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh,
+        hist_period=hist_period,
+        market_model_type=market_model_type,
     )
 
     mat: Optional[MeasureScenarioMatrix] = None
     if ordering_mode == "robustness":
-        mat = _cached_scenario_matrix(existing_tok, upgrade, tariff_json, year, capex_assump, sim_assump)
+        mat = _cached_scenario_matrix(
+            existing_tok,
+            upgrade,
+            tariff_json,
+            year,
+            capex_assump,
+            sim_assump,
+            market_model_type=market_model_type,
+        )
 
     return compute_measure_attribution(
         existing=ex,
@@ -762,6 +799,7 @@ def _cached_contract_comparison(
     sim_assump: SimulationAssumptions,
     hist_period: Optional[str] = None,
     hist_apply_rules: bool = True,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ) -> dict[str, dict[str, float]]:
     """Compares the upgraded (candidate) dwelling under Dynamic vs Fixed contract.
 
@@ -771,7 +809,12 @@ def _cached_contract_comparison(
     ex = _deserialize_existing(existing_tok)
     base_t = TariffConfig.model_validate_json(base_tariff_json)
     weather, market = _resolve_weather_and_market(
-        scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh, hist_period=hist_period
+        scenario_json,
+        year,
+        electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh,
+        hist_period=hist_period,
+        market_model_type=market_model_type,
     )
 
     all_active = MEASURE_KEYS_TRIAS
@@ -890,11 +933,17 @@ def _cached_battery_sizing(
     capex_assump: CapExAssumptions,
     sim_assump: SimulationAssumptions,
     hist_period: Optional[str] = None,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ):
     ex = _deserialize_existing(existing_tok)
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather, market = _resolve_weather_and_market(
-        scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh, hist_period=hist_period
+        scenario_json,
+        year,
+        electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh,
+        hist_period=hist_period,
+        market_model_type=market_model_type,
     )
 
     # Zero-battery reference of the upgraded dwelling (retaining all non-battery upgrades)
@@ -937,12 +986,18 @@ def _cached_pv_orientation_comparison(
     electrolyzer_wtp_eur_mwh: float,
     sim_assump: SimulationAssumptions,
     hist_period: Optional[str] = None,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ) -> dict[str, dict]:
     """Compares adding `compare_extra_kwp` across all 4 orientations (South, East-West, East, West)."""
     ex = _deserialize_existing(existing_tok)
     tariff_cfg = TariffConfig.model_validate_json(tariff_json)
     weather, market = _resolve_weather_and_market(
-        scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh, hist_period=hist_period
+        scenario_json,
+        year,
+        electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh,
+        hist_period=hist_period,
+        market_model_type=market_model_type,
     )
     calc = TariffCalculator(
         tariff_cfg,
@@ -1046,9 +1101,15 @@ def _cached_neighborhood(
     battery_adoption: float,
     pv_adoption: float,
     hist_period: Optional[str] = None,
+    market_model_type: Literal["s_curve", "merit_order"] = "s_curve",
 ):
     weather, market = _resolve_weather_and_market(
-        scenario_json, year, electrolyzer_gw, electrolyzer_wtp_eur_mwh, hist_period=hist_period
+        scenario_json,
+        year,
+        electrolyzer_gw,
+        electrolyzer_wtp_eur_mwh,
+        hist_period=hist_period,
+        market_model_type=market_model_type,
     )
     return simulate_neighborhood_regimes(
         weather_df=weather,
@@ -1121,6 +1182,11 @@ if _pre_sim_mode == "historical" and _avail_hist_keys:
     _cand_hp = str(st.session_state.get("sb_hist_period") or _avail_hist_keys[0])
     _pre_hist_period = _cand_hp if _cand_hp in _avail_hist_keys else _avail_hist_keys[0]
 
+_raw_mkt_model = st.session_state.get("mkt_model_type", "s_curve")
+active_market_model_type: Literal["s_curve", "merit_order"] = (
+    _raw_mkt_model if _raw_mkt_model in ("s_curve", "merit_order") else "s_curve"
+)
+
 _pre_yr_key = str(st.session_state.get("sb_market_year") or "2030")
 _pre_scenario_cfg, _pre_el_gw, _pre_el_wtp = _build_live_scenario_config(
     _pre_yr_key,
@@ -1134,6 +1200,7 @@ fair_fixed_bare, profile_weighted_epex, profile_factor, mean_epex_mwh = _cached_
     _pre_el_wtp,
     sim_assumptions.fixed_contract_risk_markup_eur_kwh,
     hist_period=_pre_hist_period,
+    market_model_type=active_market_model_type,
 )
 
 with st.sidebar:
@@ -1289,6 +1356,7 @@ with st.sidebar:
             active_electrolyzer_wtp,
             sim_assumptions.fixed_contract_risk_markup_eur_kwh,
             hist_period=active_hist_period,
+            market_model_type=active_market_model_type,
         )
         if tariff_type in ("fixed", "time_of_use") and bool(st.session_state.get("sb_link_fixed_to_market", True)):
             fixed_price_input = float(fair_fixed_bare)
@@ -2263,6 +2331,7 @@ weather_df, market_df = _resolve_weather_and_market(
     active_electrolyzer_gw,
     active_electrolyzer_wtp,
     hist_period=active_hist_period,
+    market_model_type=active_market_model_type,
 )
 tariff_calc = TariffCalculator(
     tariff_config,
@@ -2299,6 +2368,7 @@ if tab_overview.open or tab_zoom.open:
             capex_assump=capex_assumptions,
             sim_assump=sim_assumptions,
             hist_period=active_hist_period,
+            market_model_type=active_market_model_type,
         )
 
 
@@ -2322,6 +2392,7 @@ if tab_overview.open and attribution_report is not None:
                 scenario_config.year,
                 capex_assumptions,
                 sim_assumptions,
+                market_model_type=active_market_model_type,
             ).total_robustness_report
 
         analyzer = MultiCriteriaAnalyzer(weights=mca_weights, capex_assumptions=capex_assumptions)
@@ -2886,6 +2957,7 @@ if tab_overview.open and attribution_report is not None:
                 sim_assump=sim_assumptions,
                 hist_period=active_hist_period,
                 hist_apply_rules=hist_apply_rules,
+                market_model_type=active_market_model_type,
             )
             c_dyn = cc_res["dynamic"]
             c_fix = cc_res["fixed"]
@@ -3611,6 +3683,7 @@ if tab_sizing.open:
                     capex_assumptions,
                     sim_assumptions,
                     hist_period=active_hist_period,
+                    market_model_type=active_market_model_type,
                 )
             sizing_df = sizing_res.to_dataframe()
             sizing_df["total_battery_kwh"] = existing_profile.battery_kwh + sizing_df["battery_kwh"]
@@ -3709,6 +3782,7 @@ if tab_sizing.open:
                     active_electrolyzer_wtp,
                     sim_assumptions,
                     hist_period=active_hist_period,
+                    market_model_type=active_market_model_type,
                 )
             orient_meta = [
                 ("south", "Zuid", "#f39c12", "solid"),
@@ -3779,7 +3853,13 @@ if tab_matrix.open:
 
         with st.spinner("7 marktscenario's × alle maatregelen doorrekenen (eenmalig gecached)..."):
             mat = _cached_scenario_matrix(
-                existing_tok, active_upgrade_package, tariff_json, scenario_config.year, capex_assumptions, sim_assumptions
+                existing_tok,
+                active_upgrade_package,
+                tariff_json,
+                scenario_config.year,
+                capex_assumptions,
+                sim_assumptions,
+                market_model_type=active_market_model_type,
             )
 
         tot_rob = mat.total_robustness_report
@@ -3882,6 +3962,7 @@ if tab_grid.open:
                 batt_adopt,
                 pv_adopt,
                 hist_period=active_hist_period,
+                market_model_type=active_market_model_type,
             )
 
         summary_rows = []
@@ -4022,6 +4103,28 @@ with tab_market_assumptions:
             "Pas hieronder direct het nationale aanbod, opslag, elektrolysers en NL–DE interconnectie van de WP1 MarketEngine aan. "
             "Bij het kiezen van een ander scenario-jaar in de zijbalk worden alle waarden automatisch naar de officiële jaar-preset gezet."
         )
+        st.segmented_control(
+            "Marktprijsmodel (alleen toekomstmodus)",
+            options=["s_curve", "merit_order"],
+            required=True,
+            key="mkt_model_type",
+            disabled=(active_hist_dataset is not None),
+            format_func=lambda x: (
+                "S-curve (2025 gekalibreerd)"
+                if x == "s_curve"
+                else "Merit-Order Stack (technologie-blokken)"
+            ),
+            help=(
+                "Kies tussen het 9-parameter S-curve model (gekalibreerd op 2025) en de "
+                "bottom-up 2-knoops Merit-Order Stack met 5 efficiëntie-tranches per technologie, "
+                "gekoppelde elektrolysers en rollende 36-uurs BESS-arbitrage."
+            ),
+        )
+        if active_hist_dataset is not None:
+            st.caption(
+                ":material/info: In historische modus worden gerealiseerde EPEX-prijzen gebruikt; "
+                "de modelkeuze hierboven is alleen van toepassing op toekomstscenario's (2026–2050)."
+            )
         m1, m2, m3, m4 = st.columns(4)
         m1.slider("NL Zon-PV [GW]", 5.0, 200.0, step=1.0, key="mkt_nl_pv_gw")
         m2.slider("NL Wind land [GW]", 2.0, 25.0, step=0.5, key="mkt_nl_wind_onshore_gw")
