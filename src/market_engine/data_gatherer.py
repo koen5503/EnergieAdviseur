@@ -648,7 +648,7 @@ class EntsoeClient:
         last_err: Optional[str] = None
         for attempt in range(max_retries):
             try:
-                resp = self.session.get(ENTSOE_BASE_URL, params=params, timeout=30)
+                resp = self.session.get(ENTSOE_BASE_URL, params=params, timeout=60)
             except requests.RequestException as exc:
                 last_err = f"netwerk-/timeout-fout ({exc})"
                 if attempt < max_retries - 1:

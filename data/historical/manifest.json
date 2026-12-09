@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-08T22:39:57+00:00",
+  "updated_at": "2026-12-09T12:33:55+00:00",
   "periods": [
     {
       "period": "ttm",
@@ -9,7 +9,7 @@
       "is_partial": false,
       "start_date": "2025-12-08",
       "end_date": "2026-12-08",
-      "updated_at": "2026-12-08T22:39:57+00:00",
+      "updated_at": "2026-12-09T12:33:55+00:00",
       "sources": {
         "derived_from": "nl_2020.parquet, nl_2021.parquet, nl_2022.parquet, nl_2023.parquet, nl_2024.parquet, nl_2025.parquet, nl_2026_ytd.parquet"
       }
@@ -22,7 +22,7 @@
       "is_partial": true,
       "start_date": "2026-01-01",
       "end_date": "2026-12-08",
-      "updated_at": "2026-12-08T22:39:57+00:00",
+      "updated_at": "2026-12-09T12:33:55+00:00",
       "sources": {
         "weather": "KNMI station 260 (De Bilt)",
         "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
@@ -42,7 +42,7 @@
       "is_partial": false,
       "start_date": "2025-01-01",
       "end_date": "2026-01-01",
-      "updated_at": "2026-12-08T22:39:57+00:00",
+      "updated_at": "2026-12-09T12:33:55+00:00",
       "sources": {
         "weather": "KNMI station 260 (De Bilt)",
         "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
@@ -50,7 +50,11 @@
         "nl_pv": "NED.nl Solar",
         "nl_wind_onshore": "NED.nl Wind",
         "nl_wind_offshore": "NED.nl WindOffshoreC",
-        "de_wind": "ENTSO-E A75 DE_LU",
+        "de_load": "ENTSO-E A65 DE_LU",
+        "de_pv": "ENTSO-E A75 B16 DE_LU",
+        "de_wind_onshore": "ENTSO-E A75 B19 DE_LU",
+        "de_wind_offshore": "ENTSO-E A75 B18 DE_LU",
+        "de_wind": "ENTSO-E A75 B18/B19 DE_LU",
         "ttf": "Yahoo Finance TTF=F"
       }
     },
@@ -62,7 +66,7 @@
       "is_partial": false,
       "start_date": "2024-01-01",
       "end_date": "2025-01-01",
-      "updated_at": "2026-12-08T22:39:57+00:00",
+      "updated_at": "2026-12-09T12:33:55+00:00",
       "sources": {
         "weather": "KNMI station 260 (De Bilt)",
         "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
@@ -82,7 +86,7 @@
       "is_partial": false,
       "start_date": "2023-01-01",
       "end_date": "2024-01-01",
-      "updated_at": "2026-12-08T22:39:57+00:00",
+      "updated_at": "2026-12-09T12:33:55+00:00",
       "sources": {
         "weather": "KNMI station 260 (De Bilt)",
         "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
@@ -102,7 +106,7 @@
       "is_partial": false,
       "start_date": "2022-01-01",
       "end_date": "2023-01-01",
-      "updated_at": "2026-12-08T22:39:57+00:00",
+      "updated_at": "2026-12-09T12:33:55+00:00",
       "sources": {
         "weather": "KNMI station 260 (De Bilt)",
         "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
@@ -122,7 +126,7 @@
       "is_partial": false,
       "start_date": "2021-01-01",
       "end_date": "2022-01-01",
-      "updated_at": "2026-12-08T22:39:57+00:00",
+      "updated_at": "2026-12-09T12:33:55+00:00",
       "sources": {
         "weather": "KNMI station 260 (De Bilt)",
         "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
@@ -142,7 +146,7 @@
       "is_partial": false,
       "start_date": "2020-01-01",
       "end_date": "2021-01-01",
-      "updated_at": "2026-12-08T22:39:57+00:00",
+      "updated_at": "2026-12-09T12:33:55+00:00",
       "sources": {
         "weather": "KNMI station 260 (De Bilt)",
         "epex": "ENTSO-E A44 (PT60M step-ffill / PT15M native)",
