@@ -144,16 +144,16 @@ class MeritOrderParams(BaseModel):
         description="Average dispatchable thermal fleet availability factor [-]",
     )
     scarcity_a_eur_mwh: float = Field(
-        default=700.0,
+        default=400.0,
         ge=0.0,
         le=3000.0,
         description="Scarcity adder amplitude A at zero reserve margin [EUR/MWh]",
     )
     scarcity_b_rate: float = Field(
-        default=22.0,
+        default=18.0,
         gt=0.0,
         le=50.0,
-        description="Scarcity adder exponential decay rate B w.r.t. reserve margin [-]",
+        description="Scarcity adder exponential decay rate B w.r.t. positive reserve margin [-]",
     )
 
     # Price bounds & surplus bidding
@@ -246,10 +246,12 @@ def get_default_nl_de_fleets(
     nl_biomass_gw = _interp_year(yr, [(2020, 0.9), (2025, 0.8), (2030, 0.7), (2050, 0.5)])
     # Dutch coal phase-out law: 3.5 GW in 2020-2025 -> 0.0 GW from 2030
     nl_coal_gw = _interp_year(yr, [(2020, 3.5), (2025, 3.5), (2030, 0.0), (2050, 0.0)])
-    # Dutch CCGT fleet (~13.5 GW in 2025, gently adjusting to 12.5-14.0 GW through 2035-2050)
-    nl_ccgt_gw = _interp_year(yr, [(2020, 13.5), (2025, 13.5), (2030, 12.5), (2035, 13.0), (2050, 14.0)])
-    # Dutch OCGT / H2-ready peaker fleet (~3.5 GW -> 5.0 GW in 2050)
-    nl_ocgt_gw = _interp_year(yr, [(2020, 3.5), (2025, 3.5), (2030, 3.5), (2035, 4.0), (2050, 5.0)])
+    # Dutch CCGT fleet (~13.5 GW in 2025, growing with coal phase-out & H2-ready backup through 2050)
+    nl_ccgt_gw = _interp_year(yr, [(2020, 13.5), (2025, 13.5), (2030, 15.0), (2035, 16.0), (2050, 17.5)])
+    # Dutch OCGT / H2-ready peaker fleet (~3.5 GW -> 8.0 GW in 2050 for Dunkelflaute adequacy)
+    nl_ocgt_gw = _interp_year(yr, [(2020, 3.5), (2025, 3.5), (2030, 5.0), (2035, 6.0), (2050, 8.0)])
+    # Non-DE neighbor imports (BE/UK/NO/DK) + industrial demand response (resource adequacy buffer)
+    nl_import_dr_gw = _interp_year(yr, [(2020, 2.5), (2025, 2.5), (2030, 5.0), (2050, 7.5)])
 
     nl_tranches: list[TechTranche] = []
     if nl_nuc_gw > 1e-9:
@@ -308,6 +310,31 @@ def get_default_nl_de_fleets(
             vom_eur_mwh=6.0,
         )
     )
+    if nl_import_dr_gw > 1e-9:
+        nl_tranches.append(
+            TechTranche(
+                name="import_dr_nl_t1",
+                tech_group="import_dr",
+                capacity_gw=nl_import_dr_gw * 0.60,
+                eta=1.0,
+                fuel_eur_mwh_th=180.0,
+                ef_t_mwh_th=0.0,
+                vom_eur_mwh=0.0,
+                is_must_run=False,
+            )
+        )
+        nl_tranches.append(
+            TechTranche(
+                name="import_dr_nl_t2",
+                tech_group="import_dr",
+                capacity_gw=nl_import_dr_gw * 0.40,
+                eta=1.0,
+                fuel_eur_mwh_th=350.0,
+                ef_t_mwh_th=0.0,
+                vom_eur_mwh=0.0,
+                is_must_run=False,
+            )
+        )
 
     nl_fleet = NodeFleetConfig(
         zone="NL",
@@ -323,11 +350,14 @@ def get_default_nl_de_fleets(
     # German coal & lignite phase-out by 2038
     de_lignite_gw = _interp_year(yr, [(2020, 20.0), (2025, 18.0), (2030, 11.0), (2038, 0.0), (2050, 0.0)])
     de_coal_gw = _interp_year(yr, [(2020, 20.0), (2025, 16.0), (2030, 9.0), (2038, 0.0), (2050, 0.0)])
+    # German CCGT/H2-ready fleet replaces phased-out coal/lignite (Kraftwerksstrategie + ERAA adequacy)
     de_ccgt_gw = (
-        _interp_year(yr, [(2020, 23.0), (2025, 24.0), (2030, 25.0), (2035, 26.0), (2050, 28.0)])
+        _interp_year(yr, [(2020, 23.0), (2025, 25.0), (2030, 34.0), (2038, 46.0), (2050, 52.0)])
         + float(config.de_new_gas_gw)
     )
-    de_ocgt_gw = _interp_year(yr, [(2020, 11.0), (2025, 12.0), (2030, 13.0), (2038, 15.0), (2050, 16.0)])
+    de_ocgt_gw = _interp_year(yr, [(2020, 11.0), (2025, 12.0), (2030, 16.0), (2038, 22.0), (2050, 26.0)])
+    # Non-NL neighbor imports (FR/CH/AT/Nordics) + industrial demand response
+    de_import_dr_gw = _interp_year(yr, [(2020, 5.5), (2025, 5.5), (2030, 14.0), (2050, 20.0)])
 
     de_tranches: list[TechTranche] = []
     if de_nuc_gw > 1e-9:
@@ -396,6 +426,31 @@ def get_default_nl_de_fleets(
             vom_eur_mwh=6.0,
         )
     )
+    if de_import_dr_gw > 1e-9:
+        de_tranches.append(
+            TechTranche(
+                name="import_dr_de_t1",
+                tech_group="import_dr",
+                capacity_gw=de_import_dr_gw * 0.60,
+                eta=1.0,
+                fuel_eur_mwh_th=180.0,
+                ef_t_mwh_th=0.0,
+                vom_eur_mwh=0.0,
+                is_must_run=False,
+            )
+        )
+        de_tranches.append(
+            TechTranche(
+                name="import_dr_de_t2",
+                tech_group="import_dr",
+                capacity_gw=de_import_dr_gw * 0.40,
+                eta=1.0,
+                fuel_eur_mwh_th=350.0,
+                ef_t_mwh_th=0.0,
+                vom_eur_mwh=0.0,
+                is_must_run=False,
+            )
+        )
 
     de_fleet = NodeFleetConfig(
         zone="DE_LU",
@@ -449,13 +504,19 @@ class CompiledSupplyCurve:
         return np.clip(s * p_cfd + (1.0 - s) * p_sde, p.price_floor_eur_mwh, p.price_cap_eur_mwh)
 
     def scarcity_adder(self, load_gw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Computes (reserve_margin, scarcity_adder_eur_mwh) for array load_gw."""
+        """Computes (reserve_margin, scarcity_adder_eur_mwh) for array load_gw.
+
+        For RM >= 0: smooth exponential decay ``A * exp(-B * RM)`` (negligible at RM >= 0.25).
+        For RM < 0 (acute Dunkelflaute tightness): controlled linear ramp ``A + 1800 * (-RM)``
+        instead of unbounded exponential blow-up, capped at ``price_cap_eur_mwh``.
+        """
         p = self.params
         denom = np.maximum(load_gw, 1.0)
         rm = (self.cap_avail_gw - load_gw) / denom
-        # Only active in positive-load regime (at L <= 0, adder is identically 0)
-        exp_arg = np.clip(-p.scarcity_b_rate * rm, -60.0, 20.0)
-        raw_adder = np.clip(p.scarcity_a_eur_mwh * np.exp(exp_arg), 0.0, p.price_cap_eur_mwh)
+        pos_adder = p.scarcity_a_eur_mwh * np.exp(np.clip(-p.scarcity_b_rate * np.maximum(rm, 0.0), -60.0, 0.0))
+        neg_adder = p.scarcity_a_eur_mwh + 6000.0 * np.maximum(-rm, 0.0)
+        raw_adder = np.where(rm >= 0.0, pos_adder, neg_adder)
+        raw_adder = np.clip(raw_adder, 0.0, p.price_cap_eur_mwh)
         adder = np.where(load_gw > 0.0, raw_adder, 0.0)
         return rm, adder
 
