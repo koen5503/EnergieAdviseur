@@ -4740,3 +4740,250 @@ if tab_model_compare.open:
             width="stretch",
             alt="Scatterplot van EPEX-prijs tegen Nederlandse restvraag voor Echte EPEX, S-curve en Merit-Order Stack",
         )
+
+        # ---- 6. Validatie op eigen Home Assistant-data (verbruik & teruglevering) ----
+        st.divider()
+        st.markdown("#### 6. Validatie op eigen Home Assistant-verbruiksdata (Echte EPEX vs. S-curve vs. Merit-Order)")
+        _default_ha_path = Path(_REPO_ROOT) / "data" / "ha" / "private" / "ha_compare_statistics_hourly_2entities.csv"
+
+        _ha_src_col1, _ha_src_col2 = st.columns([2, 1])
+        _ha_upload = _ha_src_col2.file_uploader(
+            "Of upload eigen HA/Tibber CSV",
+            type=["csv"],
+            key="mc_ha_upload",
+            help="Verwacht kolommen met UTC-timestamp, afname (kWh) en teruglevering (kWh).",
+        )
+
+        _ha_raw_df: Optional[pd.DataFrame] = None
+        if _ha_upload is not None:
+            try:
+                _ha_raw_df = pd.read_csv(_ha_upload)
+                _ha_src_col1.caption(f":material/upload_file: Geüploade HA-data: **{_ha_upload.name}** ({len(_ha_raw_df):,} rijen)")
+            except Exception as _exc:
+                _ha_src_col1.error(f"Kon CSV niet inlezen: {_exc}")
+        elif _default_ha_path.is_file():
+            try:
+                _ha_raw_df = pd.read_csv(_default_ha_path)
+                _ha_src_col1.caption(
+                    f":material/home_iot_device: Lokale HA-data geladen: `{_default_ha_path.name}` ({len(_ha_raw_df):,} uren)"
+                )
+            except Exception as _exc:
+                _ha_src_col1.error(f"Kon lokale HA-CSV niet inlezen: {_exc}")
+        else:
+            _ha_src_col1.info(
+                "Upload een Home Assistant / Tibber uurlijkse CSV (of plaats deze lokaal in "
+                "`data/ha/private/ha_compare_statistics_hourly_2entities.csv`) om je werkelijke kosten "
+                "te vergelijken tussen Echte EPEX, S-curve en Merit-Order Stack."
+            )
+
+        if _ha_raw_df is not None and not _ha_raw_df.empty:
+            if not mc_res.is_historical or _real_arr is None:
+                st.info(
+                    "Kies bovenaan Tab 9 een **historisch jaar** (bijv. `Historisch: 2025` of `Historisch: 2026 YTD`) "
+                    "dat overlapt met je Home Assistant-export om de werkelijke kosten te valideren."
+                )
+            else:
+                # Detect timestamp, import and export columns flexibly
+                _cols_lower = {c.lower(): c for c in _ha_raw_df.columns}
+                _ts_col = next((c for k, c in _cols_lower.items() if "timestamp_utc" in k or k == "timestamp"), None)
+                _imp_col = next((c for k, c in _cols_lower.items() if "consumption" in k or "import" in k), None)
+                _exp_col = next((c for k, c in _cols_lower.items() if "production" in k or "export" in k), None)
+
+                if not (_ts_col and _imp_col and _exp_col):
+                    st.warning(
+                        "Kon de kolommen voor timestamp, verbruik (`consumption`/`import`) en teruglevering "
+                        "(`production`/`export`) niet automatisch herkennen in de CSV."
+                    )
+                else:
+                    _ha_df = pd.DataFrame(
+                        {
+                            "ts_utc": pd.to_datetime(_ha_raw_df[_ts_col], utc=True, errors="coerce"),
+                            "imp_kwh": pd.to_numeric(_ha_raw_df[_imp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
+                            "exp_kwh": pd.to_numeric(_ha_raw_df[_exp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
+                        }
+                    ).dropna(subset=["ts_utc"]).set_index("ts_utc").sort_index()
+
+                    _mkt_h = pd.DataFrame(
+                        {
+                            "ts_utc": pd.to_datetime(mc_res.timestamps, utc=True),
+                            "real": _real_arr,
+                            "scurve": _sc_arr,
+                            "merit": _mo_arr,
+                        }
+                    ).set_index("ts_utc").resample("1h").mean()
+
+                    _joined = _ha_df.join(_mkt_h, how="inner").dropna()
+                    if _joined.empty:
+                        st.warning(
+                            f"Geen overlappende uren tussen de HA-data (`{_ha_df.index.min().date()}` t/m "
+                            f"`{_ha_df.index.max().date()}`) en **{mc_res.label}**."
+                        )
+                    else:
+                        _ha_c1, _ha_c2, _ha_c3 = st.columns([1.2, 1.4, 1.0])
+                        _ha_agg = _ha_c1.segmented_control(
+                            "Aggregatie",
+                            options=["Per dag", "Per maand", "Per jaar"],
+                            default="Per maand",
+                            required=True,
+                            key="mc_ha_agg",
+                        )
+                        _ha_regime = _ha_c2.segmented_control(
+                            "Tariefregime",
+                            options=["Historisch (met saldering)", "Post-2027 (geen saldering)"],
+                            default="Post-2027 (geen saldering)",
+                            required=True,
+                            key="mc_ha_regime",
+                        )
+                        _ha_show_diff = _ha_c3.toggle(
+                            "Toon afwijking t.o.v. Echte EPEX (€)",
+                            value=False,
+                            key="mc_ha_show_diff",
+                        )
+
+                        _ref_yr = int(mc_res.timestamps.iloc[len(mc_res.timestamps) // 2].year)
+                        _tax_reg = get_historical_nl_tax_regime(_ref_yr)
+                        _eb = float(_tax_reg.energy_tax_eur_kwh)
+                        _vat = float(_tax_reg.vat_rate)
+                        _markup = 0.02
+                        _fee = 0.01
+                        _use_nm = _ha_regime == "Historisch (met saldering)"
+
+                        def _calc_ha_bill(sub: pd.DataFrame, price_col: str) -> dict[str, float]:
+                            imp = sub["imp_kwh"].to_numpy(dtype=float)
+                            exp = sub["exp_kwh"].to_numpy(dtype=float)
+                            epex_kwh = sub[price_col].to_numpy(dtype=float) / 1000.0
+                            tot_imp = float(imp.sum())
+                            tot_exp = float(exp.sum())
+                            imp_comm = float(np.sum(imp * epex_kwh))
+                            exp_comm = float(np.sum(exp * epex_kwh))
+                            w_imp = imp_comm / tot_imp if tot_imp > 1e-6 else 0.0
+                            w_exp = exp_comm / tot_exp if tot_exp > 1e-6 else 0.0
+                            epex_mean = float(np.mean(epex_kwh)) if len(epex_kwh) > 0 else 0.0
+                            pf = w_imp / epex_mean if abs(epex_mean) > 1e-6 else 1.0
+                            gross_imp = float(np.sum(imp * (epex_kwh + _markup + _eb) * (1.0 + _vat)))
+                            if _use_nm:
+                                sald = min(tot_imp, tot_exp)
+                                tax_ref = sald * (_eb * (1.0 + _vat))
+                                comm_vat_ref = float(np.sum(exp * epex_kwh * _vat)) * (sald / tot_exp if tot_exp > 1e-6 else 0.0)
+                                net_var = gross_imp - exp_comm - tax_ref - comm_vat_ref + tot_exp * _fee
+                            else:
+                                net_var = gross_imp - (exp_comm - tot_exp * _fee)
+                            return {
+                                "w_imp_ct": w_imp * 100.0,
+                                "w_exp_ct": w_exp * 100.0,
+                                "pf": pf,
+                                "net_var_eur": net_var,
+                            }
+
+                        # Summary table over full matched period
+                        _tot_real = _calc_ha_bill(_joined, "real")
+                        _tot_sc = _calc_ha_bill(_joined, "scurve")
+                        _tot_mo = _calc_ha_bill(_joined, "merit")
+
+                        _ha_k = st.columns(4)
+                        _ha_k[0].metric(
+                            "Gemeten afname / export",
+                            f"{_joined['imp_kwh'].sum():,.0f} / {_joined['exp_kwh'].sum():,.0f} kWh",
+                            delta=f"{len(_joined):,} uren · profielfactor {_tot_real['pf']:.3f}×",
+                            delta_color="off",
+                            border=True,
+                            height="stretch",
+                        )
+                        _ha_k[1].metric(
+                            "Echte EPEX (var. rekening)",
+                            f"€ {_tot_real['net_var_eur']:,.2f}",
+                            delta=f"imp {_tot_real['w_imp_ct']:.2f} ct · exp {_tot_real['w_exp_ct']:.2f} ct",
+                            delta_color="off",
+                            border=True,
+                            height="stretch",
+                        )
+                        _sc_diff = _tot_sc["net_var_eur"] - _tot_real["net_var_eur"]
+                        _sc_pct = (_sc_diff / abs(_tot_real["net_var_eur"]) * 100.0) if abs(_tot_real["net_var_eur"]) > 1e-6 else 0.0
+                        _ha_k[2].metric(
+                            "S-curve (var. rekening)",
+                            f"€ {_tot_sc['net_var_eur']:,.2f}",
+                            delta=f"{_sc_diff:+.2f} € ({_sc_pct:+.1f}%)",
+                            delta_color="off",
+                            border=True,
+                            height="stretch",
+                        )
+                        _mo_diff = _tot_mo["net_var_eur"] - _tot_real["net_var_eur"]
+                        _mo_pct = (_mo_diff / abs(_tot_real["net_var_eur"]) * 100.0) if abs(_tot_real["net_var_eur"]) > 1e-6 else 0.0
+                        _ha_k[3].metric(
+                            "Merit-Order Stack (var. rekening)",
+                            f"€ {_tot_mo['net_var_eur']:,.2f}",
+                            delta=f"{_mo_diff:+.2f} € ({_mo_pct:+.1f}%)",
+                            delta_color="off",
+                            border=True,
+                            height="stretch",
+                        )
+
+                        # Build grouped bar chart per day / month / year
+                        _j_loc = _joined.copy()
+                        _j_loc.index = _j_loc.index.tz_convert("Europe/Amsterdam")
+                        if _ha_agg == "Per dag":
+                            _groups = _j_loc.groupby(_j_loc.index.date)
+                            _fmt_lbl = lambda k: str(k)
+                        elif _ha_agg == "Per maand":
+                            _groups = _j_loc.groupby(_j_loc.index.to_period("M"))
+                            _fmt_lbl = lambda k: str(k)
+                        else:
+                            _groups = _j_loc.groupby(_j_loc.index.year)
+                            _fmt_lbl = lambda k: f"{k} ({mc_res.label})"
+
+                        _x_labels: list[str] = []
+                        _y_real: list[float] = []
+                        _y_sc: list[float] = []
+                        _y_mo: list[float] = []
+                        for _gk, _gsub in _groups:
+                            _x_labels.append(_fmt_lbl(_gk))
+                            _y_real.append(round(_calc_ha_bill(_gsub, "real")["net_var_eur"], 2))
+                            _y_sc.append(round(_calc_ha_bill(_gsub, "scurve")["net_var_eur"], 2))
+                            _y_mo.append(round(_calc_ha_bill(_gsub, "merit")["net_var_eur"], 2))
+
+                        fig_ha = go.Figure()
+                        if _ha_show_diff:
+                            fig_ha.add_trace(
+                                go.Bar(
+                                    x=_x_labels,
+                                    y=[round(s - r, 2) for s, r in zip(_y_sc, _y_real)],
+                                    name="S-curve − Echte EPEX [€]",
+                                    marker_color="#1f77b4",
+                                )
+                            )
+                            fig_ha.add_trace(
+                                go.Bar(
+                                    x=_x_labels,
+                                    y=[round(m - r, 2) for m, r in zip(_y_mo, _y_real)],
+                                    name="Merit-Order − Echte EPEX [€]",
+                                    marker_color="#ff7f0e",
+                                )
+                            )
+                            fig_ha.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+                            _ha_ytitle = "Afwijking t.o.v. Echte EPEX [€]"
+                        else:
+                            fig_ha.add_trace(
+                                go.Bar(x=_x_labels, y=_y_real, name="Echte EPEX [€]", marker_color="#1f2937")
+                            )
+                            fig_ha.add_trace(
+                                go.Bar(x=_x_labels, y=_y_sc, name="S-curve [€]", marker_color="#1f77b4")
+                            )
+                            fig_ha.add_trace(
+                                go.Bar(x=_x_labels, y=_y_mo, name="Merit-Order Stack [€]", marker_color="#ff7f0e")
+                            )
+                            _ha_ytitle = f"Variabele elektriciteitskosten ({_ha_agg.lower()}) [€]"
+
+                        fig_ha.update_layout(
+                            barmode="group",
+                            xaxis_title="Periode",
+                            yaxis_title=_ha_ytitle,
+                            height=400,
+                            margin=dict(l=40, r=20, t=24, b=45),
+                            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+                            hovermode="x unified",
+                        )
+                        st.plotly_chart(
+                            fig_ha,
+                            width="stretch",
+                            alt="Staafdiagram van werkelijke Home Assistant elektriciteitskosten op Echte EPEX, S-curve en Merit-Order Stack",
+                        )
