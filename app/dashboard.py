@@ -4777,73 +4777,135 @@ if tab_model_compare.open:
             )
 
         if _ha_raw_df is not None and not _ha_raw_df.empty:
-            if not mc_res.is_historical or _real_arr is None:
-                st.info(
-                    "Kies bovenaan Tab 9 een **historisch jaar** (bijv. `Historisch: 2025` of `Historisch: 2026 YTD`) "
-                    "dat overlapt met je Home Assistant-export om de werkelijke kosten te valideren."
+            # Detect timestamp, import and export columns flexibly
+            _cols_lower = {c.lower(): c for c in _ha_raw_df.columns}
+            _ts_col = next((c for k, c in _cols_lower.items() if "timestamp_utc" in k or k == "timestamp"), None)
+            _imp_col = next((c for k, c in _cols_lower.items() if "consumption" in k or "import" in k), None)
+            _exp_col = next((c for k, c in _cols_lower.items() if "production" in k or "export" in k), None)
+
+            if not (_ts_col and _imp_col and _exp_col):
+                st.warning(
+                    "Kon de kolommen voor timestamp, verbruik (`consumption`/`import`) en teruglevering "
+                    "(`production`/`export`) niet automatisch herkennen in de CSV."
                 )
             else:
-                # Detect timestamp, import and export columns flexibly
-                _cols_lower = {c.lower(): c for c in _ha_raw_df.columns}
-                _ts_col = next((c for k, c in _cols_lower.items() if "timestamp_utc" in k or k == "timestamp"), None)
-                _imp_col = next((c for k, c in _cols_lower.items() if "consumption" in k or "import" in k), None)
-                _exp_col = next((c for k, c in _cols_lower.items() if "production" in k or "export" in k), None)
+                _ha_df = pd.DataFrame(
+                    {
+                        "ts_utc": pd.to_datetime(_ha_raw_df[_ts_col], utc=True, errors="coerce"),
+                        "imp_kwh": pd.to_numeric(_ha_raw_df[_imp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
+                        "exp_kwh": pd.to_numeric(_ha_raw_df[_exp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
+                    }
+                ).dropna(subset=["ts_utc"]).set_index("ts_utc").sort_index()
 
-                if not (_ts_col and _imp_col and _exp_col):
-                    st.warning(
-                        "Kon de kolommen voor timestamp, verbruik (`consumption`/`import`) en teruglevering "
-                        "(`production`/`export`) niet automatisch herkennen in de CSV."
-                    )
+                _ha_years_present = sorted({int(y) for y in _ha_df.index.tz_convert("Europe/Amsterdam").year.unique()})
+                _avail_hist_map = {str(e["period"]): str(e.get("label", e["period"])) for e in list_available_historical_periods()}
+                _matching_periods: list[str] = []
+                for _yr in _ha_years_present:
+                    if str(_yr) in _avail_hist_map:
+                        _matching_periods.append(str(_yr))
+                    elif f"{_yr}_ytd" in _avail_hist_map:
+                        _matching_periods.append(f"{_yr}_ytd")
+
+                _ha_period_options: list[str] = []
+                if len(_matching_periods) > 1:
+                    _ha_period_options.append("all_matched")
+                _ha_period_options.extend(_matching_periods)
+                if "ttm" in _avail_hist_map:
+                    _ha_period_options.append("ttm")
+
+                if not _ha_period_options:
+                    st.warning("Geen overlappende historische Parquet-datasets gevonden voor deze HA-periode.")
                 else:
-                    _ha_df = pd.DataFrame(
-                        {
-                            "ts_utc": pd.to_datetime(_ha_raw_df[_ts_col], utc=True, errors="coerce"),
-                            "imp_kwh": pd.to_numeric(_ha_raw_df[_imp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
-                            "exp_kwh": pd.to_numeric(_ha_raw_df[_exp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
-                        }
-                    ).dropna(subset=["ts_utc"]).set_index("ts_utc").sort_index()
+                    def _fmt_ha_period(p_key: str) -> str:
+                        if p_key == "all_matched":
+                            return "Alle overlappende jaren (" + " + ".join(_matching_periods) + ")"
+                        return _avail_hist_map.get(p_key, p_key)
 
-                    _mkt_h = pd.DataFrame(
-                        {
-                            "ts_utc": pd.to_datetime(mc_res.timestamps, utc=True),
-                            "real": _real_arr,
-                            "scurve": _sc_arr,
-                            "merit": _mo_arr,
-                        }
-                    ).set_index("ts_utc").resample("1h").mean()
+                    _hp1, _hp2, _hp3 = st.columns([1.4, 1.1, 1.3])
+                    _ha_period_sel = _hp1.selectbox(
+                        "HA-validatieperiode",
+                        options=_ha_period_options,
+                        index=0,
+                        format_func=_fmt_ha_period,
+                        key="mc_ha_period",
+                    )
+                    _ha_agg = _hp2.segmented_control(
+                        "Aggregatie",
+                        options=["Per dag", "Per maand", "Per jaar"],
+                        default="Per maand",
+                        required=True,
+                        key="mc_ha_agg",
+                    )
+                    _ha_regime = _hp3.segmented_control(
+                        "Tariefregime",
+                        options=["Historisch (met saldering)", "Post-2027 (geen saldering)"],
+                        default="Post-2027 (geen saldering)",
+                        required=True,
+                        key="mc_ha_regime",
+                    )
 
-                    _joined = _ha_df.join(_mkt_h, how="inner").dropna()
-                    if _joined.empty:
+                    _periods_to_load = _matching_periods if _ha_period_sel == "all_matched" else [_ha_period_sel]
+                    _mkt_parts: list[pd.DataFrame] = []
+                    for _pk in _periods_to_load:
+                        _cres = _cached_compare_market_models(_pk, bool(_mc_use_ttf))
+                        if _cres.epex_realized is not None:
+                            _part = pd.DataFrame(
+                                {
+                                    "ts_utc": pd.to_datetime(_cres.timestamps, utc=True),
+                                    "real": _cres.epex_realized,
+                                    "scurve": _cres.epex_scurve,
+                                    "merit": _cres.epex_merit_order,
+                                }
+                            ).set_index("ts_utc").resample("1h").mean()
+                            _mkt_parts.append(_part)
+
+                    _mkt_all = (
+                        pd.concat(_mkt_parts).sort_index()
+                        if _mkt_parts
+                        else pd.DataFrame(columns=["real", "scurve", "merit"])
+                    )
+                    _mkt_all = _mkt_all[~_mkt_all.index.duplicated(keep="last")]
+                    _joined_full = _ha_df.join(_mkt_all, how="inner").dropna()
+
+                    if _joined_full.empty:
                         st.warning(
                             f"Geen overlappende uren tussen de HA-data (`{_ha_df.index.min().date()}` t/m "
-                            f"`{_ha_df.index.max().date()}`) en **{mc_res.label}**."
+                            f"`{_ha_df.index.max().date()}`) en de gekozen periode."
                         )
                     else:
-                        _ha_c1, _ha_c2, _ha_c3 = st.columns([1.2, 1.4, 1.0])
-                        _ha_agg = _ha_c1.segmented_control(
-                            "Aggregatie",
-                            options=["Per dag", "Per maand", "Per jaar"],
-                            default="Per maand",
-                            required=True,
-                            key="mc_ha_agg",
+                        _j_loc_dates = _joined_full.index.tz_convert("Europe/Amsterdam").date
+                        _ha_min_d = min(_j_loc_dates)
+                        _ha_max_d = max(_j_loc_dates)
+                        _hd1, _hd2, _hd3 = st.columns([1.0, 1.0, 1.4])
+                        _ha_start_d = _hd1.date_input(
+                            "Vanaf datum",
+                            value=_ha_min_d,
+                            min_value=_ha_min_d,
+                            max_value=_ha_max_d,
+                            key=f"mc_ha_start_{_ha_period_sel}",
                         )
-                        _ha_regime = _ha_c2.segmented_control(
-                            "Tariefregime",
-                            options=["Historisch (met saldering)", "Post-2027 (geen saldering)"],
-                            default="Post-2027 (geen saldering)",
-                            required=True,
-                            key="mc_ha_regime",
+                        _ha_end_d = _hd2.date_input(
+                            "T/m datum",
+                            value=_ha_max_d,
+                            min_value=_ha_min_d,
+                            max_value=_ha_max_d,
+                            key=f"mc_ha_end_{_ha_period_sel}",
                         )
-                        _ha_show_diff = _ha_c3.toggle(
+                        _ha_show_diff = _hd3.toggle(
                             "Toon afwijking t.o.v. Echte EPEX (€)",
                             value=False,
                             key="mc_ha_show_diff",
                         )
+                        if _ha_end_d < _ha_start_d:
+                            _ha_start_d, _ha_end_d = _ha_end_d, _ha_start_d
 
-                        _ref_yr = int(mc_res.timestamps[len(mc_res.timestamps) // 2].year)
-                        _tax_reg = get_historical_nl_tax_regime(_ref_yr)
-                        _eb = float(_tax_reg.energy_tax_eur_kwh)
-                        _vat = float(_tax_reg.vat_rate)
+                        _joined = _joined_full.loc[(_j_loc_dates >= _ha_start_d) & (_j_loc_dates <= _ha_end_d)].copy()
+                        _loc_yrs = _joined.index.tz_convert("Europe/Amsterdam").year.to_numpy()
+                        _eb_arr = np.array([float(get_historical_nl_tax_regime(int(y)).energy_tax_eur_kwh) for y in _loc_yrs], dtype=float)
+                        _vat_arr = np.array([float(get_historical_nl_tax_regime(int(y)).vat_rate) for y in _loc_yrs], dtype=float)
+                        _joined["eb_kwh"] = _eb_arr
+                        _joined["vat_rate"] = _vat_arr
+
                         _markup = 0.02
                         _fee = 0.01
                         _use_nm = _ha_regime == "Historisch (met saldering)"
@@ -4852,6 +4914,8 @@ if tab_model_compare.open:
                             imp = sub["imp_kwh"].to_numpy(dtype=float)
                             exp = sub["exp_kwh"].to_numpy(dtype=float)
                             epex_kwh = sub[price_col].to_numpy(dtype=float) / 1000.0
+                            eb = sub["eb_kwh"].to_numpy(dtype=float)
+                            vat = sub["vat_rate"].to_numpy(dtype=float)
                             tot_imp = float(imp.sum())
                             tot_exp = float(exp.sum())
                             imp_comm = float(np.sum(imp * epex_kwh))
@@ -4860,22 +4924,25 @@ if tab_model_compare.open:
                             w_exp = exp_comm / tot_exp if tot_exp > 1e-6 else 0.0
                             epex_mean = float(np.mean(epex_kwh)) if len(epex_kwh) > 0 else 0.0
                             pf = w_imp / epex_mean if abs(epex_mean) > 1e-6 else 1.0
-                            gross_imp = float(np.sum(imp * (epex_kwh + _markup + _eb) * (1.0 + _vat)))
+                            gross_imp = float(np.sum(imp * (epex_kwh + _markup + eb) * (1.0 + vat)))
                             if _use_nm:
                                 sald = min(tot_imp, tot_exp)
-                                tax_ref = sald * (_eb * (1.0 + _vat))
-                                comm_vat_ref = float(np.sum(exp * epex_kwh * _vat)) * (sald / tot_exp if tot_exp > 1e-6 else 0.0)
+                                avg_eb_vat = float(np.mean(eb * (1.0 + vat))) if len(eb) > 0 else 0.0
+                                tax_ref = sald * avg_eb_vat
+                                comm_vat_ref = float(np.sum(exp * epex_kwh * vat)) * (sald / tot_exp if tot_exp > 1e-6 else 0.0)
                                 net_var = gross_imp - exp_comm - tax_ref - comm_vat_ref + tot_exp * _fee
                             else:
                                 net_var = gross_imp - (exp_comm - tot_exp * _fee)
                             return {
+                                "epex_mean_ct": epex_mean * 100.0,
                                 "w_imp_ct": w_imp * 100.0,
                                 "w_exp_ct": w_exp * 100.0,
                                 "pf": pf,
+                                "net_comm_eur": imp_comm - exp_comm,
                                 "net_var_eur": net_var,
                             }
 
-                        # Summary table over full matched period
+                        # Summary KPIs & statistics table over selected range
                         _tot_real = _calc_ha_bill(_joined, "real")
                         _tot_sc = _calc_ha_bill(_joined, "scurve")
                         _tot_mo = _calc_ha_bill(_joined, "merit")
@@ -4918,6 +4985,34 @@ if tab_model_compare.open:
                             height="stretch",
                         )
 
+                        _ha_stats_rows = []
+                        for _lbl, _st_res in [
+                            ("Echte EPEX", _tot_real),
+                            ("S-curve", _tot_sc),
+                            ("Merit-Order Stack", _tot_mo),
+                        ]:
+                            _d_eur = _st_res["net_var_eur"] - _tot_real["net_var_eur"]
+                            _d_pct = (_d_eur / abs(_tot_real["net_var_eur"]) * 100.0) if abs(_tot_real["net_var_eur"]) > 1e-6 else 0.0
+                            _ha_stats_rows.append(
+                                {
+                                    "Model": _lbl,
+                                    "EPEX gem. [ct/kWh]": round(_st_res["epex_mean_ct"], 2),
+                                    "Gew. import [ct/kWh]": round(_st_res["w_imp_ct"], 2),
+                                    "Profielfactor": round(_st_res["pf"], 3),
+                                    "Gew. export [ct/kWh]": round(_st_res["w_exp_ct"], 2),
+                                    "Netto kaal [€]": round(_st_res["net_comm_eur"], 2),
+                                    "Var. rekening [€]": round(_st_res["net_var_eur"], 2),
+                                    "Afw. vs. echt [€]": round(_d_eur, 2),
+                                    "Afw. [%]": round(_d_pct, 1),
+                                }
+                            )
+                        st.dataframe(
+                            pd.DataFrame(_ha_stats_rows),
+                            width="stretch",
+                            hide_index=True,
+                            alt="Statistiekentabel van werkelijke Home Assistant elektriciteitskosten voor Echte EPEX, S-curve en Merit-Order Stack",
+                        )
+
                         # Build grouped bar chart per day / month / year
                         _j_loc = _joined.copy()
                         _j_loc.index = _j_loc.index.tz_convert("Europe/Amsterdam")
@@ -4929,7 +5024,7 @@ if tab_model_compare.open:
                             _fmt_lbl = lambda k: str(k)
                         else:
                             _groups = _j_loc.groupby(_j_loc.index.year)
-                            _fmt_lbl = lambda k: f"{k} ({mc_res.label})"
+                            _fmt_lbl = lambda k: str(k)
 
                         _x_labels: list[str] = []
                         _y_real: list[float] = []
