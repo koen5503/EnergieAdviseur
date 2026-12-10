@@ -4847,7 +4847,7 @@ if tab_model_compare.open:
                     _periods_to_load = _matching_periods if _ha_period_sel == "all_matched" else [_ha_period_sel]
                     _mkt_parts: list[pd.DataFrame] = []
                     for _pk in _periods_to_load:
-                        _cres = _cached_compare_market_models(_pk, bool(_mc_use_ttf))
+                        _cres = _cached_compare_market_models(f"hist:{_pk}", bool(_use_var_ttf) if _is_hist_sel else True)
                         if _cres.epex_realized is not None:
                             _part = pd.DataFrame(
                                 {
