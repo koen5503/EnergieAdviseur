@@ -4840,7 +4840,7 @@ if tab_model_compare.open:
                             key="mc_ha_show_diff",
                         )
 
-                        _ref_yr = int(mc_res.timestamps.iloc[len(mc_res.timestamps) // 2].year)
+                        _ref_yr = int(mc_res.timestamps[len(mc_res.timestamps) // 2].year)
                         _tax_reg = get_historical_nl_tax_regime(_ref_yr)
                         _eb = float(_tax_reg.energy_tax_eur_kwh)
                         _vat = float(_tax_reg.vat_rate)
