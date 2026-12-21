@@ -1801,6 +1801,900 @@ def test_cbs_jan1_fixed_tariffs_2020_2026_and_portfolio_profile_factor() -> None
     assert fix_port > fix_base
 
 
+# ===========================================================================
+# 11. Multi-Measure Expandable Tables (Existing & New) & Calibrated PV Physics
+# ===========================================================================
+def test_multi_existing_pv_arrays_and_phased_existing_insulation() -> None:
+    """Verifies multi-orientation existing PV summation and EUR 0 existing phased insulation."""
+    from src.analytics.upgrade_model import (
+        BatteryUnitSpec,
+        ExistingHouseProfile,
+        InsulationItemSpec,
+        PvArraySpec,
+        UpgradePackage,
+        build_step_spec,
+        effective_existing_battery_kwh,
+        effective_existing_pv_kwp,
+        estimate_upgrade_capex_eur,
+        get_active_measure_keys,
+    )
+
+    weather = generate_synthetic_weather_profile(year=2030, seed=42).iloc[120 * 96 : 127 * 96].reset_index(drop=True)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    tariff = TariffConfig(tariff_type="dynamic")
+    base_house = HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"]
+
+    existing = ExistingHouseProfile(
+        base_house_config=base_house,
+        hp_choice="none",
+        supply_temp_c=55.0,
+        build_period="1945–1974",
+        pv_arrays=(
+            PvArraySpec(name="Dak Oost", kwp=3.0, orientation="east", year=2020),
+            PvArraySpec(name="Dak West", kwp=3.0, orientation="west", year=2021),
+            PvArraySpec(name="Schuur Zuid", kwp=2.0, orientation="south", year=2023),
+        ),
+        battery_units=(
+            BatteryUnitSpec(name="Kelder unit 1", kwh=5.0, max_kw=2.5, year=2024),
+            BatteryUnitSpec(name="Kelder unit 2", kwh=5.0, max_kw=3.0, year=2025),
+        ),
+        existing_insulation_items=(
+            InsulationItemSpec(name="HR++ BG", measure_key="insulation_glass", area_m2=15.0, year=2018),
+            InsulationItemSpec(name="HR++ 1e verd.", measure_key="insulation_glass", area_m2=10.0, year=2022),
+        ),
+    )
+    upgrade = UpgradePackage()
+
+    assert effective_existing_pv_kwp(existing) == pytest.approx(8.0)
+    assert effective_existing_battery_kwh(existing) == pytest.approx(10.0)
+    assert get_active_measure_keys(existing, upgrade) == []
+    assert estimate_upgrade_capex_eur(existing, upgrade) == pytest.approx(0.0)
+
+    spec = build_step_spec(existing, upgrade, applied_keys=())
+    # Existing phased insulation increases R_th while keeping explicit existing supply_temp_c intact
+    assert spec.house_config.r_th_k_kw > base_house.r_th_k_kw
+    assert spec.house_config.supply_temp_c == pytest.approx(55.0)
+    assert spec.house_config.pv_kwp == pytest.approx(8.0)
+    assert spec.house_config.battery_kwh == pytest.approx(10.0)
+    assert spec.house_config.battery_max_kw == pytest.approx(5.5)
+    assert spec.pv_arrays == ((3.0, "east"), (3.0, "west"), (2.0, "south"))
+
+    # Multi-array simulation must equal exact sum of individual orientation simulations
+    sim_multi = run_house_simulation(
+        spec.sim_house_config, weather, market, tariff, pv_arrays=spec.pv_arrays
+    )
+    sim_e = run_house_simulation(
+        base_house.model_copy(update={"pv_kwp": 3.0, "pv_orientation": "east"}), weather, market, tariff
+    )
+    sim_w = run_house_simulation(
+        base_house.model_copy(update={"pv_kwp": 3.0, "pv_orientation": "west"}), weather, market, tariff
+    )
+    sim_s = run_house_simulation(
+        base_house.model_copy(update={"pv_kwp": 2.0, "pv_orientation": "south"}), weather, market, tariff
+    )
+    expected_pv = sim_e["pv_gen_kw"].to_numpy() + sim_w["pv_gen_kw"].to_numpy() + sim_s["pv_gen_kw"].to_numpy()
+    assert np.allclose(sim_multi["pv_gen_kw"].to_numpy(), expected_pv, atol=1e-2)
+
+
+def test_multi_measure_upgrades_waterfall_exact_additivity_all_orderings() -> None:
+    """Verifies multi-item insulation/PV/battery upgrades, Trias ordering, and exact additive waterfall."""
+    from src.analytics import (
+        BatteryUnitSpec,
+        CapExAssumptions,
+        ExistingHouseProfile,
+        InsulationItemSpec,
+        PvArraySpec,
+        UpgradePackage,
+        compute_measure_attribution,
+        estimate_consumer_gas_price_eur_m3,
+        get_active_measure_keys,
+        measure_capex_eur,
+        measure_label,
+    )
+
+    weather = generate_synthetic_weather_profile(year=2030, seed=42).iloc[: 14 * 96].reset_index(drop=True)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    tariff = TariffConfig(tariff_type="dynamic")
+    capex = CapExAssumptions()
+
+    existing = ExistingHouseProfile(
+        base_house_config=HOUSE_ARCHETYPES["Jaren '70 Hoekwoning"],
+        hp_choice="none",
+        supply_temp_c=55.0,
+        ev_mode="none",
+        ems_strategy="rule_based",
+        build_period="1945–1974",
+        pv_arrays=(PvArraySpec(name="Bestaand Zuid", kwp=2.5, orientation="south", year=2019),),
+    )
+    upgrade = UpgradePackage(
+        hp_upgrade="hybrid",
+        upgrade_ems_mpc=True,
+        insulation_upgrades=(
+            InsulationItemSpec(name="HR++ BG", measure_key="insulation_glass", area_m2=12.0, price_eur_m2=180.0, year=2026),
+            InsulationItemSpec(name="HR++ Verdieping", measure_key="insulation_glass", area_m2=10.0, price_eur_m2=200.0, year=2027),
+            InsulationItemSpec(name="Dakisolatie", measure_key="insulation_roof", area_m2=40.0, price_eur_m2=65.0, year=2026),
+        ),
+        pv_upgrades=(
+            PvArraySpec(name="Carport Oost", kwp=2.0, orientation="east", year=2026),
+            PvArraySpec(name="Aanbouw West", kwp=2.5, orientation="west", year=2027, capex_eur=2400.0),
+        ),
+        battery_upgrades=(
+            BatteryUnitSpec(name="Batt Fase 1", kwh=5.0, max_kw=2.5, year=2026),
+            BatteryUnitSpec(name="Batt Fase 2", kwh=5.0, max_kw=2.5, year=2028, capex_eur=1900.0),
+        ),
+    )
+
+    active = get_active_measure_keys(existing, upgrade)
+    assert active == [
+        "insulation_item_0",
+        "insulation_item_1",
+        "insulation_item_2",
+        "heat_pump",
+        "pv_item_0",
+        "pv_item_1",
+        "battery_item_0",
+        "battery_item_1",
+        "ems_mpc",
+    ]
+    assert measure_capex_eur("insulation_item_0", existing, upgrade, capex) == pytest.approx(2160.0)
+    assert measure_capex_eur("insulation_item_1", existing, upgrade, capex) == pytest.approx(2000.0)
+    assert measure_capex_eur("pv_item_0", existing, upgrade, capex) == pytest.approx(2.0 * capex.pv_eur_per_kwp)
+    assert measure_capex_eur("pv_item_1", existing, upgrade, capex) == pytest.approx(2400.0)
+    assert measure_capex_eur("battery_item_0", existing, upgrade, capex) == pytest.approx(5.0 * capex.battery_eur_per_kwh)
+    assert measure_capex_eur("battery_item_1", existing, upgrade, capex) == pytest.approx(1900.0)
+    assert "HR++ BG" in measure_label("insulation_item_0", existing, upgrade)
+    assert "Carport Oost" in measure_label("pv_item_0", existing, upgrade)
+    assert "Batt Fase 2" in measure_label("battery_item_1", existing, upgrade)
+
+    gas_p = estimate_consumer_gas_price_eur_m3(MARKET_PRESETS["2030"].ttf_gas_eur_mwh)
+    reports = {}
+    for mode in ("trias", "payback", "capex", "custom"):
+        rep = compute_measure_attribution(
+            existing=existing,
+            upgrade=upgrade,
+            weather_df=weather,
+            market_df=market,
+            tariff_config=tariff,
+            gas_price_eur_m3=gas_p,
+            ordering_mode=mode,  # type: ignore[arg-type]
+            custom_order=list(reversed(active)) if mode == "custom" else None,
+            capex_assumptions=capex,
+        )
+        reports[mode] = rep
+        step_sum = sum(s.annual_savings_eur for s in rep.sequential_steps)
+        assert abs(step_sum - rep.total_savings_eur) < 0.05
+        assert len(rep.sequential_steps) == len(active)
+
+    # All orderings must telescope to the exact same final candidate bill
+    cand_bills = [r.candidate_bill_eur for r in reports.values()]
+    assert max(cand_bills) - min(cand_bills) < 0.05
+    assert reports["trias"].ordered_measure_keys == active
+
+
+def test_multi_measure_profile_store_json_roundtrip_and_legacy_compat(tmp_path: Path) -> None:
+    """Verifies profile_store persists list-of-dicts tables (including None/NaN) and JSON export/import."""
+    from src.analytics.profile_store import (
+        export_profile_json,
+        load_house_profile,
+        parse_imported_profile_json,
+        save_house_profile,
+    )
+
+    store_file = tmp_path / "user_houses.json"
+    sample_state = {
+        "ex_input_mode": "archetype",
+        "ex_ins_table": [
+            {"name": "HR++ BG", "type": "HR++ glas", "area_m2": 18.0, "year": 2021},
+        ],
+        "ex_pv_table": [
+            {"name": "Dak Zuid", "kwp": 3.5, "orientation": "Zuid", "year": 2019},
+            {"name": "Schuur Oost", "kwp": 2.0, "orientation": "Oost", "year": float("nan")},
+        ],
+        "ex_batt_table": [
+            {"name": "Unit 1", "kwh": 5.0, "max_kw": 2.5, "year": None},
+        ],
+        "up_ins_table": [
+            {"name": "Dakisolatie", "type": "Dakisolatie", "area_m2": 45.0, "price_eur_m2": 65.0, "year": 2026},
+        ],
+        "up_pv_table": [
+            {"name": "Uitbouw West", "kwp": 2.4, "orientation": "West", "capex_eur": 2500.0, "year": 2026},
+        ],
+        "up_batt_table": [
+            {"name": "Uitbreiding", "kwh": 10.0, "max_kw": 5.0, "capex_eur": 0.0, "year": 2027},
+        ],
+    }
+
+    save_house_profile("MultiTest", sample_state, set_active=True, store_path=store_file)
+    loaded = load_house_profile("MultiTest", store_path=store_file)
+    assert loaded is not None
+    assert len(loaded["ex_pv_table"]) == 2
+    assert loaded["ex_pv_table"][1]["year"] is None  # NaN sanitized to JSON null
+    assert loaded["up_pv_table"][0]["capex_eur"] == pytest.approx(2500.0)
+    assert loaded["up_batt_table"][0]["kwh"] == pytest.approx(10.0)
+
+    raw_json = export_profile_json("MultiTest", sample_state)
+    imp_name, imp_vals = parse_imported_profile_json(raw_json)
+    assert imp_name == "MultiTest"
+    assert imp_vals["ex_ins_table"][0]["area_m2"] == pytest.approx(18.0)
+    assert imp_vals["up_ins_table"][0]["price_eur_m2"] == pytest.approx(65.0)
+
+
+def test_calibrated_pv_pr_ac_clipping_and_dst_solar_noon() -> None:
+    """Verifies calibrated Dutch PV PR (0.84), 0.90*kWp AC clipping, and DST-aware solar noon."""
+    from src.analytics.simulation_runner import (
+        PV_INVERTER_AC_CLIP_RATIO,
+        PV_SYSTEM_PR,
+        _pv_profile_for_orientation,
+    )
+    from src.house_twin.assets import _solar_angles_rad, calculate_pv_generation_kw
+
+    ghi_high = np.array([1000.0, 1300.0])
+    hours = np.array([13.0, 13.0])
+    out_s = _pv_profile_for_orientation(ghi_high, hours, pv_kwp=5.0, orientation="south")
+    assert out_s[0] == pytest.approx(5.0 * PV_SYSTEM_PR, abs=1e-6)
+    assert out_s[1] == pytest.approx(5.0 * PV_INVERTER_AC_CLIP_RATIO, abs=1e-6)
+
+    # Exact 50/50 symmetry with sharpened 0.48 east/west asymmetry
+    ghi_day = np.full(4, 500.0)
+    hrs_day = np.array([9.0, 11.0, 15.0, 17.0])
+    e_arr = _pv_profile_for_orientation(ghi_day, hrs_day, 5.0, "east")
+    w_arr = _pv_profile_for_orientation(ghi_day, hrs_day, 5.0, "west")
+    ew_arr = _pv_profile_for_orientation(ghi_day, hrs_day, 5.0, "east_west")
+    assert np.allclose(0.5 * (e_arr + w_arr), ew_arr, atol=1e-6)
+    assert e_arr[0] > w_arr[0] * 1.8
+    assert w_arr[3] > e_arr[3] * 1.8
+
+    # DST-aware solar noon in De Bilt on May 15 (CEST = UTC+2 -> solar noon ~13:35 CEST)
+    ts_cest_noon = pd.Timestamp("2025-05-15 13:35:00", tz="Europe/Amsterdam")
+    ts_cest_early = pd.Timestamp("2025-05-15 12:35:00", tz="Europe/Amsterdam")
+    elev_1335, _ = _solar_angles_rad(ts_cest_noon)
+    elev_1235, _ = _solar_angles_rad(ts_cest_early)
+    assert elev_1335 > elev_1235
+
+    # WP2 AC clipping at 0.90 * kWp even at extreme irradiance
+    pv_extreme = calculate_pv_generation_kw(
+        ghi_w_m2=1400.0, pv_kwp=5.0, pv_orientation="south", temp_out_c=5.0, timestamp=ts_cest_noon
+    )
+    assert pv_extreme <= 5.0 * 0.90 + 1e-6
+
+
+def test_resolve_insulation_timeline_stages_multi_year():
+    """Verifies year+month insulation timeline stages across 2024 (pre), 2025 (mid-year HR++), and 2026 (HR++ + roof)."""
+    from src.analytics.upgrade_model import InsulationItemSpec, resolve_insulation_timeline_stages
+
+    # Validation of month bounds
+    with pytest.raises(ValueError, match="month"):
+        InsulationItemSpec(name="Bad", measure_key="insulation_glass", area_m2=10.0, year=2025, month=13)
+    with pytest.raises(ValueError, match="month"):
+        InsulationItemSpec(name="Bad", measure_key="insulation_glass", area_m2=10.0, year=2025, month=0)
+
+    items = (
+        InsulationItemSpec(name="HR++ glas", measure_key="insulation_glass", area_m2=20.0, year=2025, month=7),
+        InsulationItemSpec(name="Dakisolatie", measure_key="insulation_roof", area_m2=55.0, year=2026, month=7),
+    )
+
+    # 2024: neither item active yet -> single stage from month 1 at base R_th and supply_temp
+    s2024 = resolve_insulation_timeline_stages(
+        base_r_th_k_kw=3.38, base_supply_temp_c=55.0, build_period="1975-1991", items=items, sim_year=2024
+    )
+    assert len(s2024) == 1
+    assert s2024[0] == (1, pytest.approx(3.38), pytest.approx(55.0), ())
+
+    # 2025: base from Jan, +HR++ from Jul
+    s2025 = resolve_insulation_timeline_stages(
+        base_r_th_k_kw=3.38, base_supply_temp_c=55.0, build_period="1975-1991", items=items, sim_year=2025
+    )
+    assert len(s2025) == 2
+    assert s2025[0][0] == 1
+    assert s2025[0][1] == pytest.approx(3.38)
+    assert s2025[0][2] == pytest.approx(55.0)
+    assert s2025[0][3] == ()
+
+    assert s2025[1][0] == 7
+    assert s2025[1][1] > 3.38
+    assert s2025[1][2] <= 55.0
+    assert s2025[1][3] == ("HR++ glas",)
+
+    # 2026: HR++ active from Jan, +Dakisolatie cumulative from Jul
+    s2026 = resolve_insulation_timeline_stages(
+        base_r_th_k_kw=3.38, base_supply_temp_c=55.0, build_period="1975-1991", items=items, sim_year=2026
+    )
+    assert len(s2026) == 2
+    assert s2026[0][0] == 1
+    assert s2026[0][1] == pytest.approx(s2025[1][1])
+    assert s2026[0][2] == pytest.approx(s2025[1][2])
+    assert s2026[0][3] == ("HR++ glas",)
+
+    assert s2026[1][0] == 7
+    assert s2026[1][1] > s2026[0][1]
+    assert s2026[1][2] <= s2026[0][2]
+    assert s2026[1][3] == ("HR++ glas", "Dakisolatie")
+
+
+def test_battery_validation_sign_detection_losses_and_epex_lp():
+    """Verifies HA battery sign auto-detection, DC/AC loss breakdown, and HiGHS EPEX arbitrage LP."""
+    from src.analytics.battery_validation import (
+        analyze_battery_losses,
+        evaluate_battery_strategy_metrics,
+        parse_ha_battery_df,
+        solve_epex_arbitrage_lp,
+    )
+
+    # Synthetic 48-hour battery log with inverted BMS sign (negative = charge, positive = discharge)
+    # 10 kWh battery: 4h charge at -2000 W (8 kWh), 4h standby at +40 W, 4h discharge at +1950 W (7.8 kWh)
+    n_hrs = 48
+    ts = pd.date_range("2026-07-01 00:00:00Z", periods=n_hrs, freq="1h")
+    power_w = np.zeros(n_hrs, dtype=float)
+    soc_pct = np.zeros(n_hrs, dtype=float)
+    soc = 20.0
+    for i in range(n_hrs):
+        h = i % 24
+        if 1 <= h <= 4:
+            power_w[i] = -2000.0  # charging (inverted sign)
+            d_soc = 20.0  # 2 kW / 10 kWh * 100
+        elif 17 <= h <= 20:
+            power_w[i] = 1950.0  # discharging (inverted sign)
+            d_soc = -19.5
+        else:
+            power_w[i] = 40.0  # standby drain
+            d_soc = -0.05
+        soc_pct[i] = soc
+        soc = float(np.clip(soc + d_soc, 5.0, 98.0))
+
+    raw = pd.DataFrame(
+        {
+            "timestamp_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "sensor.tuinkamer_battery_power (W)": power_w,
+            "sensor.tuinkamer_battery (%)": soc_pct,
+        }
+    )
+    parsed = parse_ha_battery_df(raw)
+    assert parsed.attrs["sign_inverted"] is True
+    # AGENTS.md convention: + = charging, - = discharging
+    assert parsed["batt_charge_kw"].iloc[1] == pytest.approx(2.0, abs=1e-6)
+    assert parsed["batt_charge_kw"].iloc[17] == pytest.approx(-1.95, abs=1e-6)
+
+    loss = analyze_battery_losses(parsed, inverter_one_way_eff=0.94, standby_threshold_kw=0.10)
+    assert loss.estimated_capacity_kwh == pytest.approx(10.0, rel=0.05)
+    assert loss.dc_charge_kwh == pytest.approx(16.0, abs=1e-3)
+    assert loss.dc_useful_discharge_kwh == pytest.approx(15.6, abs=1e-3)
+    assert loss.standby_hours == 32
+    assert loss.standby_mean_w == pytest.approx(40.0, abs=0.5)
+    assert 80.0 < loss.ac_rte_est_pct < loss.dc_rte_useful_pct < 100.0
+
+    # EPEX arbitrage LP on 48h sine-like price curve (cheap night €0.02, expensive evening €0.30)
+    hrs = np.arange(n_hrs) % 24
+    epex_eur_kwh = np.where((hrs >= 1) & (hrs <= 5), 0.02, np.where((hrs >= 17) & (hrs <= 21), 0.30, 0.10))
+    lp = solve_epex_arbitrage_lp(
+        epex_eur_kwh=epex_eur_kwh,
+        capacity_kwh=10.0,
+        max_charge_kw=3.0,
+        max_discharge_kw=3.0,
+        one_way_eff=0.92,
+    )
+    assert lp.success is True
+    assert lp.wholesale_value_eur > 2.5
+    assert np.all(lp.soc_kwh >= 0.5 - 1e-6)
+    assert np.all(lp.soc_kwh <= 9.5 + 1e-6)
+
+    m_lp = evaluate_battery_strategy_metrics(
+        "LP Optimum",
+        lp.p_charge_kw,
+        lp.p_discharge_kw,
+        epex_eur_kwh,
+        capacity_kwh=10.0,
+        lp_optimum_value_eur=lp.wholesale_value_eur,
+    )
+    assert m_lp["Capture Ratio vs. LP (%)"] == pytest.approx(100.0, abs=0.1)
+    assert m_lp["Spread (€/kWh)"] > 0.20
+
+
+def test_counterfactual_p1_reconstruction_bill_decomposition_and_lp_bounds():
+    """Verifies counterfactual P1 reconstruction, exact 4-term bill additivity, and LP >= MPC >= SC bounds."""
+    from src.analytics.battery_validation import (
+        compute_electricity_bill_decomposition,
+        reconstruct_house_without_battery,
+        simulate_self_consumption_on_profile,
+        solve_bill_optimal_battery_lp,
+        solve_rolling_mpc_bill_on_profile,
+    )
+
+    n_hrs = 72
+    ts = pd.date_range("2026-07-01 00:00:00Z", periods=n_hrs, freq="1h")
+    hrs = np.arange(n_hrs) % 24
+
+    # Synthetic house load without battery: PV surplus midday (-2.5 kW), evening peak (+2.0 kW), night (+0.5 kW)
+    g_true_without = np.where((hrs >= 10) & (hrs <= 15), -2.5, np.where((hrs >= 18) & (hrs <= 22), 2.0, 0.5))
+    # Synthetic HA battery DC power (+ = charge, - = discharge)
+    p_dc = np.where((hrs >= 11) & (hrs <= 14), 1.8, np.where((hrs >= 18) & (hrs <= 21), -1.6, -0.04))
+    eta_inv = 0.94
+    expected_ac_chg = np.clip(p_dc, 0.0, None) / eta_inv
+    expected_ac_dis = np.where((-p_dc) >= 0.10, (-p_dc) * eta_inv, 0.0)
+    expected_b_ac = expected_ac_chg - expected_ac_dis
+    g_with = g_true_without + expected_b_ac
+
+    p1_df = pd.DataFrame(
+        {"import_kwh": np.clip(g_with, 0.0, None), "export_kwh": np.clip(-g_with, 0.0, None)},
+        index=ts,
+    )
+    batt_df = pd.DataFrame({"batt_charge_kw": p_dc, "soc_pct": np.full(n_hrs, 50.0)}, index=ts)
+
+    cf = reconstruct_house_without_battery(p1_df, batt_df, inverter_one_way_eff=eta_inv)
+    assert len(cf) == n_hrs
+    # Exact sign reconstruction: g_without + b_ha_ac == g_with
+    assert np.allclose(cf["g_without_kw"].to_numpy() + cf["b_ha_ac_kw"].to_numpy(), cf["g_with_kw"].to_numpy(), atol=1e-12)
+    assert np.allclose(cf["g_without_kw"].to_numpy(), g_true_without, atol=1e-12)
+
+    # Dynamic EPEX curve: cheap midday (€0.01), expensive evening (€0.32), moderate night (€0.12)
+    epex = np.where((hrs >= 10) & (hrs <= 15), 0.01, np.where((hrs >= 18) & (hrs <= 22), 0.32, 0.12))
+
+    for nm in (True, False):
+        for vat_exp in (True, False):
+            # Start both at min_soc_frac=0.05 so SC cannot liquidate free initial stored energy
+            sc_c, sc_d, _ = simulate_self_consumption_on_profile(
+                g_true_without,
+                capacity_kwh=12.0,
+                max_charge_kw=4.0,
+                max_discharge_kw=4.0,
+                one_way_eff=0.92,
+                initial_soc_frac=0.05,
+            )
+            mpc = solve_rolling_mpc_bill_on_profile(
+                g_without_kw=g_true_without,
+                epex_eur_kwh=epex,
+                capacity_kwh=12.0,
+                max_charge_kw=4.0,
+                max_discharge_kw=4.0,
+                one_way_eff=0.92,
+                energy_tax_eur_kwh=0.1108,
+                vat_rate=0.21,
+                purchase_markup_eur_kwh=0.02,
+                feed_in_fee_eur_kwh=0.01,
+                net_metering_enabled=nm,
+                vat_on_export=vat_exp,
+                allow_grid_export_from_battery=True,
+                initial_soc_frac=0.05,
+            )
+            lp = solve_bill_optimal_battery_lp(
+                g_without_kw=g_true_without,
+                epex_eur_kwh=epex,
+                capacity_kwh=12.0,
+                max_charge_kw=4.0,
+                max_discharge_kw=4.0,
+                one_way_eff=0.92,
+                energy_tax_eur_kwh=0.1108,
+                vat_rate=0.21,
+                purchase_markup_eur_kwh=0.02,
+                feed_in_fee_eur_kwh=0.01,
+                net_metering_enabled=nm,
+                vat_on_export=vat_exp,
+                allow_grid_export_from_battery=True,
+                initial_soc_frac=0.05,
+            )
+            lp_btm = solve_bill_optimal_battery_lp(
+                g_without_kw=g_true_without,
+                epex_eur_kwh=epex,
+                capacity_kwh=12.0,
+                max_charge_kw=4.0,
+                max_discharge_kw=4.0,
+                one_way_eff=0.92,
+                energy_tax_eur_kwh=0.1108,
+                vat_rate=0.21,
+                purchase_markup_eur_kwh=0.02,
+                feed_in_fee_eur_kwh=0.01,
+                net_metering_enabled=nm,
+                vat_on_export=vat_exp,
+                allow_grid_export_from_battery=False,
+                initial_soc_frac=0.05,
+            )
+            assert lp.success and mpc.success and lp_btm.success
+            # Behind-the-meter LP never discharges more than positive house load
+            assert np.all(lp_btm.p_discharge_kw <= np.clip(g_true_without, 0.0, None) + 1e-6)
+
+            for c_arr, d_arr in (
+                (expected_ac_chg, expected_ac_dis),
+                (sc_c, sc_d),
+                (mpc.p_charge_kw, mpc.p_discharge_kw),
+                (lp.p_charge_kw, lp.p_discharge_kw),
+            ):
+                dec = compute_electricity_bill_decomposition(
+                    g_without_kw=g_true_without,
+                    p_charge_kw=c_arr,
+                    p_discharge_kw=d_arr,
+                    epex_eur_kwh=epex,
+                    energy_tax_eur_kwh=0.1108,
+                    vat_rate=0.21,
+                    purchase_markup_eur_kwh=0.02,
+                    feed_in_fee_eur_kwh=0.01,
+                    net_metering_enabled=nm,
+                    vat_on_export=vat_exp,
+                )
+                comp_sum = (
+                    dec.self_consumption_savings_eur
+                    + dec.epex_arbitrage_eur
+                    + dec.battery_loss_cost_eur
+                    + dec.feed_in_fee_effect_eur
+                )
+                assert comp_sum == pytest.approx(dec.net_savings_eur, abs=1e-9)
+
+            dec_sc = compute_electricity_bill_decomposition(
+                g_true_without, sc_c, sc_d, epex, 0.1108, 0.21, 0.02, 0.01, nm, vat_exp
+            )
+            assert lp.wholesale_value_eur >= mpc.wholesale_value_eur - 1e-5
+            assert lp.wholesale_value_eur >= lp_btm.wholesale_value_eur - 1e-5
+            assert lp.wholesale_value_eur >= dec_sc.net_savings_eur - 1e-5
+
+
+def test_simulation_runner_mpc_rolling_lp_beats_self_consumption_and_respects_grid_export_flag():
+    """Verifies 36h rolling-horizon LP MPC in run_house_simulation vs self_consumption & behind-the-meter clamp."""
+    from src.analytics.simulation_runner import (
+        HOUSE_ARCHETYPES,
+        MARKET_PRESETS,
+        SimulationAssumptions,
+        run_house_simulation,
+        run_market_simulation,
+    )
+    from src.analytics.tariffs import TariffCalculator
+    from src.shared.contracts import TariffConfig
+    from src.shared.weather_loader import generate_synthetic_weather_profile
+
+    # 14-day slice (1,344 quarters) for fast deterministic verification
+    weather = generate_synthetic_weather_profile(year=2030, seed=42).iloc[12000 : 12000 + 14 * 96].reset_index(drop=True)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    house_cfg = next(iter(HOUSE_ARCHETYPES.values())).model_copy(
+        update={
+            "pv_kwp": 6.0,
+            "battery_kwh": 15.0,
+            "battery_max_kw": 5.0,
+            "ev_battery_kwh": 0.0,
+            "ev_max_kw": 0.0,
+        }
+    )
+    tariff = TariffConfig(tariff_type="dynamic", net_metering_enabled=False)
+    calc = TariffCalculator(tariff)
+
+    assump_btm = SimulationAssumptions(battery_allow_grid_export=False)
+    assump_trade = SimulationAssumptions(battery_allow_grid_export=True)
+
+    df_sc = run_house_simulation(
+        house_config=house_cfg,
+        weather_df=weather,
+        market_df=market,
+        tariff_config=tariff,
+        ems_strategy="self_consumption",
+        assumptions=assump_btm,
+    )
+    df_mpc_btm = run_house_simulation(
+        house_config=house_cfg,
+        weather_df=weather,
+        market_df=market,
+        tariff_config=tariff,
+        ems_strategy="cost_optimal_mpc",
+        assumptions=assump_btm,
+    )
+    df_mpc_trade = run_house_simulation(
+        house_config=house_cfg,
+        weather_df=weather,
+        market_df=market,
+        tariff_config=tariff,
+        ems_strategy="cost_optimal_mpc",
+        assumptions=assump_trade,
+    )
+
+    bill_sc = calc.evaluate(df_sc).total_annual_bill_eur
+    bill_mpc_btm = calc.evaluate(df_mpc_btm).total_annual_bill_eur
+    bill_mpc_trade = calc.evaluate(df_mpc_trade).total_annual_bill_eur
+
+    # 1. Rolling-LP MPC strictly outperforms (or equals) self_consumption; grid trading achieves <= BTM bill
+    assert bill_mpc_btm <= bill_sc + 1e-3
+    assert bill_mpc_trade <= bill_mpc_btm + 0.50
+
+    # 2. Behind-the-meter flag strictly prevents discharging beyond positive net_before_batt
+    net_before_btm = (
+        df_mpc_btm["base_load_kw"]
+        + df_mpc_btm["hp_el_kw"]
+        + df_mpc_btm["hp_backup_el_kw"]
+        + df_mpc_btm["dhw_hp_el_kw"]
+        + df_mpc_btm["dhw_legionella_el_kw"]
+        + df_mpc_btm["ev_charge_kw"]
+        - df_mpc_btm["pv_gen_kw"]
+    )
+    batt_dis_btm = np.clip(-df_mpc_btm["battery_charge_kw"].to_numpy(dtype=float), 0.0, None)
+    assert np.all(batt_dis_btm <= np.clip(net_before_btm.to_numpy(dtype=float), 0.0, None) + 1e-2)
+
+    # 3. Physical invariants on both MPC runs (3x25A fuse, SoC bounds, energy balance)
+    for df_m in (df_mpc_btm, df_mpc_trade):
+        assert float(df_m["grid_import_kw"].max()) <= house_cfg.main_fuse_kw + 1e-3
+        assert float(df_m["grid_export_kw"].max()) <= house_cfg.main_fuse_kw + 1e-3
+        assert float(df_m["battery_soc"].min()) >= 0.05 - 1e-4
+        assert float(df_m["battery_soc"].max()) <= 0.95 + 1e-4
+        rhs = (
+            df_m["base_load_kw"]
+            + df_m["hp_el_kw"]
+            + df_m["hp_backup_el_kw"]
+            + df_m["dhw_hp_el_kw"]
+            + df_m["dhw_legionella_el_kw"]
+            + df_m["ev_charge_kw"]
+            + df_m["battery_charge_kw"]
+            - df_m["pv_gen_kw"]
+            + df_m["pv_curtail_kw"]
+        )
+        assert np.allclose(df_m["net_grid_kw"].to_numpy(dtype=float), rhs.to_numpy(dtype=float), atol=2e-2)
+
+
+def test_evaluate_battery_sizing_curve_mpc_lp_beats_self_consumption():
+    """Verifies evaluate_battery_sizing_curve with 36h rolling LP MPC yields >= savings & NPV vs self_consumption."""
+    from src.analytics.mca import CapExAssumptions, evaluate_battery_sizing_curve
+    from src.analytics.simulation_runner import (
+        HOUSE_ARCHETYPES,
+        MARKET_PRESETS,
+        run_house_simulation,
+        run_market_simulation,
+    )
+    from src.shared.contracts import TariffConfig
+    from src.shared.weather_loader import generate_synthetic_weather_profile
+
+    weather = generate_synthetic_weather_profile(year=2030, seed=42).iloc[12000 : 12000 + 14 * 96].reset_index(drop=True)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    house_cfg = next(iter(HOUSE_ARCHETYPES.values())).model_copy(
+        update={
+            "pv_kwp": 6.0,
+            "battery_kwh": 0.0,
+            "battery_max_kw": 0.0,
+            "ev_battery_kwh": 0.0,
+            "ev_max_kw": 0.0,
+        }
+    )
+    tariff = TariffConfig(tariff_type="dynamic", net_metering_enabled=False)
+    zero_df = run_house_simulation(house_cfg, weather, market, tariff_config=tariff, ems_strategy="self_consumption")
+
+    caps = (0.0, 5.0, 10.0, 20.0)
+    sc_res = evaluate_battery_sizing_curve(
+        zero_battery_sim_df=zero_df,
+        tariff_config=tariff,
+        capacities_kwh=caps,
+        max_inverter_kw=15.0,
+        assumptions=CapExAssumptions(),
+        ems_strategy="self_consumption",
+    )
+    mpc_btm_res = evaluate_battery_sizing_curve(
+        zero_battery_sim_df=zero_df,
+        tariff_config=tariff,
+        capacities_kwh=caps,
+        max_inverter_kw=15.0,
+        assumptions=CapExAssumptions(),
+        market_df=market,
+        ems_strategy="cost_optimal_mpc",
+        allow_grid_export=False,
+    )
+    mpc_trade_res = evaluate_battery_sizing_curve(
+        zero_battery_sim_df=zero_df,
+        tariff_config=tariff,
+        capacities_kwh=caps,
+        max_inverter_kw=15.0,
+        assumptions=CapExAssumptions(),
+        market_df=market,
+        ems_strategy="cost_optimal_mpc",
+        allow_grid_export=True,
+    )
+
+    assert len(sc_res.points) == len(mpc_btm_res.points) == len(mpc_trade_res.points) == len(caps)
+    for sc_pt, btm_pt, tr_pt in zip(sc_res.points, mpc_btm_res.points, mpc_trade_res.points):
+        assert btm_pt.annual_savings_eur >= sc_pt.annual_savings_eur - 0.50
+        assert tr_pt.annual_savings_eur >= btm_pt.annual_savings_eur - 0.50
+        assert tr_pt.npv_eur >= sc_pt.npv_eur - 5.0
+    assert mpc_trade_res.max_npv_eur >= sc_res.max_npv_eur - 5.0
+
+
+def test_tou_grid_tariff_series_weekday_and_weekend_blocks():
+    """compute_tou_grid_tariff_series maps off-peak, normal, peak blocks and weekend off-peak cleanly."""
+    from src.analytics.tariffs import TimeOfUseGridTariffConfig, compute_tou_grid_tariff_series
+
+    # Monday 2026-01-05 (weekday) and Saturday 2026-01-10 (weekend) in Europe/Amsterdam
+    mon_ts = pd.date_range("2026-01-05 00:00", periods=24, freq="1h", tz="Europe/Amsterdam")
+    sat_ts = pd.date_range("2026-01-10 00:00", periods=24, freq="1h", tz="Europe/Amsterdam")
+
+    cfg_off = TimeOfUseGridTariffConfig(enabled=False)
+    assert np.all(compute_tou_grid_tariff_series(mon_ts, cfg_off) == 0.0)
+
+    cfg_on = TimeOfUseGridTariffConfig(
+        enabled=True,
+        fixed_part_eur_year=130.0,
+        offpeak_eur_kwh=0.04,
+        normal_eur_kwh=0.08,
+        peak_eur_kwh=0.16,
+        weekend_is_offpeak=True,
+    )
+    mon_rates = compute_tou_grid_tariff_series(mon_ts, cfg_on)
+    sat_rates = compute_tou_grid_tariff_series(sat_ts, cfg_on)
+
+    # Weekday: 00-06 offpeak, 07-10 normal, 11-14 offpeak, 15 normal, 16-21 peak, 22-23 offpeak
+    for h in [0, 3, 6, 11, 14, 22, 23]:
+        assert mon_rates[h] == pytest.approx(0.04)
+    for h in [7, 10, 15]:
+        assert mon_rates[h] == pytest.approx(0.08)
+    for h in [16, 18, 21]:
+        assert mon_rates[h] == pytest.approx(0.16)
+
+    # Weekend: all 24h offpeak when weekend_is_offpeak=True
+    assert np.allclose(sat_rates, 0.04)
+
+    # Weekend with weekend_is_offpeak=False -> follows weekday blocks
+    cfg_no_wknd = TimeOfUseGridTariffConfig(enabled=True, weekend_is_offpeak=False)
+    sat_no_wknd = compute_tou_grid_tariff_series(sat_ts, cfg_no_wknd)
+    assert sat_no_wknd[18] == pytest.approx(0.16)
+    assert sat_no_wknd[8] == pytest.approx(0.08)
+
+
+def test_tariff_calculator_tou_grid_import_only_and_fixed_replacement():
+    """TariffCalculator applies ToU grid tariff strictly on import (EUR 0 on export) and replaces grid_connection_eur_year."""
+    from src.analytics.tariffs import TimeOfUseGridTariffConfig
+
+    ts = pd.date_range("2026-01-05 00:00", periods=96, freq="15min", tz="Europe/Amsterdam")
+    # 1 kW constant import during peak (16:00-22:00 = 6h = 6 kWh) and 2 kW constant export during off-peak (11:00-15:00 = 4h = 8 kWh)
+    hours = ts.hour
+    imp_kw = np.where((hours >= 16) & (hours < 22), 1.0, 0.0)
+    exp_kw = np.where((hours >= 11) & (hours < 15), 2.0, 0.0)
+    sim_df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "grid_import_kw": imp_kw,
+            "grid_export_kw": exp_kw,
+            "pv_gen_kw": exp_kw,
+            "epex_actual_eur_mwh": np.full(96, 100.0),
+        }
+    )
+
+    tariff = TariffConfig(
+        tariff_type="dynamic",
+        fixed_delivery_eur_year=80.0,
+        grid_connection_eur_year=350.0,
+    )
+    tou_cfg = TimeOfUseGridTariffConfig(
+        enabled=True,
+        fixed_part_eur_year=130.0,
+        offpeak_eur_kwh=0.04,
+        normal_eur_kwh=0.08,
+        peak_eur_kwh=0.16,
+    )
+
+    bill_base = TariffCalculator(tariff).evaluate(sim_df)
+    bill_tou = TariffCalculator(tariff, tou_grid_tariff=tou_cfg).evaluate(sim_df)
+
+    # Fixed charges replaced: (80 + 350) = 430 -> (80 + 130) = 210
+    assert bill_base.fixed_standing_charges_eur == pytest.approx(430.0)
+    assert bill_tou.fixed_standing_charges_eur == pytest.approx(210.0)
+    assert bill_base.tou_grid_variable_eur == pytest.approx(0.0)
+    # 6 kWh imported during peak at 0.16 EUR/kWh = 0.96 EUR; 8 kWh exported = 0.00 EUR
+    assert bill_tou.tou_grid_variable_eur == pytest.approx(6.0 * 0.16, abs=1e-6)
+    assert bill_tou.total_annual_bill_eur == pytest.approx(
+        bill_base.total_annual_bill_eur - (350.0 - 130.0) + 6.0 * 0.16, abs=0.02
+    )
+
+
+def test_fixed_contract_with_tou_grid_tariff_lp_mpc_and_exact_5_term_decomposition():
+    """Under Vast contract + ToU grid tariff, LP-MPC shifts charging to off-peak (0.04) and discharges in peak (0.16)."""
+    from src.analytics.battery_validation import (
+        compute_electricity_bill_decomposition,
+        solve_rolling_mpc_bill_on_profile,
+    )
+    from src.analytics.tariffs import TimeOfUseGridTariffConfig, compute_tou_grid_tariff_series
+
+    # 3 weekdays (72 hours) with flat load 2.0 kW and NO PV, under flat fixed contract (0.14 EUR/kWh bare)
+    ts = pd.date_range("2026-01-05 00:00", periods=72, freq="1h", tz="Europe/Amsterdam")
+    g0 = np.full(72, 2.0, dtype=float)
+    flat_epex = np.full(72, 0.14, dtype=float)
+
+    tou_cfg = TimeOfUseGridTariffConfig(
+        enabled=True,
+        fixed_part_eur_year=130.0,
+        offpeak_eur_kwh=0.04,
+        normal_eur_kwh=0.08,
+        peak_eur_kwh=0.16,
+        weekend_is_offpeak=True,
+    )
+    tou_arr = compute_tou_grid_tariff_series(ts, tou_cfg)
+
+    mpc_res = solve_rolling_mpc_bill_on_profile(
+        g_without_kw=g0,
+        epex_eur_kwh=flat_epex,
+        capacity_kwh=10.0,
+        max_charge_kw=3.0,
+        max_discharge_kw=3.0,
+        one_way_eff=0.94,
+        energy_tax_eur_kwh=0.1088,
+        vat_rate=0.21,
+        purchase_markup_eur_kwh=0.0,
+        feed_in_fee_eur_kwh=0.07,
+        net_metering_enabled=False,
+        vat_on_export=True,
+        allow_grid_export_from_battery=False,
+        import_tou_grid_eur_kwh=tou_arr,
+    )
+    assert mpc_res.success
+
+    decomp = compute_electricity_bill_decomposition(
+        g_without_kw=g0,
+        p_charge_kw=mpc_res.p_charge_kw,
+        p_discharge_kw=mpc_res.p_discharge_kw,
+        epex_eur_kwh=flat_epex,
+        energy_tax_eur_kwh=0.1088,
+        vat_rate=0.21,
+        purchase_markup_eur_kwh=0.0,
+        feed_in_fee_eur_kwh=0.07,
+        net_metering_enabled=False,
+        vat_on_export=True,
+        import_tou_grid_eur_kwh=tou_arr,
+    )
+
+    # Under flat contract, EPEX arbitrage is identically 0, while ToU grid tariff shifting saves real money!
+    assert abs(decomp.epex_arbitrage_eur) < 1e-12
+    assert decomp.tou_grid_savings_eur > 0.50
+    assert decomp.net_savings_eur > 0.0
+
+    # Verify charging occurs in off-peak (0.04) and discharging occurs in peak (0.16)
+    offpeak_mask = np.isclose(tou_arr, 0.04)
+    peak_mask = np.isclose(tou_arr, 0.16)
+    assert float(np.sum(mpc_res.p_charge_kw[offpeak_mask])) > float(np.sum(mpc_res.p_charge_kw[peak_mask]))
+    assert float(np.sum(mpc_res.p_discharge_kw[peak_mask])) > float(np.sum(mpc_res.p_discharge_kw[offpeak_mask]))
+
+    # Exact 5-term algebraic additivity to machine precision (< 1e-9)
+    five_sum = (
+        decomp.self_consumption_savings_eur
+        + decomp.epex_arbitrage_eur
+        + decomp.tou_grid_savings_eur
+        + decomp.battery_loss_cost_eur
+        + decomp.feed_in_fee_effect_eur
+    )
+    assert five_sum == pytest.approx(decomp.net_savings_eur, abs=1e-9)
+
+
+def test_nl_region_knmi_climate_scaling_and_fallback():
+    """midden is exact identity, west_kust yields more PV & less heating than noord, unknown falls back to midden."""
+    from src.analytics import NL_REGIONS, get_nl_region
+
+    assert set(NL_REGIONS.keys()) == {"midden", "west_kust", "zuid", "noord", "oost"}
+    mid = get_nl_region("midden")
+    assert mid.ghi_factor == pytest.approx(1.0)
+    assert mid.temp_offset_c == pytest.approx(0.0)
+    assert get_nl_region("onbekende_regio") == mid
+
+    weather = generate_synthetic_weather_profile(year=2030, seed=42)
+    market = run_market_simulation(MARKET_PRESETS["2030"], weather)
+    house = HOUSE_ARCHETYPES["Jaren '90 Tussenwoning"].model_copy(
+        update={"pv_kwp": 5.0, "battery_kwh": 0.0, "battery_max_kw": 0.0, "ev_battery_kwh": 0.0, "ev_max_kw": 0.0}
+    )
+
+    df_def = run_house_simulation(house, weather, market, ems_strategy="self_consumption")
+    df_mid = run_house_simulation(
+        house, weather, market, ems_strategy="self_consumption", assumptions=SimulationAssumptions(nl_region="midden")
+    )
+    df_west = run_house_simulation(
+        house, weather, market, ems_strategy="self_consumption", assumptions=SimulationAssumptions(nl_region="west_kust")
+    )
+    df_noord = run_house_simulation(
+        house, weather, market, ems_strategy="self_consumption", assumptions=SimulationAssumptions(nl_region="noord")
+    )
+
+    # Exact identity for midden
+    assert np.allclose(df_def["pv_gen_kw"].to_numpy(), df_mid["pv_gen_kw"].to_numpy())
+    assert np.allclose(df_def["hp_el_kw"].to_numpy(), df_mid["hp_el_kw"].to_numpy())
+
+    # West/Kust (+7% sun, +0.4 C) vs Noord (-2% sun, -0.5 C)
+    assert float(df_west["pv_gen_kw"].sum()) > float(df_mid["pv_gen_kw"].sum()) > float(df_noord["pv_gen_kw"].sum())
+    heat_west = float(df_west["hp_el_kw"].sum() + df_west.get("backup_heat_kw", 0.0).sum())
+    heat_noord = float(df_noord["hp_el_kw"].sum() + df_noord.get("backup_heat_kw", 0.0).sum())
+    assert heat_west < heat_noord
+
+
+
+
+
+
+
+
+
+
 
 
 

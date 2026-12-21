@@ -11,6 +11,8 @@ data/*.csv
 data/*.json
 data/user_houses.json
 data/ha/
+influx_*.csv
+ha_compare_*.csv
 .agents/
 Archive.zip
 *.xlsx

@@ -68,8 +68,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--data-dir",
-        default=str(REPO_ROOT / "data" / "historical"),
-        help="Doelmap voor Parquet-bestanden en manifest.json (default: data/historical).",
+        default=None,
+        help="Doelmap voor Parquet-bestanden en manifest.json (default: ENERGY_DATA_DIR of data/historical).",
     )
     parser.add_argument(
         "--force",
@@ -89,7 +89,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         target_years = list(range(DEFAULT_START_YEAR, current_year + 1))
 
-    data_dir = Path(args.data_dir)
+    from src.shared.weather_loader import get_historical_data_dir
+
+    data_dir = Path(args.data_dir).expanduser() if args.data_dir else get_historical_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
     sources_by_period: dict[str, dict[str, str]] = {}
 

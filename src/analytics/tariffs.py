@@ -376,6 +376,62 @@ def estimate_consumer_gas_price_eur_m3(
 
 
 @dataclass(frozen=True)
+class TimeOfUseGridTariffConfig:
+    """Proposed Dutch ACM / Netbeheer Nederland Time-of-Use grid tariff (tijdsafhankelijk nettarief 2028/2029+).
+
+    Replaces the flat annual grid connection fee (`netbeheerkosten`) with a smaller fixed base fee
+    plus a time-varying volumetric import tariff [EUR/kWh incl. VAT] (strictly € 0 on export).
+    """
+
+    enabled: bool = False
+    fixed_part_eur_year: float = 130.0
+    offpeak_eur_kwh: float = 0.04  # 22:00-07:00 & 11:00-15:00 (+ all weekend if weekend_is_offpeak)
+    normal_eur_kwh: float = 0.08  # 07:00-11:00 & 15:00-16:00
+    peak_eur_kwh: float = 0.16  # 16:00-22:00
+    weekend_is_offpeak: bool = True
+
+
+def compute_tou_grid_tariff_series(
+    timestamps: pd.Series | pd.DatetimeIndex | np.ndarray,
+    cfg: TimeOfUseGridTariffConfig,
+) -> np.ndarray:
+    """Returns vectorized Time-of-Use grid import tariff [EUR/kWh incl. VAT] per timestamp.
+
+    Returns an all-zero array when `cfg.enabled` is False.
+    Time blocks (in `Europe/Amsterdam` local time):
+    - Off-peak (`offpeak_eur_kwh`): 22:00–07:00, 11:00–15:00, and all weekend when `weekend_is_offpeak=True`
+    - Peak (`peak_eur_kwh`): 16:00–22:00 (weekdays when `weekend_is_offpeak=True`, else all days)
+    - Normal (`normal_eur_kwh`): 07:00–11:00 and 15:00–16:00
+    """
+    n = len(timestamps)
+    if n == 0 or not cfg.enabled:
+        return np.zeros(n, dtype=float)
+
+    ts = pd.to_datetime(timestamps, utc=True)
+    if isinstance(ts, pd.Series):
+        ts_idx = pd.DatetimeIndex(ts)
+    else:
+        ts_idx = ts
+    ts_local = ts_idx.tz_convert("Europe/Amsterdam")
+
+    hour = ts_local.hour.to_numpy(dtype=int)
+    dow = ts_local.day_of_week.to_numpy(dtype=int)
+    is_weekend = dow >= 5
+
+    is_offpeak = (hour >= 22) | (hour < 7) | ((hour >= 11) & (hour < 15))
+    is_peak = (hour >= 16) & (hour < 22)
+    if cfg.weekend_is_offpeak:
+        is_offpeak = is_offpeak | is_weekend
+        is_peak = is_peak & (~is_weekend)
+
+    return np.where(
+        is_offpeak,
+        float(cfg.offpeak_eur_kwh),
+        np.where(is_peak, float(cfg.peak_eur_kwh), float(cfg.normal_eur_kwh)),
+    ).astype(float)
+
+
+@dataclass(frozen=True)
 class AnnualBillBreakdown:
     """Structured financial and energy breakdown for a residential simulation run."""
 
@@ -413,6 +469,7 @@ class AnnualBillBreakdown:
     net_metered_kwh: float = 0.0
     net_metering_credit_eur: float = 0.0
     tax_reduction_eur: float = 0.0
+    tou_grid_variable_eur: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Returns a dictionary representation compatible with FinancialAnalytics."""
@@ -435,6 +492,7 @@ class TariffCalculator:
         gas_energy_tax_eur_m3: float = DEFAULT_GAS_ENERGY_TAX_EUR_M3,
         gas_supplier_markup_eur_m3: float = DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3,
         use_historical_2022_vat: bool = False,
+        tou_grid_tariff: Optional[TimeOfUseGridTariffConfig] = None,
     ) -> None:
         if boiler_efficiency <= 0.0 or boiler_efficiency > 1.05:
             raise ValueError(f"boiler_efficiency must be in (0, 1.05], got {boiler_efficiency}")
@@ -457,6 +515,7 @@ class TariffCalculator:
         self.gas_energy_tax_eur_m3 = float(gas_energy_tax_eur_m3)
         self.gas_supplier_markup_eur_m3 = float(gas_supplier_markup_eur_m3)
         self.use_historical_2022_vat = bool(use_historical_2022_vat)
+        self.tou_grid_tariff: Optional[TimeOfUseGridTariffConfig] = tou_grid_tariff
 
     def _resolve_vat_array(
         self,
@@ -670,7 +729,20 @@ class TariffCalculator:
 
         net_export_revenue = export_commodity_rev + net_metering_credit_eur - feed_in_penalty_cost
 
-        fixed_costs = (self.tariff.fixed_delivery_eur_year + self.tariff.grid_connection_eur_year) * period_fraction
+        if self.tou_grid_tariff is not None and self.tou_grid_tariff.enabled:
+            grid_fixed_yr = float(self.tou_grid_tariff.fixed_part_eur_year)
+            if "timestamp" in simulation_df.columns:
+                tou_series = compute_tou_grid_tariff_series(simulation_df["timestamp"], self.tou_grid_tariff)
+            elif isinstance(simulation_df.index, pd.DatetimeIndex):
+                tou_series = compute_tou_grid_tariff_series(simulation_df.index, self.tou_grid_tariff)
+            else:
+                tou_series = np.full(n, float(self.tou_grid_tariff.normal_eur_kwh), dtype=float)
+            tou_grid_variable_eur = float(np.sum(import_kwh_step * tou_series))
+        else:
+            grid_fixed_yr = float(self.tariff.grid_connection_eur_year)
+            tou_grid_variable_eur = 0.0
+
+        fixed_costs = (self.tariff.fixed_delivery_eur_year + grid_fixed_yr) * period_fraction
         eff_tax_reduction_yr = (
             self.tax_reduction_eur_year if tax_reduction_eur_year is None else float(tax_reduction_eur_year)
         )
@@ -731,6 +803,7 @@ class TariffCalculator:
             gross_import_cost
             - net_export_revenue
             + fixed_costs
+            + tou_grid_variable_eur
             - tax_reduction_eur
             + capacity_tariff_cost
             + gas_cost_eur
@@ -793,4 +866,5 @@ class TariffCalculator:
             net_metered_kwh=round(net_metered_kwh, 2),
             net_metering_credit_eur=round(net_metering_credit_eur, 2),
             tax_reduction_eur=round(tax_reduction_eur, 2),
+            tou_grid_variable_eur=round(tou_grid_variable_eur, 2),
         )

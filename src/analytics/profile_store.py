@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -17,6 +18,7 @@ DEFAULT_PROFILE_STORE_PATH: Path = Path(__file__).resolve().parents[2] / "data" 
 
 EXISTING_HOUSE_KEYS: tuple[str, ...] = (
     # Step 1a: building envelope
+    "ex_nl_region",
     "ex_input_mode",
     "ex_archetype",
     "ex_c_type",
@@ -39,6 +41,10 @@ EXISTING_HOUSE_KEYS: tuple[str, ...] = (
     "ex_batt_kwh",
     "ex_ev_mode",
     "ex_ems_strategy",
+    # Multi-item existing tables
+    "ex_ins_table",
+    "ex_pv_table",
+    "ex_batt_table",
 )
 
 UPGRADE_AND_CONTRACT_KEYS: tuple[str, ...] = (
@@ -62,12 +68,23 @@ UPGRADE_AND_CONTRACT_KEYS: tuple[str, ...] = (
     "up_extra_batt",
     "up_ev_upgrade",
     "up_ems_mpc",
+    "battery_allow_grid_export",
+    # Multi-item upgrade tables
+    "up_ins_table",
+    "up_pv_table",
+    "up_batt_table",
     # Sidebar tariff & market scenario
     "sb_tariff_type",
     "sb_link_fixed_to_market",
     "sb_fixed_price",
     "sb_feed_in_fee",
     "sb_capacity_tariff",
+    "sb_tou_grid_enabled",
+    "assump_tou_grid_fixed_eur_yr",
+    "assump_tou_grid_offpeak",
+    "assump_tou_grid_normal",
+    "assump_tou_grid_peak",
+    "assump_tou_grid_weekend_offpeak",
     "sb_market_year",
     "sb_ttf_gas",
     "sb_co2_price",
@@ -83,14 +100,18 @@ def _empty_store() -> dict[str, Any]:
 
 def _sanitize_value(val: Any) -> Any:
     """Converts values to clean JSON-serializable Python primitives."""
+    if val is None:
+        return None
     if isinstance(val, bool):
         return bool(val)
     if isinstance(val, int):
         return int(val)
     if isinstance(val, float):
-        return float(val)
+        return None if (math.isnan(val) or math.isinf(val)) else float(val)
     if isinstance(val, str):
         return str(val)
+    if isinstance(val, dict):
+        return {str(k): _sanitize_value(v) for k, v in val.items()}
     if isinstance(val, (list, tuple)):
         return [_sanitize_value(x) for x in val]
     return val

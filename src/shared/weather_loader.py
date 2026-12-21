@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, Optional, Union
 import numpy as np
@@ -37,7 +38,47 @@ from src.shared.contracts import (
 )
 
 # Default offline cache directory for historical reference years (Parquet + manifest.json)
-DEFAULT_HISTORICAL_DATA_DIR: Path = Path(__file__).resolve().parents[2] / "data" / "historical"
+REPO_HISTORICAL_DATA_DIR: Path = Path(__file__).resolve().parents[2] / "data" / "historical"
+
+
+def _read_env_var_from_dotenv(var_name: str) -> Optional[str]:
+    """Reads a single key from the repo-root `.env` file without mutating `os.environ`."""
+    dotenv_path = Path(__file__).resolve().parents[2] / ".env"
+    if not dotenv_path.is_file():
+        return None
+    try:
+        for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip() == var_name:
+                cleaned = val.strip()
+                if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+                    cleaned = cleaned[1:-1]
+                return cleaned.strip() or None
+    except OSError:
+        return None
+    return None
+
+
+def get_historical_data_dir() -> Path:
+    """Resolves the active historical Parquet cache directory.
+
+    Priority:
+    1. ``ENERGY_DATA_DIR`` environment variable (when non-empty).
+    2. ``ENERGY_DATA_DIR`` entry in the repo-root ``.env`` file.
+    3. Repository fallback ``data/historical/`` (``REPO_HISTORICAL_DATA_DIR``).
+    """
+    env_val = (os.environ.get("ENERGY_DATA_DIR") or "").strip()
+    if not env_val:
+        env_val = _read_env_var_from_dotenv("ENERGY_DATA_DIR") or ""
+    if env_val:
+        return Path(env_val).expanduser()
+    return REPO_HISTORICAL_DATA_DIR
+
+
+DEFAULT_HISTORICAL_DATA_DIR: Path = get_historical_data_dir()
 
 # Coordinates for De Bilt, Netherlands (KNMI Headquarters)
 LATITUDE_DEG_NL: float = 52.10
@@ -491,7 +532,7 @@ def _default_period_label(period_key: str, start_date: str = "", end_date: str =
 
 
 def list_available_historical_periods(
-    data_dir: Union[str, Path] = DEFAULT_HISTORICAL_DATA_DIR,
+    data_dir: Optional[Union[str, Path]] = None,
 ) -> list[dict[str, Any]]:
     """Lists all available cached historical periods from ``manifest.json`` (or directory scan).
 
@@ -499,7 +540,7 @@ def list_available_historical_periods(
     each containing at least: ``period``, ``label``, ``file``, ``rows``, ``is_partial``,
     ``start_date``, ``end_date``, and ``updated_at``.
     """
-    base_dir = Path(data_dir)
+    base_dir = Path(data_dir) if data_dir is not None else get_historical_data_dir()
     if not base_dir.is_dir():
         return []
 
@@ -585,7 +626,7 @@ def list_available_historical_periods(
 
 def load_historical_dataset(
     period: str,
-    data_dir: Union[str, Path] = DEFAULT_HISTORICAL_DATA_DIR,
+    data_dir: Optional[Union[str, Path]] = None,
     timezone: str = DEFAULT_TIMEZONE,
 ) -> HistoricalDataset:
     """Loads and validates a cached historical Parquet dataset into ``WeatherDataFrame`` and ``MarketOutputFrame``.
@@ -611,7 +652,7 @@ def load_historical_dataset(
     ValueError
         If the loaded Parquet fails WeatherDataFrame or MarketOutputFrame schema validation.
     """
-    base_dir = Path(data_dir)
+    base_dir = Path(data_dir) if data_dir is not None else get_historical_data_dir()
     period_key = _normalize_period_key(period)
 
     # Check manifest metadata if available

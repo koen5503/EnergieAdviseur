@@ -41,6 +41,20 @@ from src.analytics.attribution import (
     compute_measure_attribution,
     run_measure_scenario_matrix,
 )
+from src.analytics.battery_validation import (
+    BatteryLossSummary,
+    ElectricityBillDecomposition,
+    EpexArbitrageLpResult,
+    analyze_battery_losses,
+    compute_electricity_bill_decomposition,
+    evaluate_battery_strategy_metrics,
+    parse_ha_battery_df,
+    reconstruct_house_without_battery,
+    simulate_self_consumption_on_profile,
+    solve_bill_optimal_battery_lp,
+    solve_epex_arbitrage_lp,
+    solve_rolling_mpc_bill_on_profile,
+)
 from src.analytics.grid_impact import (
     compute_load_duration_curve,
     simulate_neighborhood_regimes,
@@ -78,10 +92,13 @@ from src.analytics.profile_store import (
 from src.analytics.simulation_runner import (
     HOUSE_ARCHETYPES,
     MARKET_PRESETS,
+    NL_REGIONS,
     SimulationAssumptions,
     _generate_base_load_and_ev_schedule,
+    _pv_profile_for_orientation,
     apply_insulation_upgrade,
     detect_interesting_zoom_weeks,
+    get_nl_region,
     run_house_simulation,
     run_market_simulation,
 )
@@ -90,11 +107,13 @@ from src.analytics.tariffs import (
     DEFAULT_GAS_FIXED_CHARGES_EUR_YEAR,
     DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
     TariffCalculator,
+    TimeOfUseGridTariffConfig,
     build_historical_tariff_config,
     build_historical_vat_series,
     build_representative_portfolio_import_kw,
     cbs_fixed_gas_to_consumer_price_series,
     compute_market_fair_fixed_price_eur_kwh,
+    compute_tou_grid_tariff_series,
     estimate_consumer_gas_price_eur_m3,
     estimate_public_ev_price_eur_kwh,
     get_historical_nl_tax_regime,
@@ -103,13 +122,24 @@ from src.analytics.tariffs import (
 )
 from src.analytics.upgrade_model import (
     MEASURE_KEYS_TRIAS,
+    BatteryUnitSpec,
     ExistingHouseProfile,
+    InsulationItemSpec,
+    PvArraySpec,
     UpgradePackage,
     build_step_spec,
+    effective_existing_battery_kwh,
+    effective_existing_pv_kwp,
+    effective_upgrade_battery_kwh,
+    effective_upgrade_pv_kwp,
     estimate_upgrade_capex_eur,
     get_active_measure_keys,
+    measure_capex_eur,
+    measure_category,
     measure_label,
     resolve_baseline_and_candidate,
+    resolve_build_period,
+    resolve_insulation_timeline_stages,
 )
 from src.house_twin.physics import calculate_supply_temp_c
 from src.market_engine import (
@@ -124,6 +154,7 @@ from src.shared.contracts import (
     MarketScenarioConfig,
     QUARTERS_PER_YEAR,
     TariffConfig,
+    WeatherColumns,
 )
 from src.shared.weather_loader import (
     HistoricalDataset,
@@ -141,7 +172,7 @@ st.set_page_config(
 # ---------------------------------------------------------------------------
 # Session State Defaults (Assumptions + Market Preset Sync)
 # ---------------------------------------------------------------------------
-ASSUMPTION_DEFAULTS: dict[str, float | int] = {
+ASSUMPTION_DEFAULTS: dict[str, float | int | bool] = {
     # CapEx & Financing
     "capex_pv_fixed": 600.0,
     "capex_pv_per_kwp": 1150.0,
@@ -170,7 +201,7 @@ ASSUMPTION_DEFAULTS: dict[str, float | int] = {
     "target_indoor_temp_c": 20.5,
     "insulation_r_th_pct": 45.0,
     "battery_one_way_eff_pct": 94.0,
-    "hybrid_bivalent_temp_c": 1.5,
+    "hybrid_bivalent_temp_c": -5.0,
     "all_electric_backup_max_kw": 6.0,
     # Tapwater (DHW) & Weekly Anti-Legionella Cycle (COP = 1)
     "dhw_gas_m3_year": 280.0,
@@ -181,6 +212,16 @@ ASSUMPTION_DEFAULTS: dict[str, float | int] = {
     # Public AC EV charging & Fair Fixed-Contract Risk Markup
     "public_ev_cpo_uplift_eur_kwh": DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
     "fixed_contract_risk_markup_eur_kwh": DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH,
+    # Dynamic contract assumptions for HA Battery Counterfactual & Bill Comparison
+    "assump_purchase_markup_eur_kwh": 0.02,
+    "assump_dyn_feed_in_fee_eur_kwh": 0.01,
+    "assump_vat_on_export": True,
+    # Proposed Dutch ACM / Netbeheer Nederland Time-of-Use grid tariff (2028/2029+)
+    "assump_tou_grid_fixed_eur_yr": 130.0,
+    "assump_tou_grid_offpeak": 0.04,
+    "assump_tou_grid_normal": 0.08,
+    "assump_tou_grid_peak": 0.16,
+    "assump_tou_grid_weekend_offpeak": True,
     # MCA Weights (default equal weights)
     "mca_w_cost": 0.20,
     "mca_w_space": 0.20,
@@ -193,6 +234,7 @@ PROFILE_DEFAULT_OPTION = "Standaard (niet opgeslagen)"
 
 WIDGET_DEFAULTS: dict[str, Any] = {
     # Step 1a: building envelope
+    "ex_nl_region": "midden",
     "ex_input_mode": "archetype",
     "ex_archetype": list(HOUSE_ARCHETYPES.keys())[0],
     "ex_c_type": list(DWELLING_TYPE_FACTORS.keys())[1],
@@ -233,6 +275,23 @@ WIDGET_DEFAULTS: dict[str, Any] = {
     "up_extra_batt": 10.0,
     "up_ev_upgrade": "upgrade_to_smart",
     "up_ems_mpc": True,
+    "battery_allow_grid_export": False,
+    # Multi-item tables (existing & upgrade)
+    "ex_ins_table": [],
+    "ex_pv_table": [],
+    "ex_batt_table": [],
+    "up_ins_table": [
+        {"name": "HR++ glas", "type": "HR++ glas", "area_m2": 0.0, "price_eur_m2": 180.0, "year": None},
+        {"name": "Spouwmuur", "type": "Spouwmuur", "area_m2": 0.0, "price_eur_m2": 30.0, "year": None},
+        {"name": "Vloerisolatie", "type": "Vloerisolatie", "area_m2": 0.0, "price_eur_m2": 45.0, "year": None},
+        {"name": "Dakisolatie", "type": "Dakisolatie", "area_m2": 0.0, "price_eur_m2": 65.0, "year": None},
+    ],
+    "up_pv_table": [
+        {"name": "Extra PV-veld 1", "kwp": 4.0, "orientation": "Oost-West", "capex_eur": 0.0, "year": None},
+    ],
+    "up_batt_table": [
+        {"name": "Thuisbatterij 1", "kwh": 10.0, "max_kw": 0.0, "capex_eur": 0.0, "year": None},
+    ],
     # Sidebar: tariff & market scenario
     "sb_sim_mode": "future",
     "sb_hist_apply_rules": True,
@@ -241,6 +300,7 @@ WIDGET_DEFAULTS: dict[str, Any] = {
     "sb_fixed_price": 0.14,
     "sb_feed_in_fee": 0.01,
     "sb_capacity_tariff": 0.0,
+    "sb_tou_grid_enabled": False,
     "sb_market_year": "2030",
     "sb_ttf_gas": float(MARKET_PRESETS["2030"].ttf_gas_eur_mwh),
     "sb_co2_price": float(MARKET_PRESETS["2030"].co2_eur_ton),
@@ -310,9 +370,10 @@ _FLOAT_PROFILE_KEYS = frozenset(
     }
 )
 _BOOL_PROFILE_KEYS = frozenset(
-    {"ex_c_sub_dhw", "up_insulation", "keep_gas_connection", "up_ems_mpc", "sb_link_fixed_to_market"}
+    {"ex_c_sub_dhw", "up_insulation", "keep_gas_connection", "up_ems_mpc", "battery_allow_grid_export", "sb_link_fixed_to_market"}
 )
 _VALID_PROFILE_OPTIONS: dict[str, set[str]] = {
+    "ex_nl_region": set(NL_REGIONS.keys()),
     "ex_input_mode": {"archetype", "custom_specs", "custom_energy"},
     "ex_archetype": set(HOUSE_ARCHETYPES.keys()),
     "ex_c_type": set(DWELLING_TYPE_FACTORS.keys()),
@@ -329,6 +390,225 @@ _VALID_PROFILE_OPTIONS: dict[str, set[str]] = {
     "sb_market_year": set(MARKET_PRESETS.keys()),
 }
 _VALID_INSULATION_MEASURES = set(INSULATION_MEASURE_REDUCTIONS.keys())
+
+_INS_LABEL_TO_KEY: dict[str, Literal["insulation_glass", "insulation_cavity", "insulation_floor", "insulation_roof"]] = {
+    "HR++ glas": "insulation_glass",
+    "Spouwmuur": "insulation_cavity",
+    "Vloerisolatie": "insulation_floor",
+    "Dakisolatie": "insulation_roof",
+}
+_INS_KEY_TO_LABEL: dict[str, str] = {v: k for k, v in _INS_LABEL_TO_KEY.items()}
+_ORIENT_LABEL_TO_KEY: dict[str, Literal["south", "east_west", "east", "west"]] = {
+    "Zuid": "south",
+    "Oost-West": "east_west",
+    "Oost": "east",
+    "West": "west",
+}
+_ORIENT_KEY_TO_LABEL: dict[str, str] = {v: k for k, v in _ORIENT_LABEL_TO_KEY.items()}
+_TABLE_KEYS: tuple[str, ...] = (
+    "ex_ins_table",
+    "ex_pv_table",
+    "ex_batt_table",
+    "up_ins_table",
+    "up_pv_table",
+    "up_batt_table",
+)
+
+
+def _is_missing(val: Any) -> bool:
+    if val is None:
+        return True
+    try:
+        return bool(pd.isna(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def _clean_str(val: Any, default: str = "") -> str:
+    if _is_missing(val):
+        return default
+    s = str(val).strip()
+    return s if s else default
+
+
+def _clean_nonneg_float(val: Any, default: float = 0.0) -> float:
+    if _is_missing(val):
+        return float(default)
+    try:
+        f = float(val)
+        return max(0.0, f) if np.isfinite(f) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _clean_opt_year(val: Any) -> Optional[int]:
+    if _is_missing(val):
+        return None
+    try:
+        f = float(val)
+        if not np.isfinite(f) or f < 1900 or f > 2100:
+            return None
+        return int(round(f))
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_opt_month(val: Any) -> Optional[int]:
+    if _is_missing(val):
+        return None
+    try:
+        f = float(val)
+        if not np.isfinite(f) or f < 1 or f > 12:
+            return None
+        return int(round(f))
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_ins_table(rows: Any, include_price: bool) -> list[dict[str, Any]]:
+    if not isinstance(rows, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        raw_type = _clean_str(row.get("type"), "HR++ glas")
+        if raw_type in _INS_KEY_TO_LABEL:
+            type_lbl = _INS_KEY_TO_LABEL[raw_type]
+        elif raw_type in _INS_LABEL_TO_KEY:
+            type_lbl = raw_type
+        else:
+            type_lbl = "HR++ glas"
+        m_key = _INS_LABEL_TO_KEY[type_lbl]
+        rec: dict[str, Any] = {
+            "name": _clean_str(row.get("name"), type_lbl),
+            "type": type_lbl,
+            "area_m2": round(_clean_nonneg_float(row.get("area_m2"), 0.0), 1),
+            "year": _clean_opt_year(row.get("year")),
+        }
+        if include_price:
+            def_p = float(INSULATION_MEASURES[m_key].default_price_eur_m2)
+            rec["price_eur_m2"] = round(_clean_nonneg_float(row.get("price_eur_m2"), def_p), 1)
+        else:
+            rec["month"] = _clean_opt_month(row.get("month"))
+        out.append(rec)
+    return out
+
+
+def _normalize_pv_table(rows: Any, include_capex: bool) -> list[dict[str, Any]]:
+    if not isinstance(rows, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows, start=1):
+        if not isinstance(row, Mapping):
+            continue
+        raw_orient = _clean_str(row.get("orientation"), "Zuid")
+        if raw_orient in _ORIENT_KEY_TO_LABEL:
+            orient_lbl = _ORIENT_KEY_TO_LABEL[raw_orient]
+        elif raw_orient in _ORIENT_LABEL_TO_KEY:
+            orient_lbl = raw_orient
+        else:
+            orient_lbl = "Zuid"
+        rec: dict[str, Any] = {
+            "name": _clean_str(row.get("name"), f"PV-veld {idx}"),
+            "kwp": round(_clean_nonneg_float(row.get("kwp"), 0.0), 2),
+            "orientation": orient_lbl,
+            "year": _clean_opt_year(row.get("year")),
+        }
+        if include_capex:
+            rec["capex_eur"] = round(_clean_nonneg_float(row.get("capex_eur"), 0.0), 0)
+        out.append(rec)
+    return out
+
+
+def _normalize_batt_table(rows: Any, include_capex: bool) -> list[dict[str, Any]]:
+    if not isinstance(rows, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows, start=1):
+        if not isinstance(row, Mapping):
+            continue
+        rec: dict[str, Any] = {
+            "name": _clean_str(row.get("name"), f"Batterij {idx}"),
+            "kwh": round(_clean_nonneg_float(row.get("kwh"), 0.0), 2),
+            "max_kw": round(_clean_nonneg_float(row.get("max_kw"), 0.0), 2),
+            "year": _clean_opt_year(row.get("year")),
+        }
+        if include_capex:
+            rec["capex_eur"] = round(_clean_nonneg_float(row.get("capex_eur"), 0.0), 0)
+        out.append(rec)
+    return out
+
+
+def _table_to_df(rows: list[dict[str, Any]], schema: dict[str, str]) -> pd.DataFrame:
+    """Builds a strictly typed DataFrame for `st.data_editor`, safe even when `rows` is empty."""
+    cols = list(schema.keys())
+    if not rows:
+        return pd.DataFrame({c: pd.Series(dtype=dt) for c, dt in schema.items()})
+    df = pd.DataFrame([{c: r.get(c) for c in cols} for r in rows])
+    for c, dt in schema.items():
+        if dt == "float64":
+            df[c] = pd.to_numeric(df[c], errors="coerce").astype("float64")
+        else:
+            df[c] = df[c].where(df[c].notna(), "").astype("object")
+    return df
+
+
+def _df_to_ins_specs(df: pd.DataFrame, include_price: bool) -> tuple[list[dict[str, Any]], tuple[InsulationItemSpec, ...]]:
+    raw_rows = df.to_dict(orient="records")
+    clean_rows = _normalize_ins_table(raw_rows, include_price=include_price)
+    specs: list[InsulationItemSpec] = []
+    for r in clean_rows:
+        m_key = _INS_LABEL_TO_KEY.get(r["type"], "insulation_glass")
+        specs.append(
+            InsulationItemSpec(
+                name=r["name"],
+                measure_key=m_key,
+                area_m2=float(r["area_m2"]),
+                price_eur_m2=(float(r["price_eur_m2"]) if include_price else None),
+                year=r["year"],
+                month=r.get("month"),
+            )
+        )
+    return clean_rows, tuple(specs)
+
+
+def _df_to_pv_specs(df: pd.DataFrame, include_capex: bool) -> tuple[list[dict[str, Any]], tuple[PvArraySpec, ...]]:
+    raw_rows = df.to_dict(orient="records")
+    clean_rows = _normalize_pv_table(raw_rows, include_capex=include_capex)
+    specs: list[PvArraySpec] = []
+    for r in clean_rows:
+        orient = _ORIENT_LABEL_TO_KEY.get(r["orientation"], "south")
+        cap_val = float(r["capex_eur"]) if (include_capex and float(r.get("capex_eur", 0.0)) > 0.0) else None
+        specs.append(
+            PvArraySpec(
+                name=r["name"],
+                kwp=float(r["kwp"]),
+                orientation=orient,
+                year=r["year"],
+                capex_eur=cap_val,
+            )
+        )
+    return clean_rows, tuple(specs)
+
+
+def _df_to_batt_specs(df: pd.DataFrame, include_capex: bool) -> tuple[list[dict[str, Any]], tuple[BatteryUnitSpec, ...]]:
+    raw_rows = df.to_dict(orient="records")
+    clean_rows = _normalize_batt_table(raw_rows, include_capex=include_capex)
+    specs: list[BatteryUnitSpec] = []
+    for r in clean_rows:
+        max_kw_val = float(r["max_kw"]) if float(r.get("max_kw", 0.0)) > 0.0 else None
+        cap_val = float(r["capex_eur"]) if (include_capex and float(r.get("capex_eur", 0.0)) > 0.0) else None
+        specs.append(
+            BatteryUnitSpec(
+                name=r["name"],
+                kwh=float(r["kwh"]),
+                max_kw=max_kw_val,
+                year=r["year"],
+                capex_eur=cap_val,
+            )
+        )
+    return clean_rows, tuple(specs)
 
 
 def _apply_profile_values_to_state(values: Mapping[str, Any]) -> None:
@@ -360,6 +640,116 @@ def _apply_profile_values_to_state(values: Mapping[str, Any]) -> None:
         for _gk in _granular_m2_keys:
             st.session_state[_gk] = 0.0
 
+    # Multi-item tables: load directly if present, else auto-migrate seamlessly from legacy scalar fields
+    if "ex_ins_table" in values:
+        ex_ins_rows = _normalize_ins_table(values["ex_ins_table"], include_price=False)
+    else:
+        ex_ins_rows = []
+
+    if "ex_pv_table" in values:
+        ex_pv_rows = _normalize_pv_table(values["ex_pv_table"], include_capex=False)
+    else:
+        legacy_ex_pv = float(st.session_state.get("ex_pv_kwp", 0.0))
+        legacy_ex_orient = _ORIENT_KEY_TO_LABEL.get(str(st.session_state.get("ex_pv_orient", "south")), "Zuid")
+        ex_pv_rows = (
+            [{"name": "Bestaand PV", "kwp": round(legacy_ex_pv, 2), "orientation": legacy_ex_orient, "year": None}]
+            if legacy_ex_pv > 1e-6
+            else []
+        )
+
+    if "ex_batt_table" in values:
+        ex_batt_rows = _normalize_batt_table(values["ex_batt_table"], include_capex=False)
+    else:
+        legacy_ex_batt = float(st.session_state.get("ex_batt_kwh", 0.0))
+        ex_batt_rows = (
+            [{"name": "Bestaande batterij", "kwh": round(legacy_ex_batt, 2), "max_kw": 0.0, "year": None}]
+            if legacy_ex_batt > 1e-6
+            else []
+        )
+
+    if "up_ins_table" in values:
+        up_ins_rows = _normalize_ins_table(values["up_ins_table"], include_price=True)
+    else:
+        up_ins_rows = [
+            {
+                "name": "HR++ glas",
+                "type": "HR++ glas",
+                "area_m2": float(st.session_state.get("up_ins_glass_m2", 0.0)),
+                "price_eur_m2": float(st.session_state.get("up_ins_glass_eur_m2", 180.0)),
+                "year": None,
+            },
+            {
+                "name": "Spouwmuur",
+                "type": "Spouwmuur",
+                "area_m2": float(st.session_state.get("up_ins_cavity_m2", 0.0)),
+                "price_eur_m2": float(st.session_state.get("up_ins_cavity_eur_m2", 30.0)),
+                "year": None,
+            },
+            {
+                "name": "Vloerisolatie",
+                "type": "Vloerisolatie",
+                "area_m2": float(st.session_state.get("up_ins_floor_m2", 0.0)),
+                "price_eur_m2": float(st.session_state.get("up_ins_floor_eur_m2", 45.0)),
+                "year": None,
+            },
+            {
+                "name": "Dakisolatie",
+                "type": "Dakisolatie",
+                "area_m2": float(st.session_state.get("up_ins_roof_m2", 0.0)),
+                "price_eur_m2": float(st.session_state.get("up_ins_roof_eur_m2", 65.0)),
+                "year": None,
+            },
+        ]
+
+    if "up_pv_table" in values:
+        up_pv_rows = _normalize_pv_table(values["up_pv_table"], include_capex=True)
+    else:
+        legacy_up_pv = float(st.session_state.get("up_extra_pv", 0.0))
+        legacy_up_orient = _ORIENT_KEY_TO_LABEL.get(str(st.session_state.get("up_extra_pv_orient", "south")), "Zuid")
+        up_pv_rows = (
+            [
+                {
+                    "name": "Extra PV-veld 1",
+                    "kwp": round(legacy_up_pv, 2),
+                    "orientation": legacy_up_orient,
+                    "capex_eur": 0.0,
+                    "year": None,
+                }
+            ]
+            if legacy_up_pv > 1e-6
+            else []
+        )
+
+    if "up_batt_table" in values:
+        up_batt_rows = _normalize_batt_table(values["up_batt_table"], include_capex=True)
+    else:
+        legacy_up_batt = float(st.session_state.get("up_extra_batt", 0.0))
+        up_batt_rows = (
+            [
+                {
+                    "name": "Thuisbatterij 1",
+                    "kwh": round(legacy_up_batt, 2),
+                    "max_kw": 0.0,
+                    "capex_eur": 0.0,
+                    "year": None,
+                }
+            ]
+            if legacy_up_batt > 1e-6
+            else []
+        )
+
+    for _tk, _trows in (
+        ("ex_ins_table", ex_ins_rows),
+        ("ex_pv_table", ex_pv_rows),
+        ("ex_batt_table", ex_batt_rows),
+        ("up_ins_table", up_ins_rows),
+        ("up_pv_table", up_pv_rows),
+        ("up_batt_table", up_batt_rows),
+    ):
+        st.session_state[_tk] = [dict(r) for r in _trows]
+        st.session_state[f"_src_{_tk}"] = [dict(r) for r in _trows]
+    st.session_state["_table_widget_version"] = int(st.session_state.get("_table_widget_version", 0)) + 1
+
     # Preserve loaded explicit HP capacities & avoid auto-overwriting ex_hp_choice on load
     st.session_state["_preserve_loaded_hp_kw"] = True
     if "sb_market_year" in values and str(st.session_state.get("sb_market_year")) in MARKET_PRESETS:
@@ -378,7 +768,12 @@ for _k, _v in ASSUMPTION_DEFAULTS.items():
 
 for _wk, _wv in WIDGET_DEFAULTS.items():
     if _wk not in st.session_state:
-        st.session_state[_wk] = list(_wv) if isinstance(_wv, list) else _wv
+        st.session_state[_wk] = [dict(r) if isinstance(r, dict) else r for r in _wv] if isinstance(_wv, list) else _wv
+
+for _tk in _TABLE_KEYS:
+    if f"_src_{_tk}" not in st.session_state:
+        st.session_state[f"_src_{_tk}"] = [dict(r) for r in st.session_state[_tk]]
+st.session_state.setdefault("_table_widget_version", 0)
 
 st.session_state.setdefault("prof_save_with_upgrades", True)
 
@@ -535,6 +930,17 @@ capex_assumptions = CapExAssumptions(
     discount_rate=float(st.session_state["discount_rate_pct"]) / 100.0,
 )
 
+def _read_tou_grid_tariff_config() -> TimeOfUseGridTariffConfig:
+    return TimeOfUseGridTariffConfig(
+        enabled=bool(st.session_state.get("sb_tou_grid_enabled", False)),
+        fixed_part_eur_year=float(st.session_state.get("assump_tou_grid_fixed_eur_yr", 130.0)),
+        offpeak_eur_kwh=float(st.session_state.get("assump_tou_grid_offpeak", 0.04)),
+        normal_eur_kwh=float(st.session_state.get("assump_tou_grid_normal", 0.08)),
+        peak_eur_kwh=float(st.session_state.get("assump_tou_grid_peak", 0.16)),
+        weekend_is_offpeak=bool(st.session_state.get("assump_tou_grid_weekend_offpeak", True)),
+    )
+
+
 sim_assumptions = SimulationAssumptions(
     base_load_scale=float(st.session_state["base_load_scale"]),
     ev_weekday_kwh=float(st.session_state["ev_weekday_kwh"]),
@@ -555,6 +961,11 @@ sim_assumptions = SimulationAssumptions(
     keep_gas_connection=bool(st.session_state.get("keep_gas_connection", False)),
     public_ev_cpo_uplift_eur_kwh=float(st.session_state["public_ev_cpo_uplift_eur_kwh"]),
     fixed_contract_risk_markup_eur_kwh=float(st.session_state["fixed_contract_risk_markup_eur_kwh"]),
+    battery_allow_grid_export=bool(st.session_state.get("battery_allow_grid_export", False)),
+    purchase_markup_eur_kwh=float(st.session_state.get("assump_purchase_markup_eur_kwh", 0.02)),
+    vat_on_export=bool(st.session_state.get("assump_vat_on_export", True)),
+    tou_grid_tariff=_read_tou_grid_tariff_config(),
+    nl_region=str(st.session_state.get("ex_nl_region", "midden")),
 )
 
 
@@ -580,6 +991,248 @@ def _cached_compare_market_models(
         year_or_period=year_or_period,
         use_time_varying_ttf=use_time_varying_ttf,
     )
+
+
+def _parse_influx_hourly_df(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """Parses an InfluxDB / Home Assistant hourly statistics CSV into a UTC-indexed DataFrame with `ha_kw`."""
+    cols_lower = {c.lower().strip(): c for c in raw_df.columns}
+    ts_col = next(
+        (cols_lower[k] for k in ("timestamp_utc", "timestamp", "time", "timestamp_local") if k in cols_lower),
+        None,
+    )
+    if ts_col is None:
+        ts_col = next((c for k, c in cols_lower.items() if "timestamp" in k or k == "date"), None)
+
+    val_col = next(
+        (cols_lower[k] for k in ("mean", "state", "power_w", "kw", "kwh", "value") if k in cols_lower),
+        None,
+    )
+    if val_col is None:
+        val_col = next((c for k, c in cols_lower.items() if "mean" in k or "power" in k or "kw" in k), None)
+
+    if ts_col is None or val_col is None:
+        return pd.DataFrame(columns=["ha_kw"])
+
+    ts_utc = pd.to_datetime(raw_df[ts_col], utc=True, errors="coerce")
+    vals = pd.to_numeric(raw_df[val_col], errors="coerce")
+    val_key = val_col.lower().strip()
+    is_already_kw = ("kw" in val_key) and ("power_w" not in val_key) and ("_w" not in val_key)
+    kw_series = vals if is_already_kw else (vals / 1000.0)
+
+    out = pd.DataFrame({"ts_utc": ts_utc, "ha_kw": kw_series}).dropna(subset=["ts_utc", "ha_kw"])
+    out["ha_kw"] = out["ha_kw"].clip(lower=0.0)
+    out["ts_utc"] = out["ts_utc"].dt.floor("1h")
+    out = out.groupby("ts_utc", as_index=True)[["ha_kw"]].mean().sort_index()
+    return out
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_load_influx_csv(path_str: str) -> pd.DataFrame:
+    return _parse_influx_hourly_df(pd.read_csv(path_str))
+
+
+@st.cache_data(show_spinner="Warmtepomp simuleren...", max_entries=24)
+def _cached_ha_wp_hourly(
+    period: str,
+    house_cfg_json: str,
+    assumptions: SimulationAssumptions,
+    ems_strategy: Literal["rule_based", "cost_optimal_mpc", "self_consumption"],
+    pv_arrays: tuple[tuple[float, Literal["south", "east_west", "east", "west"]], ...],
+    extra_pv_kwp: float,
+    extra_pv_orientation: Literal["south", "east_west", "east", "west"],
+    ev_smart_charging: bool,
+) -> pd.Series:
+    ds = _cached_historical_dataset(period)
+    house_cfg = HouseConfig.model_validate_json(house_cfg_json)
+    sim_df = run_house_simulation(
+        house_config=house_cfg,
+        weather_df=ds.weather_df,
+        market_df=ds.market_df,
+        tariff_config=TariffConfig(tariff_type="dynamic"),
+        ems_strategy=ems_strategy,
+        assumptions=assumptions,
+        extra_pv_kwp=extra_pv_kwp,
+        extra_pv_orientation=extra_pv_orientation,
+        ev_smart_charging=ev_smart_charging,
+        pv_arrays=pv_arrays or None,
+    )
+    ts_utc = pd.to_datetime(sim_df["timestamp"], utc=True)
+    s = pd.Series(sim_df["hp_el_kw"].to_numpy(dtype=float), index=ts_utc, name="model_kw")
+    return s.resample("1h").mean()
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _cached_ha_pv_hourly(
+    period: str,
+    pv_arrays: tuple[tuple[float, Literal["south", "east_west", "east", "west"]], ...],
+    nl_region: str = "midden",
+) -> pd.Series:
+    ds = _cached_historical_dataset(period)
+    ts_loc = pd.to_datetime(ds.weather_df[WeatherColumns.TIMESTAMP]).dt.tz_convert("Europe/Amsterdam")
+    hours = ts_loc.dt.hour.to_numpy(dtype=float) + ts_loc.dt.minute.to_numpy(dtype=float) / 60.0
+    reg = get_nl_region(nl_region)
+    ghi = ds.weather_df[WeatherColumns.GHI_W_M2].to_numpy(dtype=float) * reg.ghi_factor
+    total_kw = np.zeros(len(ghi), dtype=float)
+    for kwp, orient in pv_arrays:
+        if kwp > 0.0:
+            total_kw += _pv_profile_for_orientation(ghi, hours, float(kwp), orient)
+    ts_utc = pd.to_datetime(ds.weather_df[WeatherColumns.TIMESTAMP], utc=True)
+    s = pd.Series(total_kw, index=ts_utc, name="model_kw")
+    return s.resample("1h").mean()
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_load_ha_battery_csv(path_str: str) -> pd.DataFrame:
+    return parse_ha_battery_df(pd.read_csv(path_str))
+
+
+@st.cache_data(show_spinner="Digital Twin batterijstrategie simuleren...", max_entries=24)
+def _cached_ha_battery_dt_hourly(
+    period: str,
+    house_cfg_json: str,
+    assumptions: SimulationAssumptions,
+    ems_strategy: Literal["self_consumption", "cost_optimal_mpc"],
+    pv_arrays: tuple[tuple[float, Literal["south", "east_west", "east", "west"]], ...],
+    extra_pv_kwp: float,
+    extra_pv_orientation: Literal["south", "east_west", "east", "west"],
+    ev_smart_charging: bool,
+    use_post_2027: bool,
+) -> pd.DataFrame:
+    ds = _cached_historical_dataset(period)
+    house_cfg = HouseConfig.model_validate_json(house_cfg_json)
+    tariff = TariffConfig(
+        tariff_type="dynamic",
+        energy_tax_eur_kwh=(0.1108 if use_post_2027 else 0.0),
+        supplier_markup_eur_kwh=(0.02 if use_post_2027 else 0.0),
+        export_feed_in_fee_eur_kwh=(0.01 if use_post_2027 else 0.0),
+        vat_rate=(0.21 if use_post_2027 else 0.0),
+    )
+    sim_df = run_house_simulation(
+        house_config=house_cfg,
+        weather_df=ds.weather_df,
+        market_df=ds.market_df,
+        tariff_config=tariff,
+        ems_strategy=ems_strategy,
+        assumptions=assumptions,
+        extra_pv_kwp=extra_pv_kwp,
+        extra_pv_orientation=extra_pv_orientation,
+        ev_smart_charging=ev_smart_charging,
+        pv_arrays=pv_arrays or None,
+    )
+    ts_utc = pd.to_datetime(sim_df["timestamp"], utc=True)
+    out = pd.DataFrame(
+        {
+            "batt_charge_kw": sim_df["battery_charge_kw"].to_numpy(dtype=float),
+            "soc_pct": sim_df["battery_soc"].to_numpy(dtype=float) * 100.0,
+        },
+        index=ts_utc,
+    )
+    return out.resample("1h").mean()
+
+
+@st.cache_data(show_spinner=False, max_entries=24)
+def _cached_ha_battery_lp(
+    prices_key: tuple[float, ...],
+    capacity_kwh: float,
+    max_charge_kw: float,
+    max_discharge_kw: float,
+    one_way_eff: float,
+    charge_uplift: float,
+    discharge_fee: float,
+) -> EpexArbitrageLpResult:
+    return solve_epex_arbitrage_lp(
+        epex_eur_kwh=np.asarray(prices_key, dtype=float),
+        capacity_kwh=capacity_kwh,
+        max_charge_kw=max_charge_kw,
+        max_discharge_kw=max_discharge_kw,
+        one_way_eff=one_way_eff,
+        dt_hours=1.0,
+        charge_cost_uplift_eur_kwh=charge_uplift,
+        discharge_fee_eur_kwh=discharge_fee,
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cached_load_p1_hourly_csv(path_str: str) -> pd.DataFrame:
+    raw = pd.read_csv(path_str)
+    cols_lower = {c.lower().strip(): c for c in raw.columns}
+    ts_col = next((c for k, c in cols_lower.items() if "timestamp_utc" in k or k == "timestamp"), None)
+    imp_col = next((c for k, c in cols_lower.items() if "consumption" in k or "import" in k), None)
+    exp_col = next((c for k, c in cols_lower.items() if "production" in k or "export" in k), None)
+    if not (ts_col and imp_col and exp_col):
+        return pd.DataFrame(columns=["import_kwh", "export_kwh"])
+    ts_utc = pd.to_datetime(raw[ts_col], utc=True, errors="coerce")
+    df = pd.DataFrame(
+        {
+            "ts_utc": ts_utc,
+            "import_kwh": pd.to_numeric(raw[imp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
+            "export_kwh": pd.to_numeric(raw[exp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
+        }
+    ).dropna(subset=["ts_utc"])
+    df["ts_utc"] = df["ts_utc"].dt.floor("1h")
+    return df.groupby("ts_utc", as_index=True)[["import_kwh", "export_kwh"]].mean().sort_index()
+
+
+@st.cache_data(show_spinner="Counterfactual P1 batterij-algoritmes doorrekenen...", max_entries=24)
+def _cached_counterfactual_battery_suite(
+    g_without_key: tuple[float, ...],
+    epex_key: tuple[float, ...],
+    capacity_kwh: float,
+    max_charge_kw: float,
+    max_discharge_kw: float,
+    one_way_eff: float,
+    energy_tax_eur_kwh: float,
+    vat_rate: float,
+    purchase_markup_eur_kwh: float,
+    feed_in_fee_eur_kwh: float,
+    net_metering_enabled: bool,
+    vat_on_export: bool,
+    allow_grid_export_from_battery: bool,
+    tou_grid_key: Optional[tuple[float, ...]] = None,
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], EpexArbitrageLpResult, EpexArbitrageLpResult]:
+    g0 = np.asarray(g_without_key, dtype=float)
+    e = np.asarray(epex_key, dtype=float)
+    tou_arr = np.asarray(tou_grid_key, dtype=float) if tou_grid_key is not None else None
+    sc = simulate_self_consumption_on_profile(
+        g_without_kw=g0,
+        capacity_kwh=capacity_kwh,
+        max_charge_kw=max_charge_kw,
+        max_discharge_kw=max_discharge_kw,
+        one_way_eff=one_way_eff,
+    )
+    mpc = solve_rolling_mpc_bill_on_profile(
+        g_without_kw=g0,
+        epex_eur_kwh=e,
+        capacity_kwh=capacity_kwh,
+        max_charge_kw=max_charge_kw,
+        max_discharge_kw=max_discharge_kw,
+        one_way_eff=one_way_eff,
+        energy_tax_eur_kwh=energy_tax_eur_kwh,
+        vat_rate=vat_rate,
+        purchase_markup_eur_kwh=purchase_markup_eur_kwh,
+        feed_in_fee_eur_kwh=feed_in_fee_eur_kwh,
+        net_metering_enabled=net_metering_enabled,
+        vat_on_export=vat_on_export,
+        allow_grid_export_from_battery=allow_grid_export_from_battery,
+        import_tou_grid_eur_kwh=tou_arr,
+    )
+    lp = solve_bill_optimal_battery_lp(
+        g_without_kw=g0,
+        epex_eur_kwh=e,
+        capacity_kwh=capacity_kwh,
+        max_charge_kw=max_charge_kw,
+        max_discharge_kw=max_discharge_kw,
+        one_way_eff=one_way_eff,
+        energy_tax_eur_kwh=energy_tax_eur_kwh,
+        vat_rate=vat_rate,
+        purchase_markup_eur_kwh=purchase_markup_eur_kwh,
+        feed_in_fee_eur_kwh=feed_in_fee_eur_kwh,
+        net_metering_enabled=net_metering_enabled,
+        vat_on_export=vat_on_export,
+        allow_grid_export_from_battery=allow_grid_export_from_battery,
+        import_tou_grid_eur_kwh=tou_arr,
+    )
+    return sc, mpc, lp
 
 
 def _resolve_weather_and_market(
@@ -693,6 +1346,9 @@ def _serialize_existing(ex: ExistingHouseProfile) -> tuple:
         ex.ems_strategy,
         ex.hp_max_th_kw,
         ex.build_period,
+        ex.pv_arrays,
+        ex.battery_units,
+        ex.existing_insulation_items,
     )
 
 
@@ -708,6 +1364,9 @@ def _deserialize_existing(tok: tuple) -> ExistingHouseProfile:
         ems_strategy=tok[7],
         hp_max_th_kw=tok[8],
         build_period=tok[9] if len(tok) > 9 else None,
+        pv_arrays=tok[10] if len(tok) > 10 else (),
+        battery_units=tok[11] if len(tok) > 11 else (),
+        existing_insulation_items=tok[12] if len(tok) > 12 else (),
     )
 
 
@@ -832,7 +1491,7 @@ def _cached_contract_comparison(
         market_model_type=market_model_type,
     )
 
-    all_active = MEASURE_KEYS_TRIAS
+    all_active = get_active_measure_keys(ex, upgrade)
     cand_spec = build_step_spec(ex, upgrade, applied_keys=all_active, assumptions=sim_assump)
 
     is_hist = hist_period is not None
@@ -891,6 +1550,7 @@ def _cached_contract_comparison(
             extra_pv_kwp=cand_spec.extra_pv_kwp,
             extra_pv_orientation=cand_spec.extra_pv_orientation,
             ev_smart_charging=cand_spec.ev_smart_charging,
+            pv_arrays=(cand_spec.pv_arrays if cand_spec.pv_arrays else None),
         )
         calc = TariffCalculator(
             t_cfg,
@@ -900,6 +1560,7 @@ def _cached_contract_comparison(
             gas_energy_tax_eur_m3=sim_assump.gas_energy_tax_eur_m3,
             gas_supplier_markup_eur_m3=sim_assump.gas_supplier_markup_eur_m3,
             use_historical_2022_vat=(is_hist and hist_apply_rules),
+            tou_grid_tariff=sim_assump.tou_grid_tariff,
         )
         pub_kwh = _annual_public_ev_kwh(sim_df, sim_assump) if cand_spec.uses_public_ev else 0.0
         bill = calc.evaluate(
@@ -965,7 +1626,7 @@ def _cached_battery_sizing(
     cand_spec = build_step_spec(
         ex,
         upgrade,
-        applied_keys=tuple(k for k in MEASURE_KEYS_TRIAS if k != "battery"),
+        applied_keys=tuple(k for k in get_active_measure_keys(ex, upgrade) if measure_category(k) != "battery"),
         assumptions=sim_assump,
     )
     zero_batt_sim_cfg = cand_spec.sim_house_config.model_copy(update={"battery_kwh": 0.0, "battery_max_kw": 0.0})
@@ -979,13 +1640,33 @@ def _cached_battery_sizing(
         extra_pv_kwp=cand_spec.extra_pv_kwp,
         extra_pv_orientation=cand_spec.extra_pv_orientation,
         ev_smart_charging=cand_spec.ev_smart_charging,
+        pv_arrays=(cand_spec.pv_arrays if cand_spec.pv_arrays else None),
     )
-    return evaluate_battery_sizing_curve(
+    _base_b_kwh = effective_existing_battery_kwh(ex)
+    sc_res = evaluate_battery_sizing_curve(
         zero_battery_sim_df=zero_batt_df,
         tariff_config=tariff_cfg,
+        max_inverter_kw=15.0,
         assumptions=capex_assump,
-        base_battery_kwh=ex.battery_kwh,
+        base_battery_kwh=_base_b_kwh,
+        ems_strategy="self_consumption",
+        tou_grid_tariff=sim_assump.tou_grid_tariff,
     )
+    mpc_res = evaluate_battery_sizing_curve(
+        zero_battery_sim_df=zero_batt_df,
+        tariff_config=tariff_cfg,
+        max_inverter_kw=15.0,
+        assumptions=capex_assump,
+        base_battery_kwh=_base_b_kwh,
+        market_df=market,
+        ems_strategy="cost_optimal_mpc",
+        allow_grid_export=bool(sim_assump.battery_allow_grid_export),
+        purchase_markup_eur_kwh=float(sim_assump.purchase_markup_eur_kwh),
+        vat_on_export=bool(sim_assump.vat_on_export),
+        one_way_eff=float(sim_assump.battery_one_way_eff),
+        tou_grid_tariff=sim_assump.tou_grid_tariff,
+    )
+    return sc_res, mpc_res
 
 
 @st.cache_data(show_spinner=False, max_entries=32)
@@ -1019,6 +1700,7 @@ def _cached_pv_orientation_comparison(
         gas_price_eur_m3=gas_price_eur_m3,
         boiler_efficiency=sim_assump.boiler_efficiency,
         gas_fixed_charges_eur_year=sim_assump.gas_fixed_charges_eur_year,
+        tou_grid_tariff=sim_assump.tou_grid_tariff,
     )
 
     # Base without extra PV (keeping other chosen upgrades)
@@ -1026,11 +1708,12 @@ def _cached_pv_orientation_comparison(
         upgrade,
         extra_pv_kwp=0.0,
         extra_pv_orientation="south",
+        pv_upgrades=(),
     )
     spec_ref = build_step_spec(
         ex,
         up_no_pv,
-        applied_keys=tuple(k for k in MEASURE_KEYS_TRIAS if k != "pv"),
+        applied_keys=tuple(k for k in get_active_measure_keys(ex, up_no_pv) if measure_category(k) != "pv"),
         assumptions=sim_assump,
     )
     sim_ref = run_house_simulation(
@@ -1041,6 +1724,7 @@ def _cached_pv_orientation_comparison(
         ems_strategy=spec_ref.ems_strategy,
         assumptions=sim_assump,
         ev_smart_charging=spec_ref.ev_smart_charging,
+        pv_arrays=(spec_ref.pv_arrays if spec_ref.pv_arrays else None),
     )
     bill_ref = calc.evaluate(sim_ref, keep_gas_connection=sim_assump.keep_gas_connection)
 
@@ -1060,11 +1744,12 @@ def _cached_pv_orientation_comparison(
             upgrade,
             extra_pv_kwp=compare_extra_kwp,
             extra_pv_orientation=orient,  # type: ignore[arg-type]
+            pv_upgrades=(),
         )
         spec_o = build_step_spec(
             ex,
             up_o,
-            applied_keys=MEASURE_KEYS_TRIAS,
+            applied_keys=get_active_measure_keys(ex, up_o),
             assumptions=sim_assump,
         )
         sim_o = run_house_simulation(
@@ -1077,6 +1762,7 @@ def _cached_pv_orientation_comparison(
             extra_pv_kwp=spec_o.extra_pv_kwp,
             extra_pv_orientation=spec_o.extra_pv_orientation,
             ev_smart_charging=spec_o.ev_smart_charging,
+            pv_arrays=(spec_o.pv_arrays if spec_o.pv_arrays else None),
         )
         bill_o = calc.evaluate(sim_o, keep_gas_connection=sim_assump.keep_gas_connection)
         delta_pv = round(bill_o.total_pv_kwh - bill_ref.total_pv_kwh, 1)
@@ -1272,6 +1958,22 @@ with st.sidebar:
     capacity_tariff = st.slider(
         "kW-capaciteitstarief [€/kW_piek/mnd]", 0.0, 8.0, step=0.5, key="sb_capacity_tariff"
     )
+    tou_grid_enabled = st.checkbox(
+        "Tijdsafhankelijk nettarief (ACM 2028/2029+)",
+        key="sb_tou_grid_enabled",
+        help=(
+            "Vervangt het vaste netbeheertarief door een lager vast deel plus een tijdsafhankelijk "
+            "afnametarief (dal/normaal/spits, € 0 op teruglevering). Tarieven zijn aanpasbaar op Tab 8."
+        ),
+    )
+    if tou_grid_enabled:
+        _sb_tou_cfg = _read_tou_grid_tariff_config()
+        st.caption(
+            f"Vast € {_sb_tou_cfg.fixed_part_eur_year:.0f}/jr · "
+            f"Dal € {_sb_tou_cfg.offpeak_eur_kwh:.2f} / "
+            f"Normaal € {_sb_tou_cfg.normal_eur_kwh:.2f} / "
+            f"Spits € {_sb_tou_cfg.peak_eur_kwh:.2f} — aanpasbaar op Tab 8"
+        )
 
     st.divider()
     st.header("2. Marktscenario (NL–DE)")
@@ -1444,6 +2146,17 @@ with st.sidebar:
             f"Gasprijs **€ {gas_price_m3:.2f}/m³**."
         )
 
+    _sb_mk = float(st.session_state["assump_purchase_markup_eur_kwh"])
+    _sb_ff = float(st.session_state["assump_dyn_feed_in_fee_eur_kwh"])
+    _sb_ve = "21%" if bool(st.session_state["assump_vat_on_export"]) else "0%"
+    _sb_reg = get_nl_region(str(st.session_state.get("ex_nl_region", "midden")))
+    st.caption(
+        f":material/location_on: Regio: **{_sb_reg.label}** ({_sb_reg.knmi_ref}) · "
+        f":material/receipt_long: Inkoopopslag **€ {_sb_mk:.2f}/kWh** · "
+        f"Terugleverkosten **€ {_sb_ff:.2f}/kWh** · "
+        f"BTW op teruglevering: **{_sb_ve}** — aanpasbaar op Tab 1/8."
+    )
+
 
 # ---------------------------------------------------------------------------
 # Top Configuration Block: Existing Dwelling (EUR 0) vs. Potential Upgrades
@@ -1469,7 +2182,19 @@ def _filter_upgrade_package(
     configured: UpgradePackage,
     enabled_keys: set[str],
 ) -> UpgradePackage:
-    """Returns a copy of `configured` with measures outside `enabled_keys` switched off."""
+    """Returns a copy of `configured` with measures outside `enabled_keys` switched off (preserving indices)."""
+    filtered_ins = tuple(
+        item if f"insulation_item_{i}" in enabled_keys else replace(item, area_m2=0.0)
+        for i, item in enumerate(configured.insulation_upgrades)
+    )
+    filtered_pv = tuple(
+        item if f"pv_item_{i}" in enabled_keys else replace(item, kwp=0.0)
+        for i, item in enumerate(configured.pv_upgrades)
+    )
+    filtered_batt = tuple(
+        item if f"battery_item_{i}" in enabled_keys else replace(item, kwh=0.0)
+        for i, item in enumerate(configured.battery_upgrades)
+    )
     return replace(
         configured,
         add_insulation=(configured.add_insulation if "insulation" in enabled_keys else False),
@@ -1484,6 +2209,9 @@ def _filter_upgrade_package(
         extra_battery_kwh=(configured.extra_battery_kwh if "battery" in enabled_keys else 0.0),
         ev_upgrade=(configured.ev_upgrade if "ev_smart" in enabled_keys else "keep"),
         upgrade_ems_mpc=(configured.upgrade_ems_mpc if "ems_mpc" in enabled_keys else False),
+        insulation_upgrades=filtered_ins,
+        pv_upgrades=filtered_pv,
+        battery_upgrades=filtered_batt,
     )
 
 
@@ -1491,11 +2219,15 @@ def _measure_toggle_label(
     m_key: str,
     existing: ExistingHouseProfile,
     upgrade: UpgradePackage,
+    capex_assump: CapExAssumptions = CapExAssumptions(),
 ) -> str:
-    """Formats a concise toggle label for Tab 3 including key specification."""
+    """Formats a concise toggle label for Tab 3 including key specification and CapEx."""
     lbl = measure_label(m_key, existing, upgrade)
     if m_key == "heat_pump" and upgrade.target_hp_max_th_kw is not None and upgrade.target_hp_max_th_kw > 0.0:
-        return f"{lbl} ({upgrade.target_hp_max_th_kw:.1f} kW)"
+        lbl = f"{lbl} ({upgrade.target_hp_max_th_kw:.1f} kW)"
+    cap = measure_capex_eur(m_key, existing, upgrade, capex_assump)
+    if cap > 0.0:
+        return f"{lbl} · € {cap:,.0f}"
     return lbl
 
 
@@ -1509,6 +2241,7 @@ def _measure_toggle_label(
     tab_grid,
     tab_market_assumptions,
     tab_model_compare,
+    tab_ha_validation,
 ) = st.tabs(
     [
         ":material/home: 1. Huidige situatie",
@@ -1520,6 +2253,7 @@ def _measure_toggle_label(
         ":material/electrical_services: 7. Wijktrafo",
         ":material/tune: 8. Markt & Aannames",
         ":material/compare_arrows: 9. Marktmodel-vergelijking",
+        ":material/fact_check: 10. HA Validatie",
     ],
     on_change="rerun",
 )
@@ -1636,6 +2370,19 @@ with tab_existing:
     with ex_left:
         with st.container(border=True, height="stretch"):
             st.markdown("#### :material/house: Gebouwschil *(huidige woning — € 0 CapEx)*")
+            def _fmt_nl_region(rk: str) -> str:
+                r = get_nl_region(rk)
+                if r.ghi_factor == 1.0 and r.temp_offset_c == 0.0:
+                    return f"{r.label} — referentie ({r.knmi_ref})"
+                z_pct = (r.ghi_factor - 1.0) * 100.0
+                return f"{r.label} — zon {z_pct:+.0f}%, temp {r.temp_offset_c:+.1f} °C ({r.knmi_ref})"
+            st.selectbox(
+                "Regio (KNMI-zon & klimaat)",
+                options=list(NL_REGIONS.keys()),
+                key="ex_nl_region",
+                format_func=_fmt_nl_region,
+                help="Schaalt zowel zoninstraling (PV-opwek & zonnewinst) als buitentemperatuur (warmtevraag & WP-COP) op basis van KNMI-klimaatnormalen t.o.v. De Bilt (station 260).",
+            )
             st.caption("Kies één methode om de isolatiewaarde `R_th` van uw huidige woning te bepalen.")
             input_mode = st.segmented_control(
                 "Methode gebouwschil",
@@ -1748,6 +2495,71 @@ with tab_existing:
                 st.session_state["up_target_hp_kw"] = derived_hp_kw
                 st.session_state["_prev_derived_hp_kw"] = derived_hp_kw
 
+            _tver = int(st.session_state.get("_table_widget_version", 0))
+            with st.expander(
+                "Bestaande aanvullende isolatie (m², optioneel gefaseerd)",
+                expanded=bool(st.session_state.get("_src_ex_ins_table")),
+            ):
+                st.caption(
+                    "Optioneel: voeg reeds uitgevoerde isolatiefases in m² toe (wordt verrekend in de huidige schil met € 0 CapEx)."
+                )
+                _ex_ins_df = _table_to_df(
+                    st.session_state["_src_ex_ins_table"],
+                    {"name": "object", "type": "object", "area_m2": "float64", "year": "float64", "month": "float64"},
+                )
+                _ed_ex_ins = st.data_editor(
+                    _ex_ins_df,
+                    num_rows="dynamic",
+                    width="stretch",
+                    hide_index=True,
+                    key=f"ed_ex_ins_v{_tver}",
+                    alt="Tabel met bestaande aanvullende isolatiemaatregelen",
+                    column_config={
+                        "name": st.column_config.TextColumn("Naam", default="Bestaande isolatie"),
+                        "type": st.column_config.SelectboxColumn(
+                            "Type",
+                            options=list(_INS_LABEL_TO_KEY.keys()),
+                            default="HR++ glas",
+                            required=True,
+                        ),
+                        "area_m2": st.column_config.NumberColumn(
+                            "Oppervlakte (m²)", min_value=0.0, max_value=500.0, step=1.0, format="%.1f", default=0.0
+                        ),
+                        "year": st.column_config.NumberColumn(
+                            "Jaar", min_value=1950, max_value=2050, step=1, format="%d"
+                        ),
+                        "month": st.column_config.NumberColumn(
+                            "Maand",
+                            min_value=1,
+                            max_value=12,
+                            step=1,
+                            format="%d",
+                            help="Optionele startmaand (1–12, bijv. 7 = juli) voor historische validatie in Tab 10",
+                        ),
+                    },
+                )
+                _ex_ins_rows, ex_ins_specs = _df_to_ins_specs(_ed_ex_ins, include_price=False)
+                st.session_state["ex_ins_table"] = _ex_ins_rows
+                _active_ex_ins_areas: dict[str, float] = {}
+                for _it in ex_ins_specs:
+                    if _it.area_m2 > 1e-6:
+                        _active_ex_ins_areas[_it.measure_key] = _active_ex_ins_areas.get(_it.measure_key, 0.0) + _it.area_m2
+                if _active_ex_ins_areas:
+                    _ex_ins_bp = ex_build_period or infer_build_period_from_archetype(base_envelope.archetype_name)
+                    _ex_ins_eff = compute_granular_insulation_effect(
+                        r_th_old_k_kw=base_envelope.r_th_k_kw,
+                        supply_temp_old_c=base_envelope.supply_temp_c,
+                        build_period=_ex_ins_bp,
+                        measure_areas_m2=_active_ex_ins_areas,
+                    )
+                    st.caption(
+                        f"Totaal bestaand extra: **{sum(_active_ex_ins_areas.values()):.0f} m²** · "
+                        f"ΔUA **−{_ex_ins_eff.delta_ua_effective_w_k:.0f} W/K** · "
+                        f"effectieve `R_th = {_ex_ins_eff.r_th_new_k_kw:.2f} K/kW` (€ 0 CapEx)."
+                    )
+                else:
+                    st.caption("Nog geen aanvullende bestaande isolatierijen ingevuld.")
+
     with ex_right:
         with st.container(border=True, height="stretch"):
             st.markdown("#### :material/hvac: Bestaande installaties")
@@ -1804,20 +2616,85 @@ with tab_existing:
                 ),
             )
 
-            # Existing PV
-            pv_col1, pv_col2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
-            ex_pv_kwp = pv_col1.slider("Huidige PV [kWp]", 0.0, 12.0, step=0.5, key="ex_pv_kwp")
-            ex_pv_orient = pv_col2.segmented_control(
-                "Huidige PV-oriëntatie",
-                options=["south", "east_west", "east", "west"],
-                required=True,
-                disabled=(ex_pv_kwp <= 0.0),
-                key="ex_pv_orient",
-                format_func=lambda x: {"south": "Zuid", "east_west": "Oost-West", "east": "Oost", "west": "West"}[x],
+            # Existing PV (multi-array expandable table)
+            st.markdown("**Bestaande zonnepanelen (PV-velden)**")
+            _ex_pv_df = _table_to_df(
+                st.session_state["_src_ex_pv_table"],
+                {"name": "object", "kwp": "float64", "orientation": "object", "year": "float64"},
             )
+            _ed_ex_pv = st.data_editor(
+                _ex_pv_df,
+                num_rows="dynamic",
+                width="stretch",
+                hide_index=True,
+                key=f"ed_ex_pv_v{_tver}",
+                alt="Tabel met bestaande zonnepanelen (PV-velden)",
+                column_config={
+                    "name": st.column_config.TextColumn("Naam", default="Bestaand PV"),
+                    "kwp": st.column_config.NumberColumn(
+                        "Vermogen (kWp)", min_value=0.0, max_value=50.0, step=0.1, format="%.2f", default=0.0
+                    ),
+                    "orientation": st.column_config.SelectboxColumn(
+                        "Oriëntatie",
+                        options=list(_ORIENT_LABEL_TO_KEY.keys()),
+                        default="Zuid",
+                        required=True,
+                    ),
+                    "year": st.column_config.NumberColumn(
+                        "Jaar", min_value=1990, max_value=2050, step=1, format="%d"
+                    ),
+                },
+            )
+            _ex_pv_rows, ex_pv_specs = _df_to_pv_specs(_ed_ex_pv, include_capex=False)
+            st.session_state["ex_pv_table"] = _ex_pv_rows
+            _active_ex_pv = [a for a in ex_pv_specs if a.kwp > 1e-6]
+            ex_pv_kwp = round(sum(a.kwp for a in _active_ex_pv), 2)
+            ex_pv_orient = _active_ex_pv[0].orientation if _active_ex_pv else "south"
+            st.session_state["ex_pv_kwp"] = ex_pv_kwp
+            st.session_state["ex_pv_orient"] = ex_pv_orient
+            if _active_ex_pv:
+                _pv_parts = ", ".join(
+                    f"{a.kwp:.1f} kWp {_ORIENT_KEY_TO_LABEL.get(a.orientation, a.orientation)}" for a in _active_ex_pv
+                )
+                st.caption(f"Totaal bestaande PV: **{ex_pv_kwp:.2f} kWp** ({_pv_parts}).")
+            else:
+                st.caption("Geen bestaande zonnepanelen (klik op `+` om een PV-veld toe te voegen).")
 
-            # Existing battery
-            ex_batt_kwh = st.slider("Huidige thuisbatterij [kWh]", 0.0, 30.0, step=2.5, key="ex_batt_kwh")
+            # Existing Battery (multi-unit expandable table)
+            st.markdown("**Bestaande thuisbatterij(en)**")
+            _ex_batt_df = _table_to_df(
+                st.session_state["_src_ex_batt_table"],
+                {"name": "object", "kwh": "float64", "max_kw": "float64", "year": "float64"},
+            )
+            _ed_ex_batt = st.data_editor(
+                _ex_batt_df,
+                num_rows="dynamic",
+                width="stretch",
+                hide_index=True,
+                key=f"ed_ex_batt_v{_tver}",
+                alt="Tabel met bestaande thuisbatterijen",
+                column_config={
+                    "name": st.column_config.TextColumn("Naam", default="Bestaande batterij"),
+                    "kwh": st.column_config.NumberColumn(
+                        "Capaciteit (kWh)", min_value=0.0, max_value=100.0, step=0.5, format="%.1f", default=0.0
+                    ),
+                    "max_kw": st.column_config.NumberColumn(
+                        "Max vermogen (kW, 0=auto)", min_value=0.0, max_value=15.0, step=0.5, format="%.1f", default=0.0
+                    ),
+                    "year": st.column_config.NumberColumn(
+                        "Jaar", min_value=2010, max_value=2050, step=1, format="%d"
+                    ),
+                },
+            )
+            _ex_batt_rows, ex_batt_specs = _df_to_batt_specs(_ed_ex_batt, include_capex=False)
+            st.session_state["ex_batt_table"] = _ex_batt_rows
+            _active_ex_batt = [u for u in ex_batt_specs if u.kwh > 1e-6]
+            ex_batt_kwh = round(sum(u.kwh for u in _active_ex_batt), 2)
+            st.session_state["ex_batt_kwh"] = ex_batt_kwh
+            if _active_ex_batt:
+                st.caption(f"Totaal bestaande batterij: **{ex_batt_kwh:.1f} kWh** ({len(_active_ex_batt)} unit(s)).")
+            else:
+                st.caption("Geen bestaande thuisbatterij (klik op `+` om toe te voegen).")
 
             # Existing EV & EMS
             ev_col1, ev_col2 = st.columns([1.45, 1.0], vertical_alignment="bottom")
@@ -1911,6 +2788,9 @@ existing_profile = ExistingHouseProfile(
     ems_strategy=str(ex_ems_strategy or "rule_based"),  # type: ignore[arg-type]
     hp_max_th_kw=ex_hp_max_th_kw,
     build_period=ex_build_period,
+    pv_arrays=ex_pv_specs,
+    battery_units=ex_batt_specs,
+    existing_insulation_items=ex_ins_specs,
 )
 
 
@@ -1938,57 +2818,66 @@ with tab_upgrades:
                 )
                 up_ins_period_override = active_ins_build_period
 
-            ih1, ih2, ih3 = st.columns([1.8, 0.85, 0.85])
-            ih1.caption("Maatregel (U_oud → U_nieuw)")
-            ih2.caption("Oppervlak [m²]")
-            ih3.caption("Prijs [€/m²]")
-
-            _ins_ui_rows = (
-                ("insulation_glass", "up_ins_glass_m2", "up_ins_glass_eur_m2"),
-                ("insulation_cavity", "up_ins_cavity_m2", "up_ins_cavity_eur_m2"),
-                ("insulation_floor", "up_ins_floor_m2", "up_ins_floor_eur_m2"),
-                ("insulation_roof", "up_ins_roof_m2", "up_ins_roof_eur_m2"),
+            st.caption("Voeg één of meer fases of bouwdelen toe (klik `+` voor extra rijen, bijv. glas BG vs. verdieping).")
+            _up_ins_df = _table_to_df(
+                st.session_state["_src_up_ins_table"],
+                {
+                    "name": "object",
+                    "type": "object",
+                    "area_m2": "float64",
+                    "price_eur_m2": "float64",
+                    "year": "float64",
+                },
             )
-            _ins_areas_m2: dict[str, float] = {}
-            _ins_prices_eur_m2: dict[str, float] = {}
-            for _ikey, _m2_key, _eur_key in _ins_ui_rows:
-                _spec = INSULATION_MEASURES[_ikey]
-                _u_old = get_component_u_old(_ikey, active_ins_build_period)
-                st.session_state.setdefault(_m2_key, float(WIDGET_DEFAULTS[_m2_key]))
-                st.session_state.setdefault(_eur_key, float(WIDGET_DEFAULTS[_eur_key]))
-                ir1, ir2, ir3 = st.columns([1.8, 0.85, 0.85], vertical_alignment="center")
-                _extra_note = " · 0,7×" if _spec.temp_factor < 1.0 else ""
-                ir1.markdown(
-                    f"**{_spec.short_label}**  \n"
-                    f":gray[U: {_u_old:.2f} → {_spec.u_new_w_m2_k:.2f} W/m²K{_extra_note}]"
-                )
-                _ins_areas_m2[_ikey] = float(
-                    ir2.number_input(
-                        f"{_spec.label} oppervlak [m²]",
-                        min_value=0.0,
-                        max_value=500.0,
-                        step=5.0,
-                        key=_m2_key,
-                        label_visibility="collapsed",
-                    )
-                )
-                _ins_prices_eur_m2[_ikey] = float(
-                    ir3.number_input(
-                        f"{_spec.label} prijs [€/m²]",
-                        min_value=0.0,
-                        max_value=1000.0,
-                        step=5.0,
-                        key=_eur_key,
-                        label_visibility="collapsed",
-                    )
-                )
+            _ed_up_ins = st.data_editor(
+                _up_ins_df,
+                num_rows="dynamic",
+                width="stretch",
+                hide_index=True,
+                key=f"ed_up_ins_v{_tver}",
+                alt="Tabel met geplande isolatie-verbeteringen per fase of onderdeel",
+                column_config={
+                    "name": st.column_config.TextColumn("Naam", default="Isolatie-fase"),
+                    "type": st.column_config.SelectboxColumn(
+                        "Type",
+                        options=list(_INS_LABEL_TO_KEY.keys()),
+                        default="HR++ glas",
+                        required=True,
+                    ),
+                    "area_m2": st.column_config.NumberColumn(
+                        "Oppervlakte (m²)", min_value=0.0, max_value=500.0, step=1.0, format="%.1f", default=0.0
+                    ),
+                    "price_eur_m2": st.column_config.NumberColumn(
+                        "Prijs (€/m²)", min_value=0.0, max_value=1500.0, step=5.0, format="%.0f", default=180.0
+                    ),
+                    "year": st.column_config.NumberColumn(
+                        "Jaar", min_value=2025, max_value=2050, step=1, format="%d"
+                    ),
+                },
+            )
+            _up_ins_rows, up_ins_specs = _df_to_ins_specs(_ed_up_ins, include_price=True)
+            st.session_state["up_ins_table"] = _up_ins_rows
 
+            _ins_areas_m2: dict[str, float] = {k: 0.0 for k in INSULATION_MEASURES}
+            _ins_capex_total = 0.0
+            for _it in up_ins_specs:
+                if _it.area_m2 > 1e-6:
+                    _ins_areas_m2[_it.measure_key] += float(_it.area_m2)
+                    _p = (
+                        float(_it.price_eur_m2)
+                        if _it.price_eur_m2 is not None
+                        else float(INSULATION_MEASURES[_it.measure_key].default_price_eur_m2)
+                    )
+                    _ins_capex_total += float(_it.area_m2) * _p
+
+            _base_r_th_for_preview = build_step_spec(
+                existing_profile, UpgradePackage(), applied_keys=(), assumptions=sim_assumptions
+            ).house_config.r_th_k_kw
             ins_preview = compute_granular_insulation_effect(
-                r_th_old_k_kw=existing_profile.base_house_config.r_th_k_kw,
+                r_th_old_k_kw=_base_r_th_for_preview,
                 supply_temp_old_c=existing_profile.supply_temp_c,
                 build_period=active_ins_build_period,
                 measure_areas_m2=_ins_areas_m2,
-                measure_prices_eur_m2=_ins_prices_eur_m2,
             )
             has_granular_ins = ins_preview.total_area_m2 > 0.0
             if has_granular_ins:
@@ -1996,7 +2885,7 @@ with tab_upgrades:
                     f"ΔUA: **−{ins_preview.delta_ua_effective_w_k:.0f} W/K** "
                     f"(−{ins_preview.heat_loss_reduction_pct:.0f}% warmteverlies · "
                     f"`R_th`: `{ins_preview.r_th_old_k_kw:.2f}` → `{ins_preview.r_th_new_k_kw:.2f} K/kW`) · "
-                    f"**CapEx: € {ins_preview.total_capex_eur:,.0f}**",
+                    f"**CapEx: € {_ins_capex_total:,.0f}**",
                     title="Live schil-samenvatting",
                 )
             else:
@@ -2081,24 +2970,100 @@ with tab_upgrades:
             else:
                 keep_gas_conn = False
 
-            # Extra PV
-            upv1, upv2 = st.columns([1.2, 1.2], vertical_alignment="bottom")
-            up_extra_pv = upv1.slider(
-                "Extra zonnepanelen [+kWp]", 0.0, 12.0, step=0.5, key="up_extra_pv"
+            # Extra PV (multi-array expandable table)
+            st.markdown("**Extra zonnepanelen (PV-velden)**")
+            _up_pv_df = _table_to_df(
+                st.session_state["_src_up_pv_table"],
+                {
+                    "name": "object",
+                    "kwp": "float64",
+                    "orientation": "object",
+                    "capex_eur": "float64",
+                    "year": "float64",
+                },
             )
-            up_extra_pv_orient = upv2.segmented_control(
-                "Oriëntatie extra PV",
-                options=["south", "east_west", "east", "west"],
-                required=True,
-                disabled=(up_extra_pv <= 0.0),
-                key="up_extra_pv_orient",
-                format_func=lambda x: {"south": "Zuid", "east_west": "Oost-West", "east": "Oost", "west": "West"}[x],
+            _ed_up_pv = st.data_editor(
+                _up_pv_df,
+                num_rows="dynamic",
+                width="stretch",
+                hide_index=True,
+                key=f"ed_up_pv_v{_tver}",
+                alt="Tabel met geplande extra zonnepanelen (PV-velden)",
+                column_config={
+                    "name": st.column_config.TextColumn("Naam", default="Extra PV-veld"),
+                    "kwp": st.column_config.NumberColumn(
+                        "Vermogen (kWp)", min_value=0.0, max_value=50.0, step=0.1, format="%.2f", default=0.0
+                    ),
+                    "orientation": st.column_config.SelectboxColumn(
+                        "Oriëntatie",
+                        options=list(_ORIENT_LABEL_TO_KEY.keys()),
+                        default="Oost-West",
+                        required=True,
+                    ),
+                    "capex_eur": st.column_config.NumberColumn(
+                        "Investering (€, 0=auto)", min_value=0.0, max_value=100000.0, step=100.0, format="%.0f", default=0.0
+                    ),
+                    "year": st.column_config.NumberColumn(
+                        "Jaar", min_value=2025, max_value=2050, step=1, format="%d"
+                    ),
+                },
             )
+            _up_pv_rows, up_pv_specs = _df_to_pv_specs(_ed_up_pv, include_capex=True)
+            st.session_state["up_pv_table"] = _up_pv_rows
+            _active_up_pv = [a for a in up_pv_specs if a.kwp > 1e-6]
+            up_extra_pv = round(sum(a.kwp for a in _active_up_pv), 2)
+            up_extra_pv_orient = _active_up_pv[0].orientation if _active_up_pv else "south"
+            st.session_state["up_extra_pv"] = up_extra_pv
+            st.session_state["up_extra_pv_orient"] = up_extra_pv_orient
+            if _active_up_pv:
+                st.caption(f"Totaal extra PV: **+{up_extra_pv:.2f} kWp** ({len(_active_up_pv)} veld(en)).")
+            else:
+                st.caption("Geen extra zonnepanelen (klik op `+` om een PV-veld toe te voegen).")
 
-            # Extra Battery
-            up_extra_batt = st.slider(
-                "Extra thuisbatterij [+kWh]", 0.0, 30.0, step=2.5, key="up_extra_batt"
+            # Extra Battery (multi-unit expandable table)
+            st.markdown("**Extra thuisbatterij(en)**")
+            _up_batt_df = _table_to_df(
+                st.session_state["_src_up_batt_table"],
+                {
+                    "name": "object",
+                    "kwh": "float64",
+                    "max_kw": "float64",
+                    "capex_eur": "float64",
+                    "year": "float64",
+                },
             )
+            _ed_up_batt = st.data_editor(
+                _up_batt_df,
+                num_rows="dynamic",
+                width="stretch",
+                hide_index=True,
+                key=f"ed_up_batt_v{_tver}",
+                alt="Tabel met geplande extra thuisbatterijen",
+                column_config={
+                    "name": st.column_config.TextColumn("Naam", default="Thuisbatterij"),
+                    "kwh": st.column_config.NumberColumn(
+                        "Capaciteit (kWh)", min_value=0.0, max_value=100.0, step=0.5, format="%.1f", default=0.0
+                    ),
+                    "max_kw": st.column_config.NumberColumn(
+                        "Max vermogen (kW, 0=auto)", min_value=0.0, max_value=15.0, step=0.5, format="%.1f", default=0.0
+                    ),
+                    "capex_eur": st.column_config.NumberColumn(
+                        "Investering (€, 0=auto)", min_value=0.0, max_value=100000.0, step=100.0, format="%.0f", default=0.0
+                    ),
+                    "year": st.column_config.NumberColumn(
+                        "Jaar", min_value=2025, max_value=2050, step=1, format="%d"
+                    ),
+                },
+            )
+            _up_batt_rows, up_batt_specs = _df_to_batt_specs(_ed_up_batt, include_capex=True)
+            st.session_state["up_batt_table"] = _up_batt_rows
+            _active_up_batt = [u for u in up_batt_specs if u.kwh > 1e-6]
+            up_extra_batt = round(sum(u.kwh for u in _active_up_batt), 2)
+            st.session_state["up_extra_batt"] = up_extra_batt
+            if _active_up_batt:
+                st.caption(f"Totaal extra batterij: **+{up_extra_batt:.1f} kWh** ({len(_active_up_batt)} unit(s)).")
+            else:
+                st.caption("Geen extra thuisbatterij (klik op `+` om toe te voegen).")
 
             # EV / Smart Charging upgrade (filtered dynamically by existing_profile.ev_mode)
             if existing_profile.ev_mode == "none":
@@ -2155,6 +3120,17 @@ with tab_upgrades:
                 up_ems_mpc = False
                 uev2.caption(":material/check_circle: Slim EMS (MPC) al actief.")
 
+            st.session_state.setdefault("battery_allow_grid_export", False)
+            st.checkbox(
+                "Net-handel (batterij-export op dure piekuren) toestaan bij Slim EMS / MPC",
+                key="battery_allow_grid_export",
+                help=(
+                    "Slim EMS (MPC) optimaliseert met een rollende 36-uurs LP op day-ahead stroomprijzen. "
+                    "Standaard ontlaadt de batterij alleen achter de meter voor eigen verbruik; vink dit aan om "
+                    "tijdens dure piekuren ook terug te leveren aan het net."
+                ),
+            )
+
     # CapEx & Financial Parameters + MCA Weights (moved from old Tab 6 & Tab 1 to Tab 2)
     with st.expander("Investeringsprijzen & financiële parameters (CapEx & MCA)", expanded=False):
         c1, c2, c3, c4 = st.columns(4)
@@ -2195,21 +3171,16 @@ configured_upgrade_package = UpgradePackage(
     add_insulation=False,
     hp_upgrade=str(up_hp_upgrade or "keep"),  # type: ignore[arg-type]
     target_supply_temp_c=float(target_supply_temp) if target_supply_temp is not None else None,
-    extra_pv_kwp=float(up_extra_pv),
+    extra_pv_kwp=0.0,
     extra_pv_orientation=str(up_extra_pv_orient or "south"),  # type: ignore[arg-type]
-    extra_battery_kwh=float(up_extra_batt),
+    extra_battery_kwh=0.0,
     ev_upgrade=str(up_ev_upgrade or "keep"),  # type: ignore[arg-type]
     upgrade_ems_mpc=bool(up_ems_mpc),
     target_hp_max_th_kw=float(target_hp_max_th_kw) if target_hp_max_th_kw is not None else None,
-    insulation_glass_m2=float(_ins_areas_m2["insulation_glass"]),
-    insulation_glass_eur_m2=float(_ins_prices_eur_m2["insulation_glass"]),
-    insulation_cavity_m2=float(_ins_areas_m2["insulation_cavity"]),
-    insulation_cavity_eur_m2=float(_ins_prices_eur_m2["insulation_cavity"]),
-    insulation_floor_m2=float(_ins_areas_m2["insulation_floor"]),
-    insulation_floor_eur_m2=float(_ins_prices_eur_m2["insulation_floor"]),
-    insulation_roof_m2=float(_ins_areas_m2["insulation_roof"]),
-    insulation_roof_eur_m2=float(_ins_prices_eur_m2["insulation_roof"]),
     insulation_build_period_override=up_ins_period_override,
+    insulation_upgrades=up_ins_specs,
+    pv_upgrades=up_pv_specs,
+    battery_upgrades=up_batt_specs,
 )
 
 # Refresh CapEx & SimulationAssumptions with any live updates from Tab 1 & Tab 2
@@ -2248,6 +3219,11 @@ sim_assumptions = replace(
     legionella_temp_c=float(st.session_state["legionella_temp_c"]),
     legionella_cycles_per_week=int(st.session_state["legionella_cycles_per_week"]),
     keep_gas_connection=bool(keep_gas_conn),
+    battery_allow_grid_export=bool(st.session_state.get("battery_allow_grid_export", False)),
+    purchase_markup_eur_kwh=float(st.session_state.get("assump_purchase_markup_eur_kwh", 0.02)),
+    vat_on_export=bool(st.session_state.get("assump_vat_on_export", True)),
+    tou_grid_tariff=_read_tou_grid_tariff_config(),
+    nl_region=str(st.session_state.get("ex_nl_region", "midden")),
 )
 
 
@@ -2274,7 +3250,7 @@ with tab_overview:
                     t_state_key = f"ov_toggle_{m_key}"
                     st.session_state.setdefault(t_state_key, True)
                     is_on = col.toggle(
-                        _measure_toggle_label(m_key, existing_profile, configured_upgrade_package),
+                        _measure_toggle_label(m_key, existing_profile, configured_upgrade_package, capex_assumptions),
                         key=t_state_key,
                     )
                     if is_on:
@@ -2358,6 +3334,7 @@ tariff_calc = TariffCalculator(
     gas_energy_tax_eur_m3=sim_assumptions.gas_energy_tax_eur_m3,
     gas_supplier_markup_eur_m3=sim_assumptions.gas_supplier_markup_eur_m3,
     use_historical_2022_vat=(active_hist_dataset is not None and hist_apply_rules),
+    tou_grid_tariff=sim_assumptions.tou_grid_tariff,
 )
 
 # Waterfall ordering controls live in Tab 3, so we read current session state to compute attribution cleanly
@@ -3688,8 +4665,8 @@ if tab_sizing.open:
                 else "van 0 t/m 30 kWh"
             )
             st.markdown(f"#### Incrementele thuisbatterij-knikpuntcurve *({base_b_txt})*")
-            with st.spinner("Batterij-knikpuntcurve berekenen..."):
-                sizing_res = _cached_battery_sizing(
+            with st.spinner("Batterij-knikpuntcurves berekenen (Puur Zelfverbruik & Slim EMS / 36u MPC LP)..."):
+                sc_sizing_res, mpc_sizing_res = _cached_battery_sizing(
                     existing_tok,
                     active_upgrade_package,
                     scenario_json,
@@ -3702,28 +4679,45 @@ if tab_sizing.open:
                     hist_period=active_hist_period,
                     market_model_type=active_market_model_type,
                 )
-            sizing_df = sizing_res.to_dataframe()
-            sizing_df["total_battery_kwh"] = existing_profile.battery_kwh + sizing_df["battery_kwh"]
+            _ex_batt_total_kwh = effective_existing_battery_kwh(existing_profile)
+            _up_batt_total_kwh = effective_upgrade_battery_kwh(active_upgrade_package)
+            _mpc_mode_lbl = "incl. net-handel" if sim_assumptions.battery_allow_grid_export else "achter de meter"
+            _use_mpc_primary = candidate_ems == "cost_optimal_mpc"
+            sizing_res = mpc_sizing_res if _use_mpc_primary else sc_sizing_res
+            _primary_tag = f"Slim EMS / MPC ({_mpc_mode_lbl})" if _use_mpc_primary else "Puur Zelfverbruik"
+
+            sc_df = sc_sizing_res.to_dataframe()
+            mpc_df = mpc_sizing_res.to_dataframe()
+            sc_df["total_battery_kwh"] = _ex_batt_total_kwh + sc_df["battery_kwh"]
+            mpc_df["total_battery_kwh"] = _ex_batt_total_kwh + mpc_df["battery_kwh"]
+
+            st.caption(
+                f":material/analytics: **Actieve sturing**: **{_primary_tag}** · "
+                f"Slim EMS / MPC (36u LP, {_mpc_mode_lbl}): knikpunt **+{mpc_sizing_res.knee_point_battery_kwh:.1f} kWh**, "
+                f"max NPV **€ {mpc_sizing_res.max_npv_eur:+,.0f}** (bij +{mpc_sizing_res.optimal_npv_battery_kwh:.1f} kWh) · "
+                f"Puur Zelfverbruik: knikpunt **+{sc_sizing_res.knee_point_battery_kwh:.1f} kWh**, "
+                f"max NPV **€ {sc_sizing_res.max_npv_eur:+,.0f}** (bij +{sc_sizing_res.optimal_npv_battery_kwh:.1f} kWh)."
+            )
 
             bs1, bs2, bs3 = st.columns(3)
             bs1.metric(
-                "Economisch knikpunt (extra)",
+                f"Economisch knikpunt ({_primary_tag})",
                 f"+{sizing_res.knee_point_battery_kwh:.1f} kWh",
-                delta=f"Totaal {existing_profile.battery_kwh + sizing_res.knee_point_battery_kwh:.1f} kWh",
+                delta=f"Totaal {_ex_batt_total_kwh + sizing_res.knee_point_battery_kwh:.1f} kWh · Zelfv. +{sc_sizing_res.knee_point_battery_kwh:.1f} kWh",
                 delta_color="off",
                 border=True,
                 height="stretch",
             )
             bs2.metric(
-                "Max. NPV batterijgrootte (extra)",
+                f"Max. NPV batterijgrootte ({_primary_tag})",
                 f"+{sizing_res.optimal_npv_battery_kwh:.1f} kWh",
-                delta=f"Max NPV € {sizing_res.max_npv_eur:+,.0f}",
+                delta=f"Max NPV € {sizing_res.max_npv_eur:+,.0f} (Zelfv. € {sc_sizing_res.max_npv_eur:+,.0f})",
                 border=True,
                 height="stretch",
             )
             bs3.metric(
                 "Uw gekozen uitbreiding",
-                f"+{active_upgrade_package.extra_battery_kwh:.1f} kWh",
+                f"+{_up_batt_total_kwh:.1f} kWh",
                 delta=f"Totaal {candidate_cfg.battery_kwh:.1f} kWh",
                 delta_color="off",
                 border=True,
@@ -3733,23 +4727,45 @@ if tab_sizing.open:
             fig_batt = make_subplots(specs=[[{"secondary_y": True}]])
             fig_batt.add_trace(
                 go.Scatter(
-                    x=sizing_df["battery_kwh"],
-                    y=sizing_df["annual_savings_eur"],
+                    x=mpc_df["battery_kwh"],
+                    y=mpc_df["annual_savings_eur"],
                     mode="lines+markers",
-                    name="Extra jaarbesparing [€/jr]",
-                    line=dict(color="#1f77b4", width=3),
-                    customdata=sizing_df["total_battery_kwh"],
-                    hovertemplate="+%{x:.1f} kWh (totaal %{customdata:.1f} kWh)<br>Besparing: € %{y:,.0f}/jr<extra></extra>",
+                    name=f"Slim EMS / MPC ({_mpc_mode_lbl}) — Besparing [€/jr]",
+                    line=dict(color="#2563eb", width=3),
+                    customdata=mpc_df["total_battery_kwh"],
+                    hovertemplate="+%{x:.1f} kWh (totaal %{customdata:.1f} kWh)<br>MPC besparing: € %{y:,.0f}/jr<extra></extra>",
                 ),
                 secondary_y=False,
             )
             fig_batt.add_trace(
                 go.Scatter(
-                    x=sizing_df["battery_kwh"],
-                    y=sizing_df["npv_eur"],
+                    x=sc_df["battery_kwh"],
+                    y=sc_df["annual_savings_eur"],
                     mode="lines+markers",
-                    name=f"Netto Contante Waarde ({capex_assumptions.lifetime_years} jr) [€]",
-                    line=dict(color="#ff7f0e", width=2.5, dash="dash"),
+                    name="Puur Zelfverbruik — Besparing [€/jr]",
+                    line=dict(color="#93c5fd", width=2.2, dash="dash"),
+                    customdata=sc_df["total_battery_kwh"],
+                    hovertemplate="+%{x:.1f} kWh (totaal %{customdata:.1f} kWh)<br>Zelfv. besparing: € %{y:,.0f}/jr<extra></extra>",
+                ),
+                secondary_y=False,
+            )
+            fig_batt.add_trace(
+                go.Scatter(
+                    x=mpc_df["battery_kwh"],
+                    y=mpc_df["npv_eur"],
+                    mode="lines+markers",
+                    name=f"Slim EMS / MPC — NPV ({capex_assumptions.lifetime_years} jr) [€]",
+                    line=dict(color="#f59e0b", width=2.5),
+                ),
+                secondary_y=True,
+            )
+            fig_batt.add_trace(
+                go.Scatter(
+                    x=sc_df["battery_kwh"],
+                    y=sc_df["npv_eur"],
+                    mode="lines+markers",
+                    name=f"Puur Zelfverbruik — NPV ({capex_assumptions.lifetime_years} jr) [€]",
+                    line=dict(color="#fcd34d", width=2.0, dash="dash"),
                 ),
                 secondary_y=True,
             )
@@ -3766,25 +4782,53 @@ if tab_sizing.open:
                 annotation_text=f"Max NPV: +{sizing_res.optimal_npv_battery_kwh:.1f} kWh",
                 annotation_position="bottom right",
             )
-            if active_upgrade_package.extra_battery_kwh > 0.0:
+            if _up_batt_total_kwh > 0.0:
                 fig_batt.add_vline(
-                    x=active_upgrade_package.extra_battery_kwh,
+                    x=_up_batt_total_kwh,
                     line_dash="solid",
                     line_color="#1f77b4",
-                    annotation_text=f"Keuze: +{active_upgrade_package.extra_battery_kwh:.1f} kWh",
+                    annotation_text=f"Keuze: +{_up_batt_total_kwh:.1f} kWh",
                     annotation_position="top left",
                 )
             fig_batt.update_layout(
                 xaxis_title="Extra thuisbatterij-capaciteit [+kWh]",
-                legend=dict(orientation="h", y=-0.22),
-                height=390,
+                legend=dict(orientation="h", y=-0.26),
+                height=420,
+                hovermode="x unified",
             )
             fig_batt.update_yaxes(title_text="Extra jaarbesparing [€/jaar]", secondary_y=False)
             fig_batt.update_yaxes(title_text="NPV [€]", secondary_y=True)
-            st.plotly_chart(fig_batt, width="stretch", alt="Incrementele batterij-knikpuntcurve voor besparing en NPV")
+            st.plotly_chart(
+                fig_batt,
+                width="stretch",
+                alt="Incrementele batterij-knikpuntcurve voor Slim EMS MPC versus Puur Zelfverbruik (jaarbesparing en NPV)",
+            )
+
+            _comp_sizing_rows = []
+            for _sc_pt, _mpc_pt in zip(sc_sizing_res.points, mpc_sizing_res.points):
+                _comp_sizing_rows.append(
+                    {
+                        "Extra (+kWh)": _mpc_pt.battery_kwh,
+                        "Totaal (kWh)": round(_ex_batt_total_kwh + _mpc_pt.battery_kwh, 1),
+                        "CapEx (€)": round(_mpc_pt.incremental_capex_eur, 0),
+                        "Zelfv. besparing (€/jr)": round(_sc_pt.annual_savings_eur, 1),
+                        "Zelfv. NPV (€)": round(_sc_pt.npv_eur, 0),
+                        "MPC besparing (€/jr)": round(_mpc_pt.annual_savings_eur, 1),
+                        "MPC NPV (€)": round(_mpc_pt.npv_eur, 0),
+                        "MPC terugverd. (jr)": _mpc_pt.simple_payback_years,
+                        "Meerwaarde MPC (€/jr)": round(_mpc_pt.annual_savings_eur - _sc_pt.annual_savings_eur, 1),
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(_comp_sizing_rows),
+                width="stretch",
+                hide_index=True,
+                alt="Vergelijkingstabel van thuisbatterij-dimensionering (0 tot 30 kWh) voor Puur Zelfverbruik versus Slim EMS MPC",
+            )
 
         with st.container(border=True):
-            compare_kwp = active_upgrade_package.extra_pv_kwp if active_upgrade_package.extra_pv_kwp > 0.0 else 4.0
+            _up_pv_total_kwp = effective_upgrade_pv_kwp(active_upgrade_package)
+            compare_kwp = _up_pv_total_kwp if _up_pv_total_kwp > 0.0 else 4.0
             st.markdown(f"#### Directe PV-oriëntatievergelijking: +{compare_kwp:.1f} kWp Zuid vs. Oost-West vs. Oost vs. West")
             with st.spinner("Alle 4 PV-oriëntaties (Zuid, Oost-West, Oost, West) doorrekenen..."):
                 pv_comp = _cached_pv_orientation_comparison(
@@ -4205,6 +5249,35 @@ with tab_market_assumptions:
             key="public_ev_cpo_uplift_eur_kwh",
             help="Exploitatie-, net- en marge-opslag van de laadpaalexploitant (CPO) excl. btw (2025 NL ANWB-gemiddelde ≈ € 0,17 excl. btw → ~€ 0,48/kWh all-in).",
         )
+
+        st.markdown("##### :material/electric_meter: Dynamisch contract-aannames (HA-validatie & batterij-arbitrage)")
+        td1, td2, td3 = st.columns([1.2, 1.2, 1.4], vertical_alignment="bottom")
+        td1.number_input(
+            "Inkoopopslag dynamisch (€/kWh excl. BTW)",
+            min_value=0.0,
+            max_value=0.15,
+            step=0.005,
+            format="%.3f",
+            key="assump_purchase_markup_eur_kwh",
+        )
+        td2.number_input(
+            "Terugleverkosten dynamisch (€/kWh)",
+            min_value=0.0,
+            max_value=0.15,
+            step=0.005,
+            format="%.3f",
+            key="assump_dyn_feed_in_fee_eur_kwh",
+        )
+        td3.checkbox(
+            "21% BTW op dynamische terugleververgoeding",
+            key="assump_vat_on_export",
+            help="Bij de meeste Nederlandse dynamische leveranciers (o.a. Tibber, ANWB, Zonneplan) wordt 21% BTW vergoed over teruggeleverde stroom.",
+        )
+        _grid_trade_lbl = "Ingeschakeld (export op dure piekuren toegestaan)" if sim_assumptions.battery_allow_grid_export else "Uitgeschakeld (alleen achter de meter)"
+        st.caption(
+            f":material/battery_charging_full: **Slim EMS / MPC batterij-optimalisatie**: 36-uurs rollende LP (HiGHS) · "
+            f"Net-handel: **{_grid_trade_lbl}** *(aanpasbaar op Tab 2)*."
+        )
         pub_ev_all_in = estimate_public_ev_price_eur_kwh(
             mean_epex_mwh,
             tariff_config,
@@ -4216,6 +5289,52 @@ with tab_market_assumptions:
             f"Gasvastrecht: **€ {st.session_state['gas_fixed_charges_eur_year']:,.0f}/jr** · "
             f"Openbaar EV-laadtarief: **€ {pub_ev_all_in:.2f}/kWh incl. btw** · "
             f"Marktconform vast kaal: **€ {fair_fixed_bare:.3f}/kWh**."
+        )
+
+    with st.container(border=True):
+        st.markdown("#### :material/schedule: Tijdsafhankelijk nettarief (ACM / Netbeheer Nederland 2028/2029+)")
+        st.caption(
+            "In- of uitschakelen via de checkbox in de sidebar (**Tijdsafhankelijk nettarief (ACM 2028/2029+)**). "
+            "Wanneer actief vervangt het vaste deel de reguliere netbeheerkosten (€/jaar) en geldt het variabele "
+            "tarief uitsluitend op **netafname (import)** (€ 0/kWh op teruglevering)."
+        )
+        tg1, tg2, tg3, tg4 = st.columns(4)
+        tg1.number_input(
+            "Vast deel (€/jaar)",
+            min_value=0.0,
+            max_value=600.0,
+            step=10.0,
+            format="%.1f",
+            key="assump_tou_grid_fixed_eur_yr",
+        )
+        tg2.number_input(
+            "Daluren 22:00–07:00 & 11:00–15:00 (€/kWh incl. BTW)",
+            min_value=0.0,
+            max_value=0.50,
+            step=0.01,
+            format="%.2f",
+            key="assump_tou_grid_offpeak",
+        )
+        tg3.number_input(
+            "Normaaluren 07:00–11:00 & 15:00–16:00 (€/kWh incl. BTW)",
+            min_value=0.0,
+            max_value=0.50,
+            step=0.01,
+            format="%.2f",
+            key="assump_tou_grid_normal",
+        )
+        tg4.number_input(
+            "Spitsuren 16:00–22:00 (€/kWh incl. BTW)",
+            min_value=0.0,
+            max_value=0.80,
+            step=0.01,
+            format="%.2f",
+            key="assump_tou_grid_peak",
+        )
+        st.checkbox(
+            "Weekend = volledig daltarief",
+            key="assump_tou_grid_weekend_offpeak",
+            help="Wanneer aangevinkt geldt op zaterdag en zondag 24 uur per dag het daltarief.",
         )
 
     with st.container(border=True):
@@ -4741,344 +5860,2209 @@ if tab_model_compare.open:
             alt="Scatterplot van EPEX-prijs tegen Nederlandse restvraag voor Echte EPEX, S-curve en Merit-Order Stack",
         )
 
-        # ---- 6. Validatie op eigen Home Assistant-data (verbruik & teruglevering) ----
+        # ---- 6. Verwijzing naar Tab 10 (HA Validatie) ----
         st.divider()
-        st.markdown("#### 6. Validatie op eigen Home Assistant-verbruiksdata (Echte EPEX vs. S-curve vs. Merit-Order)")
-        _default_ha_path = Path(_REPO_ROOT) / "data" / "ha" / "private" / "ha_compare_statistics_hourly_2entities.csv"
-
-        _ha_src_col1, _ha_src_col2 = st.columns([2, 1])
-        _ha_upload = _ha_src_col2.file_uploader(
-            "Of upload eigen HA/Tibber CSV",
-            type=["csv"],
-            key="mc_ha_upload",
-            help="Verwacht kolommen met UTC-timestamp, afname (kWh) en teruglevering (kWh).",
+        st.info(
+            "De validatie op eigen Home Assistant-data (warmtepomp, zonnepanelen en netverbruik/jaarrekening "
+            "t.o.v. Echte EPEX, S-curve en Merit-Order) is verplaatst naar tab **10. HA Validatie**.",
+            icon=":material/fact_check:",
         )
 
-        _ha_raw_df: Optional[pd.DataFrame] = None
-        if _ha_upload is not None:
-            try:
-                _ha_raw_df = pd.read_csv(_ha_upload)
-                _ha_src_col1.caption(f":material/upload_file: Geüploade HA-data: **{_ha_upload.name}** ({len(_ha_raw_df):,} rijen)")
-            except Exception as _exc:
-                _ha_src_col1.error(f"Kon CSV niet inlezen: {_exc}")
-        elif _default_ha_path.is_file():
-            try:
-                _ha_raw_df = pd.read_csv(_default_ha_path)
-                _ha_src_col1.caption(
-                    f":material/home_iot_device: Lokale HA-data geladen: `{_default_ha_path.name}` ({len(_ha_raw_df):,} uren)"
-                )
-            except Exception as _exc:
-                _ha_src_col1.error(f"Kon lokale HA-CSV niet inlezen: {_exc}")
-        else:
-            _ha_src_col1.info(
-                "Upload een Home Assistant / Tibber uurlijkse CSV (of plaats deze lokaal in "
-                "`data/ha/private/ha_compare_statistics_hourly_2entities.csv`) om je werkelijke kosten "
-                "te vergelijken tussen Echte EPEX, S-curve en Merit-Order Stack."
-            )
 
-        if _ha_raw_df is not None and not _ha_raw_df.empty:
-            # Detect timestamp, import and export columns flexibly
-            _cols_lower = {c.lower(): c for c in _ha_raw_df.columns}
-            _ts_col = next((c for k, c in _cols_lower.items() if "timestamp_utc" in k or k == "timestamp"), None)
-            _imp_col = next((c for k, c in _cols_lower.items() if "consumption" in k or "import" in k), None)
-            _exp_col = next((c for k, c in _cols_lower.items() if "production" in k or "export" in k), None)
+# ===========================================================================
+# TAB 10: Home Assistant & InfluxDB Validatie (lazy-loaded only when open)
+# ===========================================================================
+if tab_ha_validation.open:
+    with tab_ha_validation:
+        st.subheader("Home Assistant & InfluxDB validatie")
+        st.caption(
+            "Vergelijk echte uurlijkse metingen uit Home Assistant / InfluxDB rechtstreeks met het digitale "
+            "tweelingmodel: warmtepompverbruik, zonnepanelen-opwek en netverbruik/jaarrekening."
+        )
 
-            if not (_ts_col and _imp_col and _exp_col):
-                st.warning(
-                    "Kon de kolommen voor timestamp, verbruik (`consumption`/`import`) en teruglevering "
-                    "(`production`/`export`) niet automatisch herkennen in de CSV."
-                )
-            else:
-                _ha_df = pd.DataFrame(
-                    {
-                        "ts_utc": pd.to_datetime(_ha_raw_df[_ts_col], utc=True, errors="coerce"),
-                        "imp_kwh": pd.to_numeric(_ha_raw_df[_imp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
-                        "exp_kwh": pd.to_numeric(_ha_raw_df[_exp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
-                    }
-                ).dropna(subset=["ts_utc"]).set_index("ts_utc").sort_index()
+        _ha_avail_hist_map = {
+            str(e["period"]): str(e.get("label", e["period"]))
+            for e in list_available_historical_periods()
+        }
+        _ha_std_periods = [
+            p for p in ("2020", "2021", "2022", "2023", "2024", "2025", "2026_ytd")
+            if p in _ha_avail_hist_map
+        ]
+        _ha_default_period_idx = _ha_std_periods.index("2025") if "2025" in _ha_std_periods else max(len(_ha_std_periods) - 1, 0)
 
-                _ha_years_present = sorted({int(y) for y in _ha_df.index.tz_convert("Europe/Amsterdam").year.unique()})
-                _avail_hist_map = {str(e["period"]): str(e.get("label", e["period"])) for e in list_available_historical_periods()}
-                _matching_periods: list[str] = []
-                for _yr in _ha_years_present:
-                    if str(_yr) in _avail_hist_map:
-                        _matching_periods.append(str(_yr))
-                    elif f"{_yr}_ytd" in _avail_hist_map:
-                        _matching_periods.append(f"{_yr}_ytd")
+        def _ha_safe_corr(a: np.ndarray, b: np.ndarray) -> float:
+            if len(a) < 2 or float(np.std(a)) < 1e-9 or float(np.std(b)) < 1e-9:
+                return float("nan")
+            return float(np.corrcoef(a, b)[0, 1])
 
-                _ha_period_options: list[str] = []
-                if len(_matching_periods) > 1:
-                    _ha_period_options.append("all_matched")
-                _ha_period_options.extend(_matching_periods)
-                if "ttm" in _avail_hist_map:
-                    _ha_period_options.append("ttm")
-
-                if not _ha_period_options:
-                    st.warning("Geen overlappende historische Parquet-datasets gevonden voor deze HA-periode.")
+        def _ha_build_comparison_chart(
+            df_loc: pd.DataFrame,
+            agg_mode: str,
+            show_diff: bool,
+            ha_label: str,
+            model_label: str,
+            ha_color: str,
+            model_color: str,
+        ) -> go.Figure:
+            fig = go.Figure()
+            if agg_mode == "Per maand":
+                g = df_loc.groupby(df_loc.index.strftime("%Y-%m"))[["ha_kw", "model_kw"]].sum()
+                x_vals = [str(p) for p in g.index]
+                y_ha = g["ha_kw"].to_numpy(dtype=float)
+                y_mod = g["model_kw"].to_numpy(dtype=float)
+                if show_diff:
+                    fig.add_trace(
+                        go.Bar(x=x_vals, y=np.round(y_mod - y_ha, 2), name="Model − HA [kWh]", marker_color=model_color)
+                    )
+                    fig.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+                    y_title = "Verschil Model − HA [kWh]"
                 else:
-                    def _fmt_ha_period(p_key: str) -> str:
-                        if p_key == "all_matched":
-                            return "Alle overlappende jaren (" + " + ".join(_matching_periods) + ")"
-                        return _avail_hist_map.get(p_key, p_key)
+                    fig.add_trace(go.Bar(x=x_vals, y=np.round(y_ha, 2), name=f"{ha_label} [kWh]", marker_color=ha_color))
+                    fig.add_trace(go.Bar(x=x_vals, y=np.round(y_mod, 2), name=f"{model_label} [kWh]", marker_color=model_color))
+                    y_title = "Energie per maand [kWh]"
+                fig.update_layout(barmode="group", xaxis_title="Maand", yaxis_title=y_title)
+            elif agg_mode == "Per dag":
+                g = df_loc.groupby(df_loc.index.date)[["ha_kw", "model_kw"]].sum()
+                x_vals = [str(d) for d in g.index]
+                y_ha = g["ha_kw"].to_numpy(dtype=float)
+                y_mod = g["model_kw"].to_numpy(dtype=float)
+                if show_diff:
+                    fig.add_trace(
+                        go.Bar(x=x_vals, y=np.round(y_mod - y_ha, 2), name="Model − HA [kWh]", marker_color=model_color)
+                    )
+                    fig.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+                    y_title = "Verschil Model − HA [kWh/dag]"
+                else:
+                    fig.add_trace(go.Bar(x=x_vals, y=np.round(y_ha, 2), name=f"{ha_label} [kWh]", marker_color=ha_color))
+                    fig.add_trace(go.Bar(x=x_vals, y=np.round(y_mod, 2), name=f"{model_label} [kWh]", marker_color=model_color))
+                    y_title = "Energie per dag [kWh]"
+                fig.update_layout(barmode="group", xaxis_title="Datum", yaxis_title=y_title)
+            elif agg_mode == "Per uur":
+                x_vals = df_loc.index
+                y_ha = df_loc["ha_kw"].to_numpy(dtype=float)
+                y_mod = df_loc["model_kw"].to_numpy(dtype=float)
+                if show_diff:
+                    fig.add_trace(
+                        go.Scatter(
+                            x=x_vals,
+                            y=np.round(y_mod - y_ha, 3),
+                            mode="lines",
+                            name="Model − HA [kW]",
+                            line=dict(color=model_color, width=1.4),
+                        )
+                    )
+                    fig.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+                    y_title = "Verschil Model − HA [kW]"
+                else:
+                    fig.add_trace(
+                        go.Scatter(
+                            x=x_vals,
+                            y=np.round(y_ha, 3),
+                            mode="lines",
+                            name=f"{ha_label} [kW]",
+                            line=dict(color=ha_color, width=1.5),
+                        )
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=x_vals,
+                            y=np.round(y_mod, 3),
+                            mode="lines",
+                            name=f"{model_label} [kW]",
+                            line=dict(color=model_color, width=1.5),
+                        )
+                    )
+                    y_title = "Uurgemiddeld vermogen [kW]"
+                fig.update_layout(xaxis_title="Tijdstip (Europe/Amsterdam)", yaxis_title=y_title)
+            else:
+                # Gemiddeld uurprofiel (0..23)
+                g = df_loc.groupby(df_loc.index.hour)[["ha_kw", "model_kw"]].mean().reindex(range(24), fill_value=0.0)
+                x_vals = [f"{h:02d}:00" for h in g.index]
+                y_ha = g["ha_kw"].to_numpy(dtype=float)
+                y_mod = g["model_kw"].to_numpy(dtype=float)
+                if show_diff:
+                    fig.add_trace(
+                        go.Bar(x=x_vals, y=np.round(y_mod - y_ha, 3), name="Model − HA [kW]", marker_color=model_color)
+                    )
+                    fig.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+                    y_title = "Verschil Model − HA [kW]"
+                else:
+                    fig.add_trace(
+                        go.Scatter(
+                            x=x_vals,
+                            y=np.round(y_ha, 3),
+                            mode="lines+markers",
+                            name=f"{ha_label} [kW]",
+                            line=dict(color=ha_color, width=2.2),
+                        )
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=x_vals,
+                            y=np.round(y_mod, 3),
+                            mode="lines+markers",
+                            name=f"{model_label} [kW]",
+                            line=dict(color=model_color, width=2.2),
+                        )
+                    )
+                    y_title = "Gemiddeld vermogen per uur van de dag [kW]"
+                fig.update_layout(xaxis_title="Uur van de dag", yaxis_title=y_title)
 
-                    _hp1, _hp2, _hp3 = st.columns([1.4, 1.1, 1.3])
-                    _ha_period_sel = _hp1.selectbox(
-                        "HA-validatieperiode",
-                        options=_ha_period_options,
-                        index=0,
-                        format_func=_fmt_ha_period,
-                        key="mc_ha_period",
-                    )
-                    _ha_agg = _hp2.segmented_control(
-                        "Aggregatie",
-                        options=["Per dag", "Per maand", "Per jaar"],
-                        default="Per maand",
-                        required=True,
-                        key="mc_ha_agg",
-                    )
-                    _ha_regime = _hp3.segmented_control(
-                        "Tariefregime",
-                        options=["Historisch (met saldering)", "Post-2027 (geen saldering)"],
-                        default="Post-2027 (geen saldering)",
-                        required=True,
-                        key="mc_ha_regime",
+            fig.update_layout(
+                height=400,
+                margin=dict(l=40, r=20, t=28, b=45),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+                hovermode="x unified",
+            )
+            return fig
+
+        sub_wp, sub_pv, sub_grid, sub_batt = st.tabs(
+            [
+                "🔥 Warmtepomp (WP)",
+                "☀️ Zonnepanelen (PV)",
+                "💶 Netverbruik & Marktmodellen",
+                "🔋 Thuisbatterij",
+            ],
+            on_change="rerun",
+        )
+
+        # ===================================================================
+        # SUB-TAB 1: Warmtepomp (WP) Validatie
+        # ===================================================================
+        if sub_wp.open:
+            with sub_wp:
+                _wp_candidates = [
+                    Path(_REPO_ROOT) / "influx_wp_power_w_statistics_hourly.csv",
+                    Path(_REPO_ROOT) / "data" / "ha" / "private" / "influx_wp_power_w_statistics_hourly.csv",
+                ]
+                _wp_local_path = next((p for p in _wp_candidates if p.is_file()), None)
+
+                with st.expander("Eigen CSV uploaden (optioneel)", expanded=False):
+                    _wp_upload = st.file_uploader(
+                        "Upload InfluxDB / Home Assistant warmtepomp CSV",
+                        type=["csv"],
+                        key="ha_wp_upload",
+                        help="Verwacht kolommen zoals `timestamp_utc` en `mean` (in Watt).",
                     )
 
-                    _periods_to_load = _matching_periods if _ha_period_sel == "all_matched" else [_ha_period_sel]
-                    _mkt_parts: list[pd.DataFrame] = []
-                    for _pk in _periods_to_load:
-                        _cres = _cached_compare_market_models(f"hist:{_pk}", bool(_use_var_ttf) if _is_hist_sel else True)
-                        if _cres.epex_realized is not None:
-                            _part = pd.DataFrame(
-                                {
-                                    "ts_utc": pd.to_datetime(_cres.timestamps, utc=True),
-                                    "real": _cres.epex_realized,
-                                    "scurve": _cres.epex_scurve,
-                                    "merit": _cres.epex_merit_order,
+                _wp_ha_df: Optional[pd.DataFrame] = None
+                if _wp_upload is not None:
+                    try:
+                        _wp_ha_df = _parse_influx_hourly_df(pd.read_csv(_wp_upload))
+                        st.caption(
+                            f":material/upload_file: Geüploade WP-data: **{_wp_upload.name}** ({len(_wp_ha_df):,} uren)"
+                        )
+                    except Exception as _exc:
+                        st.error(f"Kon geüploade WP-CSV niet inlezen: {_exc}")
+                elif _wp_local_path is not None:
+                    try:
+                        _wp_ha_df = _cached_load_influx_csv(str(_wp_local_path))
+                        st.caption(
+                            f":material/heat_pump: Lokale WP-data geladen: `{_wp_local_path.name}` ({len(_wp_ha_df):,} uren)"
+                        )
+                    except Exception as _exc:
+                        st.error(f"Kon lokale WP-CSV niet inlezen: {_exc}")
+                else:
+                    st.info(
+                        "Plaats `influx_wp_power_w_statistics_hourly.csv` in de projectroot (of `data/ha/private/`) "
+                        "of upload een eigen InfluxDB/HA CSV via de expander hierboven."
+                    )
+
+                if _wp_ha_df is not None and not _wp_ha_df.empty and _ha_std_periods:
+                    with st.container(border=True):
+                        _wc1, _wc2, _wc3 = st.columns([1.1, 2.0, 1.2], vertical_alignment="bottom")
+                        _wp_period = _wc1.selectbox(
+                            "Historisch jaar",
+                            options=_ha_std_periods,
+                            index=_ha_default_period_idx,
+                            format_func=lambda p: _ha_avail_hist_map.get(p, p),
+                            key="ha_wp_period",
+                        )
+                        _wp_agg = _wc2.segmented_control(
+                            "Aggregatie",
+                            options=["Per maand", "Per dag", "Per uur", "Gemiddeld uurprofiel"],
+                            default="Per maand",
+                            required=True,
+                            key="ha_wp_agg",
+                        )
+                        _wp_show_diff = _wc3.toggle(
+                            "Toon verschil (Model − HA)",
+                            value=False,
+                            key="ha_wp_show_diff",
+                        )
+
+                        _wcb1, _wcb2 = st.columns([1.2, 1.8])
+                        _wp_use_tab1 = _wcb1.checkbox(
+                            "Gebruik instellingen uit Tab 1 (huidige woning)",
+                            value=True,
+                            key="ha_wp_use_tab1",
+                        )
+                        _wp_use_timeline = (
+                            _wcb2.checkbox(
+                                "Pas renovatietijdlijn uit Tab 1 toe (isolatie per jaar/maand)",
+                                value=True,
+                                key="ha_wp_use_timeline",
+                            )
+                            if _wp_use_tab1
+                            else False
+                        )
+
+                        _wp_sim_cfg = base_spec_summary.sim_house_config
+                        _wp_sim_assump = sim_assumptions
+                        if not _wp_use_tab1:
+                            _wo1, _wo2, _wo3, _wo4, _wo5 = st.columns(5)
+                            _ov_r_th = _wo1.number_input(
+                                "R_th (K/kW)",
+                                min_value=0.5,
+                                max_value=15.0,
+                                value=float(round(_wp_sim_cfg.r_th_k_kw, 2)),
+                                step=0.1,
+                                format="%.2f",
+                                key="ha_wp_ov_rth",
+                            )
+                            _ov_hp_type = _wo2.selectbox(
+                                "WP-type",
+                                options=["hybrid", "all_electric"],
+                                index=0 if _wp_sim_cfg.hp_type != "all_electric" else 1,
+                                format_func=lambda k: "Hybride" if k == "hybrid" else "All-electric",
+                                key="ha_wp_ov_hptype",
+                            )
+                            _ov_hp_kw = _wo3.number_input(
+                                "Max. WP (kW_th)",
+                                min_value=2.0,
+                                max_value=20.0,
+                                value=float(_wp_sim_cfg.hp_max_th_kw if _wp_sim_cfg.hp_max_th_kw > 0 else 6.0),
+                                step=0.5,
+                                format="%.1f",
+                                key="ha_wp_ov_hpkw",
+                            )
+                            _ov_tsup = _wo4.number_input(
+                                "Aanvoer (°C)",
+                                min_value=25.0,
+                                max_value=65.0,
+                                value=float(_wp_sim_cfg.supply_temp_c),
+                                step=1.0,
+                                format="%.0f",
+                                key="ha_wp_ov_tsup",
+                            )
+                            _ov_biv = _wo5.number_input(
+                                "Bivalent (°C)",
+                                min_value=-10.0,
+                                max_value=15.0,
+                                value=float(_wp_sim_assump.hybrid_bivalent_temp_c),
+                                step=0.5,
+                                format="%.1f",
+                                key="ha_wp_ov_biv",
+                            )
+                            _wp_sim_cfg = _wp_sim_cfg.model_copy(
+                                update={
+                                    "r_th_k_kw": float(_ov_r_th),
+                                    "hp_type": _ov_hp_type,
+                                    "hp_max_th_kw": float(_ov_hp_kw),
+                                    "supply_temp_c": float(_ov_tsup),
                                 }
-                            ).set_index("ts_utc").resample("1h").mean()
-                            _mkt_parts.append(_part)
+                            )
+                            _wp_sim_assump = replace(_wp_sim_assump, hybrid_bivalent_temp_c=float(_ov_biv))
 
-                    _mkt_all = (
-                        pd.concat(_mkt_parts).sort_index()
-                        if _mkt_parts
-                        else pd.DataFrame(columns=["real", "scurve", "merit"])
-                    )
-                    _mkt_all = _mkt_all[~_mkt_all.index.duplicated(keep="last")]
-                    _joined_full = _ha_df.join(_mkt_all, how="inner").dropna()
+                        _wp_sim_year = int(str(_wp_period)[:4])
+                        _has_dated_ex_ins = any(
+                            it.year is not None and it.area_m2 > 1e-6
+                            for it in existing_profile.existing_insulation_items
+                        )
+                        _wp_stages: list[tuple[int, float, float, tuple[str, ...]]] = []
+                        if _wp_use_tab1 and _wp_use_timeline and _has_dated_ex_ins:
+                            _eff_bp = resolve_build_period(existing_profile)
+                            _wp_stages = resolve_insulation_timeline_stages(
+                                base_r_th_k_kw=float(existing_profile.base_house_config.r_th_k_kw),
+                                base_supply_temp_c=float(existing_profile.supply_temp_c),
+                                build_period=_eff_bp,
+                                items=existing_profile.existing_insulation_items,
+                                sim_year=_wp_sim_year,
+                            )
 
-                    if _joined_full.empty:
+                        if _wp_stages:
+                            _nl_months = ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
+                            _stage_parts: list[str] = []
+                            _prev_names: set[str] = set()
+                            for _idx_s, (_sm, _srth, _stsup, _snames) in enumerate(_wp_stages):
+                                _end_m = _wp_stages[_idx_s + 1][0] - 1 if (_idx_s + 1 < len(_wp_stages)) else 12
+                                _span = (
+                                    f"{_nl_months[_sm - 1]}–{_nl_months[_end_m - 1]}"
+                                    if _idx_s + 1 < len(_wp_stages)
+                                    else (f"vanaf {_nl_months[_sm - 1]}" if _sm > 1 else "heel jaar")
+                                )
+                                _added = [n for n in _snames if n not in _prev_names]
+                                _prev_names.update(_snames)
+                                _tag = f" (+{', '.join(_added)})" if _added else ""
+                                _stage_parts.append(
+                                    f"{_span}{_tag}: R_th = **{_srth:.2f} K/kW** ({_stsup:.1f} °C)"
+                                )
+                            st.caption(
+                                f":material/timeline: **Renovatietijdlijn {_wp_sim_year}**: "
+                                + " → ".join(_stage_parts)
+                                + f" · type = **{_wp_sim_cfg.hp_type}** · max = **{_wp_sim_cfg.hp_max_th_kw:.1f} kW_th** · "
+                                f"bivalent = **{_wp_sim_assump.hybrid_bivalent_temp_c:.1f} °C**"
+                            )
+                        else:
+                            st.caption(
+                                f":material/tune: **Actieve WP-configuratie**: "
+                                f"R_th = **{_wp_sim_cfg.r_th_k_kw:.2f} K/kW** · "
+                                f"type = **{_wp_sim_cfg.hp_type}** · "
+                                f"max = **{_wp_sim_cfg.hp_max_th_kw:.1f} kW_th** · "
+                                f"aanvoer = **{_wp_sim_cfg.supply_temp_c:.0f} °C** · "
+                                f"bivalent = **{_wp_sim_assump.hybrid_bivalent_temp_c:.1f} °C**"
+                            )
+
+                    if _wp_sim_cfg.hp_type == "none" or _wp_sim_cfg.hp_max_th_kw <= 0.0:
                         st.warning(
-                            f"Geen overlappende uren tussen de HA-data (`{_ha_df.index.min().date()}` t/m "
-                            f"`{_ha_df.index.max().date()}`) en de gekozen periode."
+                            "In Tab 1 (Huidige situatie) is momenteel geen warmtepomp geselecteerd (`hp_type = none`), "
+                            "waardoor het gemodelleerde WP-verbruik 0 kWh is. Selecteer een warmtepomp in Tab 1 of "
+                            "vink *'Gebruik instellingen uit Tab 1'* uit om direct WP-parameters in te stellen."
+                        )
+
+                    _wp_transitions: list[tuple[int, str]] = []
+                    if _wp_stages:
+                        _stitched_parts: list[pd.Series] = []
+                        _prev_tr_names: set[str] = set()
+                        for _idx_s, (_sm, _srth, _stsup, _snames) in enumerate(_wp_stages):
+                            _st_cfg = _wp_sim_cfg.model_copy(
+                                update={"r_th_k_kw": float(_srth), "supply_temp_c": float(_stsup)}
+                            )
+                            _st_series = _cached_ha_wp_hourly(
+                                period=_wp_period,
+                                house_cfg_json=_st_cfg.model_dump_json(),
+                                assumptions=_wp_sim_assump,
+                                ems_strategy=base_spec_summary.ems_strategy,
+                                pv_arrays=base_spec_summary.pv_arrays,
+                                extra_pv_kwp=float(base_spec_summary.extra_pv_kwp),
+                                extra_pv_orientation=base_spec_summary.extra_pv_orientation,
+                                ev_smart_charging=bool(base_spec_summary.ev_smart_charging),
+                            )
+                            _mask = np.ones(len(_st_series), dtype=bool)
+                            if _idx_s > 0:
+                                _t_start = pd.Timestamp(
+                                    year=_wp_sim_year, month=_sm, day=1, tz="Europe/Amsterdam"
+                                ).tz_convert("UTC")
+                                _mask &= _st_series.index >= _t_start
+                                _added_lbl = ", ".join([n for n in _snames if n not in _prev_tr_names]) or "Renovatie"
+                                _wp_transitions.append((_sm, f"+{_added_lbl}"))
+                            if _idx_s + 1 < len(_wp_stages):
+                                _next_m = _wp_stages[_idx_s + 1][0]
+                                _t_end = pd.Timestamp(
+                                    year=_wp_sim_year, month=_next_m, day=1, tz="Europe/Amsterdam"
+                                ).tz_convert("UTC")
+                                _mask &= _st_series.index < _t_end
+                            _prev_tr_names.update(_snames)
+                            _stitched_parts.append(_st_series.loc[_mask])
+                        _wp_model_s = pd.concat(_stitched_parts).sort_index()
+                        _wp_model_s = _wp_model_s[~_wp_model_s.index.duplicated(keep="last")]
+                    else:
+                        _wp_model_s = _cached_ha_wp_hourly(
+                            period=_wp_period,
+                            house_cfg_json=_wp_sim_cfg.model_dump_json(),
+                            assumptions=_wp_sim_assump,
+                            ems_strategy=base_spec_summary.ems_strategy,
+                            pv_arrays=base_spec_summary.pv_arrays,
+                            extra_pv_kwp=float(base_spec_summary.extra_pv_kwp),
+                            extra_pv_orientation=base_spec_summary.extra_pv_orientation,
+                            ev_smart_charging=bool(base_spec_summary.ev_smart_charging),
+                        )
+                    _wp_joined_full = _wp_ha_df.join(_wp_model_s, how="inner").dropna()
+
+                    if _wp_joined_full.empty:
+                        st.warning(
+                            f"Geen overlappende uren tussen de WP-CSV (`{_wp_ha_df.index.min().date()}` t/m "
+                            f"`{_wp_ha_df.index.max().date()}`) en periode `{_wp_period}`."
                         )
                     else:
-                        _j_loc_dates = _joined_full.index.tz_convert("Europe/Amsterdam").date
-                        _ha_min_d = min(_j_loc_dates)
-                        _ha_max_d = max(_j_loc_dates)
-                        _hd1, _hd2, _hd3 = st.columns([1.0, 1.0, 1.4])
-                        _ha_start_d = _hd1.date_input(
+                        _wp_loc_dates = _wp_joined_full.index.tz_convert("Europe/Amsterdam").date
+                        _wp_min_d = min(_wp_loc_dates)
+                        _wp_max_d = max(_wp_loc_dates)
+                        _wd1, _wd2 = st.columns(2)
+                        _wp_start_d = _wd1.date_input(
                             "Vanaf datum",
-                            value=_ha_min_d,
-                            min_value=_ha_min_d,
-                            max_value=_ha_max_d,
-                            key=f"mc_ha_start_{_ha_period_sel}",
+                            value=_wp_min_d,
+                            min_value=_wp_min_d,
+                            max_value=_wp_max_d,
+                            key=f"ha_wp_start_{_wp_period}",
                         )
-                        _ha_end_d = _hd2.date_input(
+                        _wp_end_d = _wd2.date_input(
                             "T/m datum",
-                            value=_ha_max_d,
-                            min_value=_ha_min_d,
-                            max_value=_ha_max_d,
-                            key=f"mc_ha_end_{_ha_period_sel}",
+                            value=_wp_max_d,
+                            min_value=_wp_min_d,
+                            max_value=_wp_max_d,
+                            key=f"ha_wp_end_{_wp_period}",
                         )
-                        _ha_show_diff = _hd3.toggle(
-                            "Toon afwijking t.o.v. Echte EPEX (€)",
-                            value=False,
-                            key="mc_ha_show_diff",
+                        if _wp_end_d < _wp_start_d:
+                            _wp_start_d, _wp_end_d = _wp_end_d, _wp_start_d
+
+                        _wp_df = _wp_joined_full.loc[(_wp_loc_dates >= _wp_start_d) & (_wp_loc_dates <= _wp_end_d)].copy()
+                        _wp_df_loc = _wp_df.copy()
+                        _wp_df_loc.index = _wp_df_loc.index.tz_convert("Europe/Amsterdam")
+
+                        _wp_ha_kwh = float(_wp_df_loc["ha_kw"].sum())
+                        _wp_mod_kwh = float(_wp_df_loc["model_kw"].sum())
+                        _wp_diff_kwh = _wp_mod_kwh - _wp_ha_kwh
+                        _wp_diff_pct = (_wp_diff_kwh / _wp_ha_kwh * 100.0) if _wp_ha_kwh > 1e-6 else 0.0
+
+                        _wp_daily = _wp_df_loc.groupby(_wp_df_loc.index.date)[["ha_kw", "model_kw"]].sum()
+                        _wp_r_day = _ha_safe_corr(
+                            _wp_daily["ha_kw"].to_numpy(dtype=float),
+                            _wp_daily["model_kw"].to_numpy(dtype=float),
                         )
-                        if _ha_end_d < _ha_start_d:
-                            _ha_start_d, _ha_end_d = _ha_end_d, _ha_start_d
+                        _wp_r_hour = _ha_safe_corr(
+                            _wp_df_loc["ha_kw"].to_numpy(dtype=float),
+                            _wp_df_loc["model_kw"].to_numpy(dtype=float),
+                        )
+                        _wp_mae_day = (
+                            float(np.mean(np.abs(_wp_daily["model_kw"] - _wp_daily["ha_kw"])))
+                            if not _wp_daily.empty
+                            else 0.0
+                        )
+                        _wp_mean_day = _wp_ha_kwh / max(len(_wp_daily), 1)
 
-                        _joined = _joined_full.loc[(_j_loc_dates >= _ha_start_d) & (_j_loc_dates <= _ha_end_d)].copy()
-                        _loc_yrs = _joined.index.tz_convert("Europe/Amsterdam").year.to_numpy()
-                        _eb_arr = np.array([float(get_historical_nl_tax_regime(int(y)).energy_tax_eur_kwh) for y in _loc_yrs], dtype=float)
-                        _vat_arr = np.array([float(get_historical_nl_tax_regime(int(y)).vat_rate) for y in _loc_yrs], dtype=float)
-                        _joined["eb_kwh"] = _eb_arr
-                        _joined["vat_rate"] = _vat_arr
-
-                        _markup = 0.02
-                        _fee = 0.01
-                        _use_nm = _ha_regime == "Historisch (met saldering)"
-
-                        def _calc_ha_bill(sub: pd.DataFrame, price_col: str) -> dict[str, float]:
-                            imp = sub["imp_kwh"].to_numpy(dtype=float)
-                            exp = sub["exp_kwh"].to_numpy(dtype=float)
-                            epex_kwh = sub[price_col].to_numpy(dtype=float) / 1000.0
-                            eb = sub["eb_kwh"].to_numpy(dtype=float)
-                            vat = sub["vat_rate"].to_numpy(dtype=float)
-                            tot_imp = float(imp.sum())
-                            tot_exp = float(exp.sum())
-                            imp_comm = float(np.sum(imp * epex_kwh))
-                            exp_comm = float(np.sum(exp * epex_kwh))
-                            w_imp = imp_comm / tot_imp if tot_imp > 1e-6 else 0.0
-                            w_exp = exp_comm / tot_exp if tot_exp > 1e-6 else 0.0
-                            epex_mean = float(np.mean(epex_kwh)) if len(epex_kwh) > 0 else 0.0
-                            pf = w_imp / epex_mean if abs(epex_mean) > 1e-6 else 1.0
-                            gross_imp = float(np.sum(imp * (epex_kwh + _markup + eb) * (1.0 + vat)))
-                            if _use_nm:
-                                sald = min(tot_imp, tot_exp)
-                                avg_eb_vat = float(np.mean(eb * (1.0 + vat))) if len(eb) > 0 else 0.0
-                                tax_ref = sald * avg_eb_vat
-                                comm_vat_ref = float(np.sum(exp * epex_kwh * vat)) * (sald / tot_exp if tot_exp > 1e-6 else 0.0)
-                                net_var = gross_imp - exp_comm - tax_ref - comm_vat_ref + tot_exp * _fee
-                            else:
-                                net_var = gross_imp - (exp_comm - tot_exp * _fee)
-                            return {
-                                "epex_mean_ct": epex_mean * 100.0,
-                                "w_imp_ct": w_imp * 100.0,
-                                "w_exp_ct": w_exp * 100.0,
-                                "pf": pf,
-                                "net_comm_eur": imp_comm - exp_comm,
-                                "net_var_eur": net_var,
-                            }
-
-                        # Summary KPIs & statistics table over selected range
-                        _tot_real = _calc_ha_bill(_joined, "real")
-                        _tot_sc = _calc_ha_bill(_joined, "scurve")
-                        _tot_mo = _calc_ha_bill(_joined, "merit")
-
-                        _ha_k = st.columns(4)
-                        _ha_k[0].metric(
-                            "Gemeten afname / export",
-                            f"{_joined['imp_kwh'].sum():,.0f} / {_joined['exp_kwh'].sum():,.0f} kWh",
-                            delta=f"{len(_joined):,} uren · profielfactor {_tot_real['pf']:.3f}×",
+                        _wk = st.columns(4)
+                        _wk[0].metric(
+                            "Gemeten (HA)",
+                            f"{_wp_ha_kwh:,.0f} kWh",
+                            delta=f"{len(_wp_df_loc):,} uren · {len(_wp_daily)} dagen",
                             delta_color="off",
                             border=True,
                             height="stretch",
                         )
-                        _ha_k[1].metric(
-                            "Echte EPEX (var. rekening)",
-                            f"€ {_tot_real['net_var_eur']:,.2f}",
-                            delta=f"imp {_tot_real['w_imp_ct']:.2f} ct · exp {_tot_real['w_exp_ct']:.2f} ct",
+                        _wk[1].metric(
+                            "Model (WP)",
+                            f"{_wp_mod_kwh:,.0f} kWh",
+                            delta=f"{_wp_diff_kwh:+,.0f} kWh ({_wp_diff_pct:+.1f}%)",
                             delta_color="off",
                             border=True,
                             height="stretch",
                         )
-                        _sc_diff = _tot_sc["net_var_eur"] - _tot_real["net_var_eur"]
-                        _sc_pct = (_sc_diff / abs(_tot_real["net_var_eur"]) * 100.0) if abs(_tot_real["net_var_eur"]) > 1e-6 else 0.0
-                        _ha_k[2].metric(
-                            "S-curve (var. rekening)",
-                            f"€ {_tot_sc['net_var_eur']:,.2f}",
-                            delta=f"{_sc_diff:+.2f} € ({_sc_pct:+.1f}%)",
+                        _wk[2].metric(
+                            "Dagcorrelatie (r_dag)",
+                            f"{_wp_r_day:.3f}" if np.isfinite(_wp_r_day) else "—",
+                            delta=f"uurcorrelatie r = {_wp_r_hour:.3f}" if np.isfinite(_wp_r_hour) else "uurcorrelatie —",
                             delta_color="off",
                             border=True,
                             height="stretch",
                         )
-                        _mo_diff = _tot_mo["net_var_eur"] - _tot_real["net_var_eur"]
-                        _mo_pct = (_mo_diff / abs(_tot_real["net_var_eur"]) * 100.0) if abs(_tot_real["net_var_eur"]) > 1e-6 else 0.0
-                        _ha_k[3].metric(
-                            "Merit-Order Stack (var. rekening)",
-                            f"€ {_tot_mo['net_var_eur']:,.2f}",
-                            delta=f"{_mo_diff:+.2f} € ({_mo_pct:+.1f}%)",
+                        _wk[3].metric(
+                            "MAE per dag",
+                            f"{_wp_mae_day:.2f} kWh/dag",
+                            delta=f"gem. {_wp_mean_day:.1f} kWh/dag (HA)",
                             delta_color="off",
                             border=True,
                             height="stretch",
                         )
 
-                        _ha_stats_rows = []
-                        for _lbl, _st_res in [
-                            ("Echte EPEX", _tot_real),
-                            ("S-curve", _tot_sc),
-                            ("Merit-Order Stack", _tot_mo),
-                        ]:
-                            _d_eur = _st_res["net_var_eur"] - _tot_real["net_var_eur"]
-                            _d_pct = (_d_eur / abs(_tot_real["net_var_eur"]) * 100.0) if abs(_tot_real["net_var_eur"]) > 1e-6 else 0.0
-                            _ha_stats_rows.append(
+                        _fig_wp = _ha_build_comparison_chart(
+                            df_loc=_wp_df_loc,
+                            agg_mode=str(_wp_agg),
+                            show_diff=bool(_wp_show_diff),
+                            ha_label="Gemeten (HA)",
+                            model_label="Model (WP)",
+                            ha_color="#1f2937",
+                            model_color="#ef4444",
+                        )
+                        if _wp_transitions and str(_wp_agg) in ("Per maand", "Per dag", "Per uur"):
+                            for _tr_m, _tr_lbl in _wp_transitions:
+                                _tr_date = pd.Timestamp(year=_wp_sim_year, month=_tr_m, day=1).date()
+                                if _wp_start_d <= _tr_date <= _wp_end_d:
+                                    if str(_wp_agg) == "Per maand":
+                                        _x_tr: Any = f"{_wp_sim_year}-{_tr_m:02d}"
+                                    elif str(_wp_agg) == "Per dag":
+                                        _x_tr = f"{_wp_sim_year}-{_tr_m:02d}-01"
+                                    else:
+                                        _x_tr = pd.Timestamp(
+                                            year=_wp_sim_year, month=_tr_m, day=1, tz="Europe/Amsterdam"
+                                        )
+                                    _fig_wp.add_shape(
+                                        type="line",
+                                        x0=_x_tr,
+                                        x1=_x_tr,
+                                        y0=0.0,
+                                        y1=1.0,
+                                        yref="paper",
+                                        line=dict(color="#2563eb", width=1.6, dash="dash"),
+                                    )
+                                    _fig_wp.add_annotation(
+                                        x=_x_tr,
+                                        y=1.0,
+                                        yref="paper",
+                                        text=_tr_lbl,
+                                        showarrow=False,
+                                        yanchor="bottom",
+                                        font=dict(size=11, color="#2563eb"),
+                                    )
+                        st.plotly_chart(
+                            _fig_wp,
+                            width="stretch",
+                            alt="Vergelijking van gemeten Home Assistant warmtepompverbruik en gemodelleerd WP-verbruik",
+                        )
+
+                        _wp_monthly = _wp_df_loc.groupby(_wp_df_loc.index.strftime("%Y-%m")).agg(
+                            ha_kwh=("ha_kw", "sum"),
+                            model_kwh=("model_kw", "sum"),
+                            ha_peak_kw=("ha_kw", "max"),
+                            model_peak_kw=("model_kw", "max"),
+                        )
+                        _wp_tbl_rows = []
+                        for _m_per, _m_row in _wp_monthly.iterrows():
+                            _d_kwh = float(_m_row["model_kwh"] - _m_row["ha_kwh"])
+                            _d_pct = (_d_kwh / float(_m_row["ha_kwh"]) * 100.0) if float(_m_row["ha_kwh"]) > 1e-6 else 0.0
+                            _wp_tbl_rows.append(
                                 {
-                                    "Model": _lbl,
-                                    "EPEX gem. [ct/kWh]": round(_st_res["epex_mean_ct"], 2),
-                                    "Gew. import [ct/kWh]": round(_st_res["w_imp_ct"], 2),
-                                    "Profielfactor": round(_st_res["pf"], 3),
-                                    "Gew. export [ct/kWh]": round(_st_res["w_exp_ct"], 2),
-                                    "Netto kaal [€]": round(_st_res["net_comm_eur"], 2),
-                                    "Var. rekening [€]": round(_st_res["net_var_eur"], 2),
-                                    "Afw. vs. echt [€]": round(_d_eur, 2),
-                                    "Afw. [%]": round(_d_pct, 1),
+                                    "Maand": str(_m_per),
+                                    "Gemeten (kWh)": round(float(_m_row["ha_kwh"]), 1),
+                                    "Model (kWh)": round(float(_m_row["model_kwh"]), 1),
+                                    "Verschil (kWh)": round(_d_kwh, 1),
+                                    "Verschil (%)": round(_d_pct, 1),
+                                    "Gemeten piek (kW)": round(float(_m_row["ha_peak_kw"]), 2),
+                                    "Model piek (kW)": round(float(_m_row["model_peak_kw"]), 2),
                                 }
                             )
                         st.dataframe(
-                            pd.DataFrame(_ha_stats_rows),
+                            pd.DataFrame(_wp_tbl_rows),
                             width="stretch",
                             hide_index=True,
-                            alt="Statistiekentabel van werkelijke Home Assistant elektriciteitskosten voor Echte EPEX, S-curve en Merit-Order Stack",
+                            alt="Maandoverzicht van gemeten Home Assistant warmtepompverbruik versus model",
                         )
 
-                        # Build grouped bar chart per day / month / year
-                        _j_loc = _joined.copy()
-                        _j_loc.index = _j_loc.index.tz_convert("Europe/Amsterdam")
-                        if _ha_agg == "Per dag":
-                            _groups = _j_loc.groupby(_j_loc.index.date)
-                            _fmt_lbl = lambda k: str(k)
-                        elif _ha_agg == "Per maand":
-                            _groups = _j_loc.groupby(_j_loc.index.to_period("M"))
-                            _fmt_lbl = lambda k: str(k)
-                        else:
-                            _groups = _j_loc.groupby(_j_loc.index.year)
-                            _fmt_lbl = lambda k: str(k)
+        # ===================================================================
+        # SUB-TAB 2: Zonnepanelen (PV) Validatie
+        # ===================================================================
+        if sub_pv.open:
+            with sub_pv:
+                _pv_candidates = [
+                    Path(_REPO_ROOT) / "influx_pv_power_w_statistics_hourly.csv",
+                    Path(_REPO_ROOT) / "data" / "ha" / "private" / "influx_pv_power_w_statistics_hourly.csv",
+                ]
+                _pv_local_path = next((p for p in _pv_candidates if p.is_file()), None)
 
-                        _x_labels: list[str] = []
-                        _y_real: list[float] = []
-                        _y_sc: list[float] = []
-                        _y_mo: list[float] = []
-                        for _gk, _gsub in _groups:
-                            _x_labels.append(_fmt_lbl(_gk))
-                            _y_real.append(round(_calc_ha_bill(_gsub, "real")["net_var_eur"], 2))
-                            _y_sc.append(round(_calc_ha_bill(_gsub, "scurve")["net_var_eur"], 2))
-                            _y_mo.append(round(_calc_ha_bill(_gsub, "merit")["net_var_eur"], 2))
+                with st.expander("Eigen CSV uploaden (optioneel)", expanded=False):
+                    _pv_upload = st.file_uploader(
+                        "Upload InfluxDB / Home Assistant PV-opwek CSV",
+                        type=["csv"],
+                        key="ha_pv_upload",
+                        help="Verwacht kolommen zoals `timestamp_utc` en `mean` (in Watt).",
+                    )
 
-                        fig_ha = go.Figure()
-                        if _ha_show_diff:
-                            fig_ha.add_trace(
-                                go.Bar(
-                                    x=_x_labels,
-                                    y=[round(s - r, 2) for s, r in zip(_y_sc, _y_real)],
-                                    name="S-curve − Echte EPEX [€]",
-                                    marker_color="#1f77b4",
+                _pv_ha_df: Optional[pd.DataFrame] = None
+                if _pv_upload is not None:
+                    try:
+                        _pv_ha_df = _parse_influx_hourly_df(pd.read_csv(_pv_upload))
+                        st.caption(
+                            f":material/upload_file: Geüploade PV-data: **{_pv_upload.name}** ({len(_pv_ha_df):,} uren)"
+                        )
+                    except Exception as _exc:
+                        st.error(f"Kon geüploade PV-CSV niet inlezen: {_exc}")
+                elif _pv_local_path is not None:
+                    try:
+                        _pv_ha_df = _cached_load_influx_csv(str(_pv_local_path))
+                        st.caption(
+                            f":material/solar_power: Lokale PV-data geladen: `{_pv_local_path.name}` ({len(_pv_ha_df):,} uren)"
+                        )
+                    except Exception as _exc:
+                        st.error(f"Kon lokale PV-CSV niet inlezen: {_exc}")
+                else:
+                    st.info(
+                        "Plaats `influx_pv_power_w_statistics_hourly.csv` in de projectroot (of `data/ha/private/`) "
+                        "of upload een eigen InfluxDB/HA CSV via de expander hierboven."
+                    )
+
+                if _pv_ha_df is not None and not _pv_ha_df.empty and _ha_std_periods:
+                    with st.container(border=True):
+                        _pc1, _pc2, _pc3 = st.columns([1.1, 2.0, 1.2], vertical_alignment="bottom")
+                        _pv_period = _pc1.selectbox(
+                            "Historisch jaar",
+                            options=_ha_std_periods,
+                            index=_ha_default_period_idx,
+                            format_func=lambda p: _ha_avail_hist_map.get(p, p),
+                            key="ha_pv_period",
+                        )
+                        _pv_agg = _pc2.segmented_control(
+                            "Aggregatie",
+                            options=["Per maand", "Per dag", "Per uur", "Gemiddeld uurprofiel"],
+                            default="Per maand",
+                            required=True,
+                            key="ha_pv_agg",
+                        )
+                        _pv_show_diff = _pc3.toggle(
+                            "Toon verschil (Model − HA)",
+                            value=False,
+                            key="ha_pv_show_diff",
+                        )
+
+                        _pv_mode = st.segmented_control(
+                            "PV-installatie voor validatie",
+                            options=[
+                                "Eigen validatie-installatie (zonder Tab 1 te wijzigen)",
+                                "Gebruik PV uit Tab 1",
+                            ],
+                            default="Eigen validatie-installatie (zonder Tab 1 te wijzigen)",
+                            required=True,
+                            key="ha_pv_mode",
+                        )
+
+                        if _pv_mode == "Gebruik PV uit Tab 1":
+                            if base_spec_summary.pv_arrays:
+                                _pv_arrays_val = tuple(base_spec_summary.pv_arrays)
+                            else:
+                                _pv_arrays_val = (
+                                    (float(base_spec_summary.sim_house_config.pv_kwp), existing_profile.pv_orientation),
                                 )
-                            )
-                            fig_ha.add_trace(
-                                go.Bar(
-                                    x=_x_labels,
-                                    y=[round(m - r, 2) for m, r in zip(_y_mo, _y_real)],
-                                    name="Merit-Order − Echte EPEX [€]",
-                                    marker_color="#ff7f0e",
-                                )
-                            )
-                            fig_ha.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
-                            _ha_ytitle = "Afwijking t.o.v. Echte EPEX [€]"
+                            _pv_desc = ", ".join(
+                                f"{kwp:.1f} kWp {_ORIENT_KEY_TO_LABEL.get(orient, orient)}"
+                                for kwp, orient in _pv_arrays_val
+                                if kwp > 0.0
+                            ) or "Geen PV (0,0 kWp)"
+                            st.caption(f":material/solar_power: **Actieve PV uit Tab 1**: {_pv_desc}")
                         else:
-                            fig_ha.add_trace(
-                                go.Bar(x=_x_labels, y=_y_real, name="Echte EPEX [€]", marker_color="#1f2937")
+                            _pi1, _pi2 = st.columns([1.0, 2.0], vertical_alignment="bottom")
+                            _pv_custom_kwp = _pi1.number_input(
+                                "Vermogen (kWp)",
+                                min_value=0.1,
+                                max_value=30.0,
+                                value=3.0,
+                                step=0.1,
+                                format="%.1f",
+                                key="ha_pv_custom_kwp",
+                                help="Bijv. 3,0 kWp Zuid (2020–2025) of 0,5 kWp Oost (apr–dec 2026).",
                             )
-                            fig_ha.add_trace(
-                                go.Bar(x=_x_labels, y=_y_sc, name="S-curve [€]", marker_color="#1f77b4")
+                            _pv_custom_orient_lbl = _pi2.segmented_control(
+                                "Oriëntatie",
+                                options=list(_ORIENT_LABEL_TO_KEY.keys()),
+                                default="Zuid",
+                                required=True,
+                                key="ha_pv_custom_orient",
                             )
-                            fig_ha.add_trace(
-                                go.Bar(x=_x_labels, y=_y_mo, name="Merit-Order Stack [€]", marker_color="#ff7f0e")
+                            _pv_arrays_val = (
+                                (
+                                    float(_pv_custom_kwp),
+                                    _ORIENT_LABEL_TO_KEY.get(str(_pv_custom_orient_lbl), "south"),
+                                ),
                             )
-                            _ha_ytitle = f"Variabele elektriciteitskosten ({_ha_agg.lower()}) [€]"
 
-                        fig_ha.update_layout(
-                            barmode="group",
-                            xaxis_title="Periode",
-                            yaxis_title=_ha_ytitle,
-                            height=400,
-                            margin=dict(l=40, r=20, t=24, b=45),
-                            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
-                            hovermode="x unified",
+                    _pv_total_kwp = float(sum(kwp for kwp, _ in _pv_arrays_val if kwp > 0.0))
+                    _pv_reg = get_nl_region(sim_assumptions.nl_region)
+                    _pv_model_s = _cached_ha_pv_hourly(_pv_period, _pv_arrays_val, nl_region=_pv_reg.key)
+                    st.caption(
+                        f":material/location_on: Actieve regio (Tab 1): **{_pv_reg.label}** ({_pv_reg.knmi_ref}) · "
+                        f"KNMI zonfactor **{_pv_reg.ghi_factor:.2f}×** ({(_pv_reg.ghi_factor - 1.0) * 100:+.0f}%)."
+                    )
+                    _pv_joined_full = _pv_ha_df.join(_pv_model_s, how="inner").dropna()
+
+                    if _pv_joined_full.empty:
+                        st.warning(
+                            f"Geen overlappende uren tussen de PV-CSV (`{_pv_ha_df.index.min().date()}` t/m "
+                            f"`{_pv_ha_df.index.max().date()}`) en periode `{_pv_period}`."
+                        )
+                    else:
+                        _pv_loc_dates = _pv_joined_full.index.tz_convert("Europe/Amsterdam").date
+                        _pv_min_d = min(_pv_loc_dates)
+                        _pv_max_d = max(_pv_loc_dates)
+                        _pd1, _pd2 = st.columns(2)
+                        _pv_start_d = _pd1.date_input(
+                            "Vanaf datum",
+                            value=_pv_min_d,
+                            min_value=_pv_min_d,
+                            max_value=_pv_max_d,
+                            key=f"ha_pv_start_{_pv_period}",
+                        )
+                        _pv_end_d = _pd2.date_input(
+                            "T/m datum",
+                            value=_pv_max_d,
+                            min_value=_pv_min_d,
+                            max_value=_pv_max_d,
+                            key=f"ha_pv_end_{_pv_period}",
+                        )
+                        if _pv_end_d < _pv_start_d:
+                            _pv_start_d, _pv_end_d = _pv_end_d, _pv_start_d
+
+                        _pv_df = _pv_joined_full.loc[(_pv_loc_dates >= _pv_start_d) & (_pv_loc_dates <= _pv_end_d)].copy()
+                        _pv_df_loc = _pv_df.copy()
+                        _pv_df_loc.index = _pv_df_loc.index.tz_convert("Europe/Amsterdam")
+
+                        _pv_ha_kwh = float(_pv_df_loc["ha_kw"].sum())
+                        _pv_mod_kwh = float(_pv_df_loc["model_kw"].sum())
+                        _pv_diff_kwh = _pv_mod_kwh - _pv_ha_kwh
+                        _pv_diff_pct = (_pv_diff_kwh / _pv_ha_kwh * 100.0) if _pv_ha_kwh > 1e-6 else 0.0
+                        _pv_spec_yield = (_pv_ha_kwh / _pv_total_kwp) if _pv_total_kwp > 1e-6 else 0.0
+
+                        _pv_daily = _pv_df_loc.groupby(_pv_df_loc.index.date)[["ha_kw", "model_kw"]].sum()
+                        _pv_r_hour = _ha_safe_corr(
+                            _pv_df_loc["ha_kw"].to_numpy(dtype=float),
+                            _pv_df_loc["model_kw"].to_numpy(dtype=float),
+                        )
+                        _pv_r_day = _ha_safe_corr(
+                            _pv_daily["ha_kw"].to_numpy(dtype=float),
+                            _pv_daily["model_kw"].to_numpy(dtype=float),
+                        )
+                        _pv_diurnal = _pv_df_loc.groupby(_pv_df_loc.index.hour)[["ha_kw", "model_kw"]].mean()
+                        _pv_ha_peak_h = int(_pv_diurnal["ha_kw"].idxmax()) if not _pv_diurnal.empty else 13
+                        _pv_mod_peak_h = int(_pv_diurnal["model_kw"].idxmax()) if not _pv_diurnal.empty else 13
+                        _pv_ha_max_kw = float(_pv_df_loc["ha_kw"].max()) if not _pv_df_loc.empty else 0.0
+                        _pv_mod_max_kw = float(_pv_df_loc["model_kw"].max()) if not _pv_df_loc.empty else 0.0
+
+                        _pk = st.columns(4)
+                        _pk[0].metric(
+                            "Gemeten (HA)",
+                            f"{_pv_ha_kwh:,.0f} kWh",
+                            delta=f"{_pv_spec_yield:,.0f} kWh/kWp · {len(_pv_df_loc):,} uren",
+                            delta_color="off",
+                            border=True,
+                            height="stretch",
+                        )
+                        _pk[1].metric(
+                            "Model (PV)",
+                            f"{_pv_mod_kwh:,.0f} kWh",
+                            delta=f"{_pv_diff_kwh:+,.0f} kWh ({_pv_diff_pct:+.1f}%)",
+                            delta_color="off",
+                            border=True,
+                            height="stretch",
+                        )
+                        _pk[2].metric(
+                            "Correlatie (uur / dag)",
+                            f"r = {_pv_r_hour:.3f}" if np.isfinite(_pv_r_hour) else "—",
+                            delta=f"dagcorrelatie r_dag = {_pv_r_day:.3f}" if np.isfinite(_pv_r_day) else "dagcorrelatie —",
+                            delta_color="off",
+                            border=True,
+                            height="stretch",
+                        )
+                        _pk[3].metric(
+                            "Piekuur (HA vs. Model)",
+                            f"{_pv_ha_peak_h:02d}:00 vs. {_pv_mod_peak_h:02d}:00",
+                            delta=f"max {_pv_ha_max_kw:.2f} vs. {_pv_mod_max_kw:.2f} kW",
+                            delta_color="off",
+                            border=True,
+                            height="stretch",
+                        )
+
+                        _fig_pv = _ha_build_comparison_chart(
+                            df_loc=_pv_df_loc,
+                            agg_mode=str(_pv_agg),
+                            show_diff=bool(_pv_show_diff),
+                            ha_label="Gemeten (HA)",
+                            model_label="Model (PV)",
+                            ha_color="#1f2937",
+                            model_color="#f59e0b",
                         )
                         st.plotly_chart(
-                            fig_ha,
+                            _fig_pv,
                             width="stretch",
-                            alt="Staafdiagram van werkelijke Home Assistant elektriciteitskosten op Echte EPEX, S-curve en Merit-Order Stack",
+                            alt="Vergelijking van gemeten Home Assistant zonnepanelen-opwek en gemodelleerde PV-opwek",
                         )
+
+                        _pv_monthly = _pv_df_loc.groupby(_pv_df_loc.index.strftime("%Y-%m")).agg(
+                            ha_kwh=("ha_kw", "sum"),
+                            model_kwh=("model_kw", "sum"),
+                            ha_peak_kw=("ha_kw", "max"),
+                            model_peak_kw=("model_kw", "max"),
+                        )
+                        _pv_tbl_rows = []
+                        for _m_per, _m_row in _pv_monthly.iterrows():
+                            _d_pct = (
+                                (float(_m_row["model_kwh"] - _m_row["ha_kwh"]) / float(_m_row["ha_kwh"]) * 100.0)
+                                if float(_m_row["ha_kwh"]) > 1e-6
+                                else 0.0
+                            )
+                            _pv_tbl_rows.append(
+                                {
+                                    "Maand": str(_m_per),
+                                    "Gemeten (kWh)": round(float(_m_row["ha_kwh"]), 1),
+                                    "Model (kWh)": round(float(_m_row["model_kwh"]), 1),
+                                    "Verschil (%)": round(_d_pct, 1),
+                                    "Gemeten piek (kW)": round(float(_m_row["ha_peak_kw"]), 2),
+                                    "Model piek (kW)": round(float(_m_row["model_peak_kw"]), 2),
+                                }
+                            )
+                        st.dataframe(
+                            pd.DataFrame(_pv_tbl_rows),
+                            width="stretch",
+                            hide_index=True,
+                            alt="Maandoverzicht van gemeten Home Assistant PV-opwek versus model",
+                        )
+
+        # ===================================================================
+        # SUB-TAB 3: Netverbruik, Teruglevering & Marktmodellen
+        # ===================================================================
+        if sub_grid.open:
+            with sub_grid:
+                if tariff_config.tariff_type != "dynamic":
+                    _grid_contract_lbl = (
+                        "Vast contract" if tariff_config.tariff_type == "fixed" else "Variabel (Piek / Dal)"
+                    )
+                    st.info(
+                        f"Let op: in de sidebar staat **{_grid_contract_lbl}** geselecteerd, maar deze sub-tab valideert "
+                        "specifiek dynamische groothandels-EPEX tegenover het S-curve- en Merit-Order-marktmodel.",
+                        icon=":material/info:",
+                    )
+                _default_ha_path = (
+                    Path(_REPO_ROOT) / "data" / "ha" / "private" / "ha_compare_statistics_hourly_2entities.csv"
+                )
+
+                with st.expander("Eigen CSV uploaden (optioneel)", expanded=False):
+                    _ha_upload = st.file_uploader(
+                        "Upload eigen Home Assistant / Tibber uurlijkse CSV",
+                        type=["csv"],
+                        key="ha_grid_upload",
+                        help="Verwacht kolommen met UTC-timestamp, afname (kWh) en teruglevering (kWh).",
+                    )
+
+                _ha_raw_df: Optional[pd.DataFrame] = None
+                if _ha_upload is not None:
+                    try:
+                        _ha_raw_df = pd.read_csv(_ha_upload)
+                        st.caption(
+                            f":material/upload_file: Geüploade HA-data: **{_ha_upload.name}** ({len(_ha_raw_df):,} rijen)"
+                        )
+                    except Exception as _exc:
+                        st.error(f"Kon CSV niet inlezen: {_exc}")
+                elif _default_ha_path.is_file():
+                    try:
+                        _ha_raw_df = pd.read_csv(_default_ha_path)
+                        st.caption(
+                            f":material/home_iot_device: Lokale HA-data geladen: `{_default_ha_path.name}` ({len(_ha_raw_df):,} uren)"
+                        )
+                    except Exception as _exc:
+                        st.error(f"Kon lokale HA-CSV niet inlezen: {_exc}")
+                else:
+                    st.info(
+                        "Upload een Home Assistant / Tibber uurlijkse CSV (of plaats deze lokaal in "
+                        "`data/ha/private/ha_compare_statistics_hourly_2entities.csv`) om je werkelijke kosten "
+                        "te vergelijken tussen Echte EPEX, S-curve en Merit-Order Stack."
+                    )
+
+                if _ha_raw_df is not None and not _ha_raw_df.empty:
+                    _cols_lower = {c.lower(): c for c in _ha_raw_df.columns}
+                    _ts_col = next((c for k, c in _cols_lower.items() if "timestamp_utc" in k or k == "timestamp"), None)
+                    _imp_col = next((c for k, c in _cols_lower.items() if "consumption" in k or "import" in k), None)
+                    _exp_col = next((c for k, c in _cols_lower.items() if "production" in k or "export" in k), None)
+
+                    if not (_ts_col and _imp_col and _exp_col):
+                        st.warning(
+                            "Kon de kolommen voor timestamp, verbruik (`consumption`/`import`) en teruglevering "
+                            "(`production`/`export`) niet automatisch herkennen in de CSV."
+                        )
+                    else:
+                        _ha_df = (
+                            pd.DataFrame(
+                                {
+                                    "ts_utc": pd.to_datetime(_ha_raw_df[_ts_col], utc=True, errors="coerce"),
+                                    "imp_kwh": pd.to_numeric(_ha_raw_df[_imp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
+                                    "exp_kwh": pd.to_numeric(_ha_raw_df[_exp_col], errors="coerce").fillna(0.0).clip(lower=0.0),
+                                }
+                            )
+                            .dropna(subset=["ts_utc"])
+                            .set_index("ts_utc")
+                            .sort_index()
+                        )
+
+                        _ha_years_present = sorted(
+                            {int(y) for y in _ha_df.index.tz_convert("Europe/Amsterdam").year.unique()}
+                        )
+                        _matching_periods: list[str] = []
+                        for _yr in _ha_years_present:
+                            if str(_yr) in _ha_avail_hist_map:
+                                _matching_periods.append(str(_yr))
+                            elif f"{_yr}_ytd" in _ha_avail_hist_map:
+                                _matching_periods.append(f"{_yr}_ytd")
+
+                        _ha_period_options: list[str] = []
+                        if len(_matching_periods) > 1:
+                            _ha_period_options.append("all_matched")
+                        _ha_period_options.extend(_matching_periods)
+                        if "ttm" in _ha_avail_hist_map:
+                            _ha_period_options.append("ttm")
+
+                        if not _ha_period_options:
+                            st.warning("Geen overlappende historische Parquet-datasets gevonden voor deze HA-periode.")
+                        else:
+                            def _fmt_ha_period(p_key: str) -> str:
+                                if p_key == "all_matched":
+                                    return "Alle overlappende jaren (" + " + ".join(_matching_periods) + ")"
+                                return _ha_avail_hist_map.get(p_key, p_key)
+
+                            with st.container(border=True):
+                                _hp1, _hp2, _hp3 = st.columns([1.4, 1.1, 1.3], vertical_alignment="bottom")
+                                _ha_period_sel = _hp1.selectbox(
+                                    "HA-validatieperiode",
+                                    options=_ha_period_options,
+                                    index=0,
+                                    format_func=_fmt_ha_period,
+                                    key="ha_grid_period",
+                                )
+                                _ha_agg = _hp2.segmented_control(
+                                    "Aggregatie",
+                                    options=["Per dag", "Per maand", "Per jaar"],
+                                    default="Per maand",
+                                    required=True,
+                                    key="ha_grid_agg",
+                                )
+                                _ha_regime = _hp3.segmented_control(
+                                    "Tariefregime",
+                                    options=["Historisch (met saldering)", "Post-2027 (geen saldering)"],
+                                    default="Post-2027 (geen saldering)",
+                                    required=True,
+                                    key="ha_grid_regime",
+                                )
+                                _ha_use_var_ttf = st.checkbox(
+                                    "Tijdvariërende dagelijkse TTF-gasprijs gebruiken in marktmodellen",
+                                    value=True,
+                                    key="ha_grid_use_var_ttf",
+                                )
+
+                            _periods_to_load = (
+                                _matching_periods if _ha_period_sel == "all_matched" else [_ha_period_sel]
+                            )
+                            _mkt_parts: list[pd.DataFrame] = []
+                            for _pk_item in _periods_to_load:
+                                _cres = _cached_compare_market_models(f"hist:{_pk_item}", bool(_ha_use_var_ttf))
+                                if _cres.epex_realized is not None:
+                                    _part = (
+                                        pd.DataFrame(
+                                            {
+                                                "ts_utc": pd.to_datetime(_cres.timestamps, utc=True),
+                                                "real": _cres.epex_realized,
+                                                "scurve": _cres.epex_scurve,
+                                                "merit": _cres.epex_merit_order,
+                                            }
+                                        )
+                                        .set_index("ts_utc")
+                                        .resample("1h")
+                                        .mean()
+                                    )
+                                    _mkt_parts.append(_part)
+
+                            _mkt_all = (
+                                pd.concat(_mkt_parts).sort_index()
+                                if _mkt_parts
+                                else pd.DataFrame(columns=["real", "scurve", "merit"])
+                            )
+                            _mkt_all = _mkt_all[~_mkt_all.index.duplicated(keep="last")]
+                            _joined_full = _ha_df.join(_mkt_all, how="inner").dropna()
+
+                            if _joined_full.empty:
+                                st.warning(
+                                    f"Geen overlappende uren tussen de HA-data (`{_ha_df.index.min().date()}` t/m "
+                                    f"`{_ha_df.index.max().date()}`) en de gekozen periode."
+                                )
+                            else:
+                                _j_loc_dates = _joined_full.index.tz_convert("Europe/Amsterdam").date
+                                _ha_min_d = min(_j_loc_dates)
+                                _ha_max_d = max(_j_loc_dates)
+                                _hd1, _hd2, _hd3 = st.columns([1.0, 1.0, 1.4], vertical_alignment="bottom")
+                                _ha_start_d = _hd1.date_input(
+                                    "Vanaf datum",
+                                    value=_ha_min_d,
+                                    min_value=_ha_min_d,
+                                    max_value=_ha_max_d,
+                                    key=f"ha_grid_start_{_ha_period_sel}",
+                                )
+                                _ha_end_d = _hd2.date_input(
+                                    "T/m datum",
+                                    value=_ha_max_d,
+                                    min_value=_ha_min_d,
+                                    max_value=_ha_max_d,
+                                    key=f"ha_grid_end_{_ha_period_sel}",
+                                )
+                                _ha_show_diff = _hd3.toggle(
+                                    "Toon afwijking t.o.v. Echte EPEX (€)",
+                                    value=False,
+                                    key="ha_grid_show_diff",
+                                )
+                                if _ha_end_d < _ha_start_d:
+                                    _ha_start_d, _ha_end_d = _ha_end_d, _ha_start_d
+
+                                _joined = _joined_full.loc[
+                                    (_j_loc_dates >= _ha_start_d) & (_j_loc_dates <= _ha_end_d)
+                                ].copy()
+                                _loc_yrs = _joined.index.tz_convert("Europe/Amsterdam").year.to_numpy()
+                                _eb_arr = np.array(
+                                    [float(get_historical_nl_tax_regime(int(y)).energy_tax_eur_kwh) for y in _loc_yrs],
+                                    dtype=float,
+                                )
+                                _vat_arr = np.array(
+                                    [float(get_historical_nl_tax_regime(int(y)).vat_rate) for y in _loc_yrs],
+                                    dtype=float,
+                                )
+                                _joined["eb_kwh"] = _eb_arr
+                                _joined["vat_rate"] = _vat_arr
+
+                                _markup = 0.02
+                                _fee = 0.01
+                                _use_nm = _ha_regime == "Historisch (met saldering)"
+
+                                def _calc_ha_bill(sub: pd.DataFrame, price_col: str) -> dict[str, float]:
+                                    imp = sub["imp_kwh"].to_numpy(dtype=float)
+                                    exp = sub["exp_kwh"].to_numpy(dtype=float)
+                                    epex_kwh = sub[price_col].to_numpy(dtype=float) / 1000.0
+                                    eb = sub["eb_kwh"].to_numpy(dtype=float)
+                                    vat = sub["vat_rate"].to_numpy(dtype=float)
+                                    tot_imp = float(imp.sum())
+                                    tot_exp = float(exp.sum())
+                                    imp_comm = float(np.sum(imp * epex_kwh))
+                                    exp_comm = float(np.sum(exp * epex_kwh))
+                                    w_imp = imp_comm / tot_imp if tot_imp > 1e-6 else 0.0
+                                    w_exp = exp_comm / tot_exp if tot_exp > 1e-6 else 0.0
+                                    epex_mean = float(np.mean(epex_kwh)) if len(epex_kwh) > 0 else 0.0
+                                    pf = w_imp / epex_mean if abs(epex_mean) > 1e-6 else 1.0
+                                    gross_imp = float(np.sum(imp * (epex_kwh + _markup + eb) * (1.0 + vat)))
+                                    if _use_nm:
+                                        sald = min(tot_imp, tot_exp)
+                                        avg_eb_vat = float(np.mean(eb * (1.0 + vat))) if len(eb) > 0 else 0.0
+                                        tax_ref = sald * avg_eb_vat
+                                        comm_vat_ref = float(np.sum(exp * epex_kwh * vat)) * (
+                                            sald / tot_exp if tot_exp > 1e-6 else 0.0
+                                        )
+                                        net_var = gross_imp - exp_comm - tax_ref - comm_vat_ref + tot_exp * _fee
+                                    else:
+                                        net_var = gross_imp - (exp_comm - tot_exp * _fee)
+                                    return {
+                                        "epex_mean_ct": epex_mean * 100.0,
+                                        "w_imp_ct": w_imp * 100.0,
+                                        "w_exp_ct": w_exp * 100.0,
+                                        "pf": pf,
+                                        "net_comm_eur": imp_comm - exp_comm,
+                                        "net_var_eur": net_var,
+                                    }
+
+                                _tot_real = _calc_ha_bill(_joined, "real")
+                                _tot_sc = _calc_ha_bill(_joined, "scurve")
+                                _tot_mo = _calc_ha_bill(_joined, "merit")
+
+                                _ha_k = st.columns(4)
+                                _ha_k[0].metric(
+                                    "Gemeten afname / export",
+                                    f"{_joined['imp_kwh'].sum():,.0f} / {_joined['exp_kwh'].sum():,.0f} kWh",
+                                    delta=f"{len(_joined):,} uren · profielfactor {_tot_real['pf']:.3f}×",
+                                    delta_color="off",
+                                    border=True,
+                                    height="stretch",
+                                )
+                                _ha_k[1].metric(
+                                    "Echte EPEX (var. rekening)",
+                                    f"€ {_tot_real['net_var_eur']:,.2f}",
+                                    delta=f"imp {_tot_real['w_imp_ct']:.2f} ct · exp {_tot_real['w_exp_ct']:.2f} ct",
+                                    delta_color="off",
+                                    border=True,
+                                    height="stretch",
+                                )
+                                _sc_diff = _tot_sc["net_var_eur"] - _tot_real["net_var_eur"]
+                                _sc_pct = (
+                                    (_sc_diff / abs(_tot_real["net_var_eur"]) * 100.0)
+                                    if abs(_tot_real["net_var_eur"]) > 1e-6
+                                    else 0.0
+                                )
+                                _ha_k[2].metric(
+                                    "S-curve (var. rekening)",
+                                    f"€ {_tot_sc['net_var_eur']:,.2f}",
+                                    delta=f"{_sc_diff:+.2f} € ({_sc_pct:+.1f}%)",
+                                    delta_color="off",
+                                    border=True,
+                                    height="stretch",
+                                )
+                                _mo_diff = _tot_mo["net_var_eur"] - _tot_real["net_var_eur"]
+                                _mo_pct = (
+                                    (_mo_diff / abs(_tot_real["net_var_eur"]) * 100.0)
+                                    if abs(_tot_real["net_var_eur"]) > 1e-6
+                                    else 0.0
+                                )
+                                _ha_k[3].metric(
+                                    "Merit-Order Stack (var. rekening)",
+                                    f"€ {_tot_mo['net_var_eur']:,.2f}",
+                                    delta=f"{_mo_diff:+.2f} € ({_mo_pct:+.1f}%)",
+                                    delta_color="off",
+                                    border=True,
+                                    height="stretch",
+                                )
+
+                                _ha_stats_rows = []
+                                for _lbl, _st_res in [
+                                    ("Echte EPEX", _tot_real),
+                                    ("S-curve", _tot_sc),
+                                    ("Merit-Order Stack", _tot_mo),
+                                ]:
+                                    _d_eur = _st_res["net_var_eur"] - _tot_real["net_var_eur"]
+                                    _d_pct = (
+                                        (_d_eur / abs(_tot_real["net_var_eur"]) * 100.0)
+                                        if abs(_tot_real["net_var_eur"]) > 1e-6
+                                        else 0.0
+                                    )
+                                    _ha_stats_rows.append(
+                                        {
+                                            "Model": _lbl,
+                                            "EPEX gem. [ct/kWh]": round(_st_res["epex_mean_ct"], 2),
+                                            "Gew. import [ct/kWh]": round(_st_res["w_imp_ct"], 2),
+                                            "Profielfactor": round(_st_res["pf"], 3),
+                                            "Gew. export [ct/kWh]": round(_st_res["w_exp_ct"], 2),
+                                            "Netto kaal [€]": round(_st_res["net_comm_eur"], 2),
+                                            "Var. rekening [€]": round(_st_res["net_var_eur"], 2),
+                                            "Afw. vs. echt [€]": round(_d_eur, 2),
+                                            "Afw. [%]": round(_d_pct, 1),
+                                        }
+                                    )
+                                st.dataframe(
+                                    pd.DataFrame(_ha_stats_rows),
+                                    width="stretch",
+                                    hide_index=True,
+                                    alt="Statistiekentabel van werkelijke Home Assistant elektriciteitskosten voor Echte EPEX, S-curve en Merit-Order Stack",
+                                )
+
+                                _j_loc = _joined.copy()
+                                _j_loc.index = _j_loc.index.tz_convert("Europe/Amsterdam")
+                                if _ha_agg == "Per dag":
+                                    _groups = _j_loc.groupby(_j_loc.index.date)
+                                elif _ha_agg == "Per maand":
+                                    _groups = _j_loc.groupby(_j_loc.index.strftime("%Y-%m"))
+                                else:
+                                    _groups = _j_loc.groupby(_j_loc.index.year)
+
+                                _x_labels: list[str] = []
+                                _y_real: list[float] = []
+                                _y_sc: list[float] = []
+                                _y_mo: list[float] = []
+                                for _gk, _gsub in _groups:
+                                    _x_labels.append(str(_gk))
+                                    _y_real.append(round(_calc_ha_bill(_gsub, "real")["net_var_eur"], 2))
+                                    _y_sc.append(round(_calc_ha_bill(_gsub, "scurve")["net_var_eur"], 2))
+                                    _y_mo.append(round(_calc_ha_bill(_gsub, "merit")["net_var_eur"], 2))
+
+                                fig_ha = go.Figure()
+                                if _ha_show_diff:
+                                    fig_ha.add_trace(
+                                        go.Bar(
+                                            x=_x_labels,
+                                            y=[round(s - r, 2) for s, r in zip(_y_sc, _y_real)],
+                                            name="S-curve − Echte EPEX [€]",
+                                            marker_color="#1f77b4",
+                                        )
+                                    )
+                                    fig_ha.add_trace(
+                                        go.Bar(
+                                            x=_x_labels,
+                                            y=[round(m - r, 2) for m, r in zip(_y_mo, _y_real)],
+                                            name="Merit-Order − Echte EPEX [€]",
+                                            marker_color="#ff7f0e",
+                                        )
+                                    )
+                                    fig_ha.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+                                    _ha_ytitle = "Afwijking t.o.v. Echte EPEX [€]"
+                                else:
+                                    fig_ha.add_trace(
+                                        go.Bar(x=_x_labels, y=_y_real, name="Echte EPEX [€]", marker_color="#1f2937")
+                                    )
+                                    fig_ha.add_trace(
+                                        go.Bar(x=_x_labels, y=_y_sc, name="S-curve [€]", marker_color="#1f77b4")
+                                    )
+                                    fig_ha.add_trace(
+                                        go.Bar(x=_x_labels, y=_y_mo, name="Merit-Order Stack [€]", marker_color="#ff7f0e")
+                                    )
+                                    _ha_ytitle = f"Variabele elektriciteitskosten ({str(_ha_agg).lower()}) [€]"
+
+                                fig_ha.update_layout(
+                                    barmode="group",
+                                    xaxis_title="Periode",
+                                    yaxis_title=_ha_ytitle,
+                                    height=400,
+                                    margin=dict(l=40, r=20, t=24, b=45),
+                                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+                                    hovermode="x unified",
+                                )
+                                st.plotly_chart(
+                                    fig_ha,
+                                    width="stretch",
+                                    alt="Staafdiagram van werkelijke Home Assistant elektriciteitskosten op Echte EPEX, S-curve en Merit-Order Stack",
+                                )
+
+        # ===================================================================
+        # SUB-TAB 4: Thuisbatterij Validatie (verliezen & EPEX-arbitrage)
+        # ===================================================================
+        if sub_batt.open:
+            with sub_batt:
+                _batt_candidates = [
+                    Path(_REPO_ROOT) / "ha_compare_statistics_hourly_2entities.csv",
+                    Path(_REPO_ROOT) / "data" / "ha" / "private" / "ha_battery_statistics_hourly.csv",
+                    Path(_REPO_ROOT) / "data" / "ha" / "private" / "ha_compare_statistics_hourly_2entities.csv",
+                ]
+                _batt_local_path: Optional[Path] = None
+                for _cand in _batt_candidates:
+                    if _cand.is_file():
+                        try:
+                            _hdr = pd.read_csv(_cand, nrows=1).columns
+                            if any("power" in c.lower() or "(w)" in c.lower() for c in _hdr):
+                                _batt_local_path = _cand
+                                break
+                        except Exception:
+                            continue
+
+                with st.expander("Eigen CSV uploaden (optioneel)", expanded=False):
+                    _batt_upload = st.file_uploader(
+                        "Upload Home Assistant / InfluxDB thuisbatterij CSV (vermogen in W + SoC in %)",
+                        type=["csv"],
+                        key="ha_batt_upload",
+                        help="Verwacht kolommen met UTC-timestamp, batterijvermogen (`power` / `(W)`) en SoC (`%` / `soc`).",
+                    )
+
+                _batt_df_all: Optional[pd.DataFrame] = None
+                if _batt_upload is not None:
+                    try:
+                        _batt_df_all = parse_ha_battery_df(pd.read_csv(_batt_upload))
+                        st.caption(
+                            f":material/upload_file: Geüploade batterij-data: **{_batt_upload.name}** ({len(_batt_df_all):,} uren)"
+                        )
+                    except Exception as _exc:
+                        st.error(f"Kon geüploade batterij-CSV niet inlezen: {_exc}")
+                elif _batt_local_path is not None:
+                    try:
+                        _batt_df_all = _cached_load_ha_battery_csv(str(_batt_local_path))
+                        st.caption(
+                            f":material/battery_charging_full: Lokale batterij-data geladen: `{_batt_local_path.name}` ({len(_batt_df_all):,} uren)"
+                        )
+                    except Exception as _exc:
+                        st.error(f"Kon lokale batterij-CSV niet inlezen: {_exc}")
+                else:
+                    st.info(
+                        "Plaats `ha_compare_statistics_hourly_2entities.csv` (met batterijvermogen in W en SoC in %) "
+                        "in de projectroot of upload een eigen CSV via de expander hierboven."
+                    )
+
+                if _batt_df_all is not None and not _batt_df_all.empty:
+                    _batt_years = sorted({int(y) for y in _batt_df_all.index.tz_convert("Europe/Amsterdam").year.unique()})
+                    _batt_years_str = "/".join(str(y) for y in _batt_years)
+                    _b_loc_dates_bound = _batt_df_all.index.tz_convert("Europe/Amsterdam").date
+                    _b_min_d = min(_b_loc_dates_bound)
+                    _b_max_d = max(_b_loc_dates_bound)
+
+                    with st.container(border=True):
+                        _bc1, _bc2, _bc3 = st.columns([1.0, 1.0, 1.8], vertical_alignment="bottom")
+                        _b_start_d = _bc1.date_input(
+                            "Vanaf datum",
+                            value=_b_min_d,
+                            min_value=_b_min_d,
+                            max_value=_b_max_d,
+                            key="ha_batt_start",
+                        )
+                        _b_end_d = _bc2.date_input(
+                            "T/m datum",
+                            value=_b_max_d,
+                            min_value=_b_min_d,
+                            max_value=_b_max_d,
+                            key="ha_batt_end",
+                        )
+                        _b_eta_inv_pct = _bc3.slider(
+                            "Geschatte omvormer-efficiëntie enkel (AC↔DC, %)",
+                            min_value=85,
+                            max_value=100,
+                            value=94,
+                            step=1,
+                            key="ha_batt_eta_inv",
+                        )
+                        if _b_end_d < _b_start_d:
+                            _b_start_d, _b_end_d = _b_end_d, _b_start_d
+
+                        _b_use_sidebar_market = st.checkbox(
+                            "Gebruik prijzen uit actief marktscenario in sidebar (bijv. 2030/2050 of ander historisch jaar)",
+                            value=True,
+                            key="ha_batt_use_sidebar_market",
+                            help="Schakel uit om altijd met de echte historische EPEX-prijzen uit het meetjaar van je CSV te rekenen.",
+                        )
+                        _b_allow_grid_export = st.checkbox(
+                            "Net-handel (batterij-export naar het net) toegestaan in MPC & LP-optimum",
+                            value=True,
+                            key="ha_batt_allow_grid_export",
+                            help="Schakel uit om het optimum te beperken tot 'achter de meter' (batterij ontlaadt alleen voor eigen woningvraag).",
+                        )
+                        _b_eta_inv = float(_b_eta_inv_pct) / 100.0
+                        _b_ac_rt_pct = (_b_eta_inv * 0.98) ** 2 * 100.0
+                        _b_markup = float(st.session_state["assump_purchase_markup_eur_kwh"])
+                        _b_feed_in = float(st.session_state["assump_dyn_feed_in_fee_eur_kwh"])
+                        _b_vat_exp = bool(st.session_state["assump_vat_on_export"])
+                        _is_fixed_contract = tariff_config.tariff_type == "fixed"
+                        _is_tou_contract = tariff_config.tariff_type == "time_of_use"
+                        if _is_fixed_contract:
+                            _b_contract_note = (
+                                f"Actief contract (sidebar): **Vast contract** "
+                                f"(kaal **€ {float(tariff_config.fixed_price_eur_kwh or 0.14):.3f}/kWh**, "
+                                f"terugleverkosten **€ {float(tariff_config.feed_in_fee_eur_kwh):.3f}/kWh**)"
+                            )
+                        elif _is_tou_contract:
+                            _b_contract_note = (
+                                f"Actief contract (sidebar): **Variabel (Piek/Dal)** "
+                                f"(basis kaal **€ {float(tariff_config.fixed_price_eur_kwh or 0.14):.3f}/kWh**, "
+                                f"terugleverkosten **€ {float(tariff_config.feed_in_fee_eur_kwh):.3f}/kWh**)"
+                            )
+                        else:
+                            _b_contract_note = (
+                                f"Contractaannames (Tab 8): inkoopopslag **€ {_b_markup:.3f}/kWh**, "
+                                f"terugleverkosten **€ {_b_feed_in:.3f}/kWh**, "
+                                f"BTW op teruglevering: **{'21%' if _b_vat_exp else '0%'}**"
+                            )
+                        st.caption(
+                            f":material/info: De Home Assistant-sensor meet **DC-vermogen aan batterijzijde** "
+                            f"(cel-RTE ~98%, teken automatisch geconverteerd naar `+` = laden / `−` = ontladen). "
+                            f"Met **{_b_eta_inv_pct}%** omvormer-efficiëntie enkele reis volgt een theoretische "
+                            f"AC↔AC round-trip van ~**{_b_ac_rt_pct:.1f}%** · {_b_contract_note}."
+                        )
+
+                    # Resolve hourly EPEX series: either active sidebar market_df (projected by month/day/hour if needed)
+                    # or exact historical EPEX matching the HA battery CSV years.
+                    if _b_use_sidebar_market and not market_df.empty:
+                        _sb_ts_utc = pd.to_datetime(market_df[MarketOutputColumns.TIMESTAMP], utc=True)
+                        _sb_epex_hr = (
+                            pd.Series(
+                                market_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float) / 1000.0,
+                                index=_sb_ts_utc,
+                                name="epex_eur_kwh",
+                            )
+                            .resample("1h")
+                            .mean()
+                            .dropna()
+                        )
+                        _sb_epex_hr = _sb_epex_hr[~_sb_epex_hr.index.duplicated(keep="last")]
+                        _exact_overlap_n = len(_batt_df_all.index.intersection(_sb_epex_hr.index))
+                        _sb_is_same_hist_year = (
+                            active_hist_dataset is not None
+                            and resolve_historical_reference_year(active_hist_dataset.period) in _batt_years
+                            and _exact_overlap_n > 0
+                        )
+                        _exact_utc_match = _sb_is_same_hist_year or (_exact_overlap_n >= int(0.9 * len(_batt_df_all)))
+                        if _exact_utc_match:
+                            _epex_all = _sb_epex_hr
+                        else:
+                            _sb_loc = _sb_epex_hr.index.tz_convert("Europe/Amsterdam")
+                            _mdh_lookup = _sb_epex_hr.groupby([_sb_loc.month, _sb_loc.day, _sb_loc.hour]).mean()
+                            _mh_lookup = _sb_epex_hr.groupby([_sb_loc.month, _sb_loc.hour]).mean()
+                            _sb_global_mean = float(_sb_epex_hr.mean()) if not _sb_epex_hr.empty else 0.0
+                            _batt_loc_idx = _batt_df_all.index.tz_convert("Europe/Amsterdam")
+                            _proj_vals = [
+                                float(_mdh_lookup.get((m, d, h), _mh_lookup.get((m, h), _sb_global_mean)))
+                                for m, d, h in zip(_batt_loc_idx.month, _batt_loc_idx.day, _batt_loc_idx.hour)
+                            ]
+                            _epex_all = pd.Series(_proj_vals, index=_batt_df_all.index, name="epex_eur_kwh")
+
+                        if active_hist_dataset is not None:
+                            _sb_hist_yr = resolve_historical_reference_year(active_hist_dataset.period)
+                            _sb_hist_reg = get_historical_nl_tax_regime(_sb_hist_yr)
+                            _b_eb_kwh = float(_sb_hist_reg.energy_tax_eur_kwh) if hist_apply_rules else float(tariff_config.energy_tax_eur_kwh)
+                            _b_vat_rate = float(_sb_hist_reg.vat_rate) if hist_apply_rules else float(tariff_config.vat_rate)
+                            _align_note = (
+                                "exacte uurlijkse match"
+                                if _exact_utc_match
+                                else f"geprojecteerd op jouw echte {_batt_years_str} P1- & batterijprofiel"
+                            )
+                            _price_source_desc = f"Marktscenario (sidebar): **{active_hist_dataset.label}** ({_align_note})"
+                        else:
+                            _b_eb_kwh = float(tariff_config.energy_tax_eur_kwh)
+                            _b_vat_rate = float(tariff_config.vat_rate)
+                            _mkt_model_lbl = "Merit-Order Stack" if active_market_model_type == "merit_order" else "S-curve"
+                            _price_source_desc = (
+                                f"Marktscenario (sidebar): **{scenario_config.year} ({_mkt_model_lbl})** "
+                                f"geprojecteerd op jouw echte {_batt_years_str} P1- & batterijprofiel"
+                            )
+                    else:
+                        _batt_hist_periods: list[str] = []
+                        for _byr in _batt_years:
+                            if str(_byr) in _ha_avail_hist_map:
+                                _batt_hist_periods.append(str(_byr))
+                            elif f"{_byr}_ytd" in _ha_avail_hist_map:
+                                _batt_hist_periods.append(f"{_byr}_ytd")
+
+                        _epex_parts: list[pd.Series] = []
+                        for _bp in _batt_hist_periods:
+                            _bds = _cached_historical_dataset(_bp)
+                            _es = pd.Series(
+                                _bds.market_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float) / 1000.0,
+                                index=pd.to_datetime(_bds.market_df[MarketOutputColumns.TIMESTAMP], utc=True),
+                                name="epex_eur_kwh",
+                            ).resample("1h").mean()
+                            _epex_parts.append(_es)
+                        _epex_all = pd.concat(_epex_parts).sort_index() if _epex_parts else pd.Series(dtype=float, name="epex_eur_kwh")
+                        _epex_all = _epex_all[~_epex_all.index.duplicated(keep="last")]
+                        _ref_yr_hist = max(_batt_years)
+                        _reg_hist = get_historical_nl_tax_regime(_ref_yr_hist)
+                        _b_eb_kwh = float(_reg_hist.energy_tax_eur_kwh)
+                        _b_vat_rate = float(_reg_hist.vat_rate)
+                        _hist_lbl_txt = ", ".join(p.replace("_ytd", " YTD") for p in _batt_hist_periods) if _batt_hist_periods else _batt_years_str
+                        _price_source_desc = f"Echte historische **{_hist_lbl_txt}** EPEX-prijzen (onafhankelijk van sidebar-jaar)"
+
+                    _b_all_loc_dates = _batt_df_all.index.tz_convert("Europe/Amsterdam").date
+                    _batt_sel = _batt_df_all.loc[(_b_all_loc_dates >= _b_start_d) & (_b_all_loc_dates <= _b_end_d)].copy()
+                    _loss = analyze_battery_losses(_batt_sel, inverter_one_way_eff=_b_eta_inv)
+
+                    # ---- Section A: Batterijverliezen & Fysieke Karakteristieken ----
+                    st.markdown("#### A. Batterijverliezen & fysieke karakteristieken")
+                    _bk = st.columns(4)
+                    _bk[0].metric(
+                        "Afgeleide capaciteit & vermogen",
+                        f"{_loss.estimated_capacity_kwh:.1f} kWh",
+                        delta=f"max laden {_loss.max_charge_kw:.1f} kW · ontladen {_loss.max_discharge_kw:.1f} kW",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+                    _bk[1].metric(
+                        "Gemeten DC RTE (totaal / nuttig)",
+                        f"{_loss.dc_rte_total_pct:.1f}% / {_loss.dc_rte_useful_pct:.1f}%",
+                        delta=f"DC in {_loss.dc_charge_kwh:,.0f} · uit {_loss.dc_discharge_kwh:,.0f} kWh",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+                    _bk[2].metric(
+                        "Geschatte AC-to-AC RTE",
+                        f"{_loss.ac_rte_est_pct:.1f}%",
+                        delta=f"standby {_loss.standby_kwh:.1f} kWh (gem. {_loss.standby_mean_w:.0f} W)",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+                    _bk[3].metric(
+                        "Equivalente volle cycli",
+                        f"{_loss.equiv_full_cycles:.1f} cycli",
+                        delta=f"{_loss.cycles_per_day:.2f} cycli/dag · dSoC {_loss.dsoc_correction_kwh:+.1f} kWh",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+
+                    _dt_one_way = float(sim_assumptions.battery_one_way_eff)
+                    _dt_rt_pct = (_dt_one_way ** 2) * 100.0
+                    _loss_tbl = pd.DataFrame(
+                        [
+                            {
+                                "Bron": "Gemeten HA (DC batterijzijde)",
+                                "Geladen (kWh)": round(_loss.dc_charge_kwh, 1),
+                                "Ontladen nuttig (kWh)": round(_loss.dc_useful_discharge_kwh, 1),
+                                "Standby <100 W (kWh)": round(_loss.standby_kwh, 1),
+                                "dSoC-correctie (kWh)": round(_loss.dsoc_correction_kwh, 1),
+                                "RTE (%)": round(_loss.dc_rte_useful_pct, 1),
+                                "Toelichting": f"Incl. standby: {_loss.dc_rte_total_pct:.1f}% ({_loss.standby_hours:,} standby-uren à {_loss.standby_mean_w:.0f} W)",
+                            },
+                            {
+                                "Bron": f"Geschat HA (AC-to-AC, η_omv={_b_eta_inv_pct}%)",
+                                "Geladen (kWh)": round(_loss.ac_charge_kwh, 1),
+                                "Ontladen nuttig (kWh)": round(_loss.ac_discharge_kwh, 1),
+                                "Standby <100 W (kWh)": round(_loss.standby_kwh, 1),
+                                "dSoC-correctie (kWh)": round(_loss.dsoc_correction_kwh * _b_eta_inv, 1),
+                                "RTE (%)": round(_loss.ac_rte_est_pct, 1),
+                                "Toelichting": "AC netzijde incl. omvormer- en standbyverlies",
+                            },
+                            {
+                                "Bron": f"Digital Twin model (AC-to-AC, η={_dt_one_way * 100:.0f}%)",
+                                "Geladen (kWh)": None,
+                                "Ontladen nuttig (kWh)": None,
+                                "Standby <100 W (kWh)": 0.0,
+                                "dSoC-correctie (kWh)": 0.0,
+                                "RTE (%)": round(_dt_rt_pct, 1),
+                                "Toelichting": "Symmetrische enkele-reis efficiëntie uit Tab 1/8",
+                            },
+                        ]
+                    )
+                    st.dataframe(
+                        _loss_tbl,
+                        width="stretch",
+                        hide_index=True,
+                        alt="Overzicht van batterijverliezen voor gemeten HA DC, geschat HA AC-to-AC en Digital Twin model",
+                    )
+
+                    # ---- Section B: Counterfactual P1-analyse & Werkelijke Energierekening ----
+                    st.divider()
+                    _p1_path = Path(_REPO_ROOT) / "data" / "ha" / "private" / "ha_compare_statistics_hourly_2entities.csv"
+                    _p1_df_all: Optional[pd.DataFrame] = None
+                    if _p1_path.is_file():
+                        try:
+                            _p1_df_all = _cached_load_p1_hourly_csv(str(_p1_path))
+                        except Exception:
+                            _p1_df_all = None
+
+                    _cf_joined: Optional[pd.DataFrame] = None
+                    if _p1_df_all is not None and not _p1_df_all.empty and not _epex_all.empty:
+                        _cf_raw = reconstruct_house_without_battery(
+                            p1_df=_p1_df_all,
+                            batt_df=_batt_sel,
+                            inverter_one_way_eff=_b_eta_inv,
+                        )
+                        if not _cf_raw.empty:
+                            _cf_tmp = _cf_raw.join(_epex_all, how="inner").dropna(subset=["g_without_kw", "epex_eur_kwh"])
+                            if not _cf_tmp.empty:
+                                _cf_joined = _cf_tmp
+
+                    if _cf_joined is not None:
+                        st.markdown("#### B. Effect op de werkelijke energierekening (Counterfactual P1-analyse: 2026 vs. Post-2027)")
+                        _eb_kwh = _b_eb_kwh
+                        _vat_rate = _b_vat_rate
+
+                        _cap_nom = round(float(_loss.estimated_capacity_kwh), 2)
+                        _max_chg_kw = round(max(float(_loss.max_charge_kw), 1.5), 2)
+                        _max_dis_kw = round(max(float(_loss.max_discharge_kw), 1.5), 2)
+                        _lp_eta_one_way = float(np.clip(_b_eta_inv * 0.98, 0.50, 0.995))
+
+                        _g0_arr = _cf_joined["g_without_kw"].to_numpy(dtype=float)
+                        _prices_arr = _cf_joined["epex_eur_kwh"].to_numpy(dtype=float)
+                        _ha_ac_chg = _cf_joined["ha_ac_chg"].to_numpy(dtype=float)
+                        _ha_ac_dis = _cf_joined["ha_ac_dis"].to_numpy(dtype=float)
+                        _ha_ac_net = _cf_joined["b_ha_ac_kw"].to_numpy(dtype=float)
+
+                        if _is_fixed_contract:
+                            _p_kaal_fixed = max(0.0, float(tariff_config.fixed_price_eur_kwh or 0.14))
+                            _fixed_all_in = (_p_kaal_fixed + _eb_kwh) * (1.0 + _vat_rate)
+                            _prices_arr_eff = np.full_like(_prices_arr, _p_kaal_fixed, dtype=float)
+                            _b_markup_eff = 0.0
+                            _b_feed_in_eff = float(tariff_config.feed_in_fee_eur_kwh)
+                            _b_vat_exp_eff = True
+                            _price_axis_lbl = "Vast tarief kaal [€/MWh]"
+                            _price_trace_lbl = "Vast tarief kaal [€/MWh]"
+                            st.info(
+                                f"{_price_source_desc} · Contract (sidebar): **Vast contract** "
+                                f"(€ {_fixed_all_in:.3f}/kWh incl. EB & BTW, kaal € {_p_kaal_fixed:.3f}/kWh, "
+                                f"terugleverkosten € {_b_feed_in_eff:.3f}/kWh) — geen EPEX-arbitrage, alleen zelfverbruik "
+                                "& belasting-/terugleverkostenvoordeel.",
+                                icon=":material/contract:",
+                            )
+                        elif _is_tou_contract:
+                            _p_kaal_tou = max(0.0, float(tariff_config.fixed_price_eur_kwh or 0.14))
+                            _loc_idx_cf = _cf_joined.index.tz_convert("Europe/Amsterdam")
+                            _tou_peak = (_loc_idx_cf.weekday < 5) & (_loc_idx_cf.hour >= 7) & (_loc_idx_cf.hour < 23)
+                            _prices_arr_eff = np.where(_tou_peak, _p_kaal_tou * 1.20, _p_kaal_tou * 0.80)
+                            _b_markup_eff = 0.0
+                            _b_feed_in_eff = float(tariff_config.feed_in_fee_eur_kwh)
+                            _b_vat_exp_eff = True
+                            _price_axis_lbl = "Piek/Dal kaal [€/MWh]"
+                            _price_trace_lbl = "Piek/Dal kaal [€/MWh]"
+                            st.info(
+                                f"{_price_source_desc} · Contract (sidebar): **Variabel (Piek / Dal)** "
+                                f"(piek € {_p_kaal_tou * 1.20:.3f} / dal € {_p_kaal_tou * 0.80:.3f}/kWh kaal, "
+                                f"terugleverkosten € {_b_feed_in_eff:.3f}/kWh) — piek-/dal-arbitrage + zelfverbruik & "
+                                "belasting-/terugleverkostenvoordeel.",
+                                icon=":material/contract:",
+                            )
+                        else:
+                            _prices_arr_eff = _prices_arr
+                            _b_markup_eff = _b_markup
+                            _b_feed_in_eff = _b_feed_in
+                            _b_vat_exp_eff = _b_vat_exp
+                            _price_axis_lbl = "EPEX [€/MWh]"
+                            _price_trace_lbl = "EPEX [€/MWh]"
+                            st.caption(
+                                f":material/contract: {_price_source_desc} · Contract (sidebar): **Dynamisch (EPEX)** — "
+                                f"inkoopopslag € {_b_markup_eff:.3f}/kWh, terugleverkosten € {_b_feed_in_eff:.3f}/kWh, "
+                                f"BTW op teruglevering {'21%' if _b_vat_exp_eff else '0%'}."
+                            )
+
+                        _g0_key = tuple(np.round(_g0_arr, 5).tolist())
+                        _epex_key = tuple(np.round(_prices_arr_eff, 6).tolist())
+                        _tou_grid_cfg = sim_assumptions.tou_grid_tariff
+                        _tou_grid_on = bool(_tou_grid_cfg.enabled)
+                        _tou_grid_arr: Optional[np.ndarray] = (
+                            compute_tou_grid_tariff_series(_cf_joined.index, _tou_grid_cfg)
+                            if _tou_grid_on
+                            else None
+                        )
+                        _tou_grid_key: Optional[tuple[float, ...]] = (
+                            tuple(np.round(_tou_grid_arr, 6).tolist())
+                            if _tou_grid_arr is not None
+                            else None
+                        )
+
+                        # Compute BOTH regimes simultaneously (cached)
+                        (_sc_chg_s, _sc_dis_s, _sc_soc_s), _mpc_sald, _lp_sald = _cached_counterfactual_battery_suite(
+                            g_without_key=_g0_key,
+                            epex_key=_epex_key,
+                            capacity_kwh=float(_cap_nom),
+                            max_charge_kw=float(_max_chg_kw),
+                            max_discharge_kw=float(_max_dis_kw),
+                            one_way_eff=_lp_eta_one_way,
+                            energy_tax_eur_kwh=_eb_kwh,
+                            vat_rate=_vat_rate,
+                            purchase_markup_eur_kwh=_b_markup_eff,
+                            feed_in_fee_eur_kwh=_b_feed_in_eff,
+                            net_metering_enabled=True,
+                            vat_on_export=_b_vat_exp_eff,
+                            allow_grid_export_from_battery=bool(_b_allow_grid_export),
+                            tou_grid_key=_tou_grid_key,
+                        )
+                        (_sc_chg_p, _sc_dis_p, _sc_soc_p), _mpc_p27, _lp_p27 = _cached_counterfactual_battery_suite(
+                            g_without_key=_g0_key,
+                            epex_key=_epex_key,
+                            capacity_kwh=float(_cap_nom),
+                            max_charge_kw=float(_max_chg_kw),
+                            max_discharge_kw=float(_max_dis_kw),
+                            one_way_eff=_lp_eta_one_way,
+                            energy_tax_eur_kwh=_eb_kwh,
+                            vat_rate=_vat_rate,
+                            purchase_markup_eur_kwh=_b_markup_eff,
+                            feed_in_fee_eur_kwh=_b_feed_in_eff,
+                            net_metering_enabled=False,
+                            vat_on_export=_b_vat_exp_eff,
+                            allow_grid_export_from_battery=bool(_b_allow_grid_export),
+                            tou_grid_key=_tou_grid_key,
+                        )
+
+                        def _build_regime_decomps(
+                            nm_flag: bool,
+                            sc_c: np.ndarray,
+                            sc_d: np.ndarray,
+                            mpc_r: EpexArbitrageLpResult,
+                            lp_r: EpexArbitrageLpResult,
+                        ) -> dict[str, ElectricityBillDecomposition]:
+                            return {
+                                "zero": compute_electricity_bill_decomposition(
+                                    _g0_arr, np.zeros_like(_g0_arr), np.zeros_like(_g0_arr), _prices_arr_eff,
+                                    _eb_kwh, _vat_rate, _b_markup_eff, _b_feed_in_eff, nm_flag, _b_vat_exp_eff,
+                                    import_tou_grid_eur_kwh=_tou_grid_arr,
+                                ),
+                                "ha": compute_electricity_bill_decomposition(
+                                    _g0_arr, _ha_ac_chg, _ha_ac_dis, _prices_arr_eff,
+                                    _eb_kwh, _vat_rate, _b_markup_eff, _b_feed_in_eff, nm_flag, _b_vat_exp_eff,
+                                    import_tou_grid_eur_kwh=_tou_grid_arr,
+                                ),
+                                "sc": compute_electricity_bill_decomposition(
+                                    _g0_arr, sc_c, sc_d, _prices_arr_eff,
+                                    _eb_kwh, _vat_rate, _b_markup_eff, _b_feed_in_eff, nm_flag, _b_vat_exp_eff,
+                                    import_tou_grid_eur_kwh=_tou_grid_arr,
+                                ),
+                                "mpc": compute_electricity_bill_decomposition(
+                                    _g0_arr, mpc_r.p_charge_kw, mpc_r.p_discharge_kw, _prices_arr_eff,
+                                    _eb_kwh, _vat_rate, _b_markup_eff, _b_feed_in_eff, nm_flag, _b_vat_exp_eff,
+                                    import_tou_grid_eur_kwh=_tou_grid_arr,
+                                ),
+                                "lp": compute_electricity_bill_decomposition(
+                                    _g0_arr, lp_r.p_charge_kw, lp_r.p_discharge_kw, _prices_arr_eff,
+                                    _eb_kwh, _vat_rate, _b_markup_eff, _b_feed_in_eff, nm_flag, _b_vat_exp_eff,
+                                    import_tou_grid_eur_kwh=_tou_grid_arr,
+                                ),
+                            }
+
+                        _decs_sald = _build_regime_decomps(True, _sc_chg_s, _sc_dis_s, _mpc_sald, _lp_sald)
+                        _decs_p27 = _build_regime_decomps(False, _sc_chg_p, _sc_dis_p, _mpc_p27, _lp_p27)
+
+                        _n_days_cf = max(len(_cf_joined) / 24.0, 1e-6)
+                        _lp_save_s = float(_decs_sald["lp"].net_savings_eur)
+                        _lp_save_p = float(_decs_p27["lp"].net_savings_eur)
+                        _mode_tag = "met net-handel" if _b_allow_grid_export else "achter de meter"
+                        _tou_cap_tag = (
+                            f" · **Nettarief (ToU)**: dal € {_tou_grid_cfg.offpeak_eur_kwh:.2f} / "
+                            f"normaal € {_tou_grid_cfg.normal_eur_kwh:.2f} / spits € {_tou_grid_cfg.peak_eur_kwh:.2f}"
+                            if _tou_grid_on
+                            else ""
+                        )
+                        st.caption(
+                            f":material/electric_meter: **Gereconstrueerd counterfactual woningprofiel zonder batterij "
+                            f"(`G_zonder = P1 − B_HA_AC`)**: **{len(_cf_joined):,} uren** "
+                            f"({_cf_joined.index.tz_convert('Europe/Amsterdam').min().date()} t/m "
+                            f"{_cf_joined.index.tz_convert('Europe/Amsterdam').max().date()}) · "
+                            f"Afgeleide import zonder batterij **{_decs_sald['zero'].import_without_kwh:,.0f} kWh**, "
+                            f"export **{_decs_sald['zero'].export_without_kwh:,.0f} kWh** · "
+                            f"EB **€ {_eb_kwh:.4f}/kWh** · BTW **{_vat_rate * 100:.0f}%** · LP/MPC modus: **{_mode_tag}**{_tou_cap_tag}."
+                        )
+
+                        # 1. Combined headline comparison table (both regimes side-by-side)
+                        _strat_defs = [
+                            ("zero", "Referentie: Zonder batterij"),
+                            ("ha", "Jouw echte HA-batterij (P1)"),
+                            ("sc", "Algoritme A — Puur Zelfverbruik"),
+                            ("mpc", f"Algoritme B — Digital Twin MPC (36u, {_mode_tag})"),
+                            ("lp", f"Algoritme C — Theoretisch Rekening-Optimum (LP, {_mode_tag})"),
+                        ]
+                        _headline_rows = []
+                        for _sk, _slbl in _strat_defs:
+                            _ds_s = _decs_sald[_sk]
+                            _ds_p = _decs_p27[_sk]
+                            _cap_s = (_ds_s.net_savings_eur / _lp_save_s * 100.0) if _lp_save_s > 1e-6 else 0.0
+                            _cap_p = (_ds_p.net_savings_eur / _lp_save_p * 100.0) if _lp_save_p > 1e-6 else 0.0
+                            _headline_rows.append(
+                                {
+                                    "Strategie": _slbl,
+                                    "Rekening 2026 (€)": round(_ds_s.bill_with_eur, 2),
+                                    "Besparing 2026 (€)": round(_ds_s.net_savings_eur, 2),
+                                    "Capture 2026 (%)": round(_cap_s, 1),
+                                    "Rekening Post-2027 (€)": round(_ds_p.bill_with_eur, 2),
+                                    "Besparing Post-2027 (€)": round(_ds_p.net_savings_eur, 2),
+                                    "Capture Post-2027 (%)": round(_cap_p, 1),
+                                    "Verschil Post-2027 vs. 2026 (€)": round(_ds_p.net_savings_eur - _ds_s.net_savings_eur, 2),
+                                }
+                            )
+                        st.dataframe(
+                            pd.DataFrame(_headline_rows),
+                            width="stretch",
+                            hide_index=True,
+                            alt="Gecombineerde hoofdtabel van energierekening en netto besparing voor 2026 met saldering en Post-2027 zonder saldering",
+                        )
+
+                        # Compute shared y-axis range across both regimes for apples-to-apples visual comparison
+                        _all_pos_stacks: list[float] = []
+                        _all_neg_stacks: list[float] = []
+                        for _reg_decs in (_decs_sald, _decs_p27):
+                            for _sk in ("ha", "sc", "mpc", "lp"):
+                                _d = _reg_decs[_sk]
+                                _comps = [
+                                    _d.self_consumption_savings_eur,
+                                    _d.epex_arbitrage_eur,
+                                    _d.tou_grid_savings_eur,
+                                    _d.feed_in_fee_effect_eur,
+                                    _d.battery_loss_cost_eur,
+                                ]
+                                _all_pos_stacks.append(sum(v for v in _comps if v > 0.0))
+                                _all_neg_stacks.append(sum(v for v in _comps if v < 0.0))
+                                _all_pos_stacks.append(_d.net_savings_eur)
+                        _y_shared_max = max(_all_pos_stacks + [50.0]) * 1.15
+                        _y_shared_min = min(_all_neg_stacks + [-20.0]) * 1.15
+
+                        def _build_decomp_fig_and_table(
+                            reg_decs: dict[str, ElectricityBillDecomposition],
+                            lp_save_val: float,
+                        ) -> tuple[go.Figure, pd.DataFrame]:
+                            entries = [
+                                ("HA (P1)", reg_decs["ha"]),
+                                ("A: Zelfv.", reg_decs["sc"]),
+                                ("B: MPC 36u", reg_decs["mpc"]),
+                                ("C: LP-opt.", reg_decs["lp"]),
+                            ]
+                            dx = [lbl for lbl, _ in entries]
+                            fig_d = go.Figure()
+                            fig_d.add_trace(
+                                go.Bar(
+                                    x=dx,
+                                    y=[round(d.self_consumption_savings_eur, 2) for _, d in entries],
+                                    name="Zelfverbruik / EB+opslag",
+                                    marker_color="#10b981",
+                                )
+                            )
+                            fig_d.add_trace(
+                                go.Bar(
+                                    x=dx,
+                                    y=[round(d.epex_arbitrage_eur, 2) for _, d in entries],
+                                    name="EPEX-arbitrage",
+                                    marker_color="#2563eb",
+                                )
+                            )
+                            if _tou_grid_on:
+                                fig_d.add_trace(
+                                    go.Bar(
+                                        x=dx,
+                                        y=[round(d.tou_grid_savings_eur, 2) for _, d in entries],
+                                        name="Nettarief (ToU)",
+                                        marker_color="#8b5cf6",
+                                    )
+                                )
+                            fig_d.add_trace(
+                                go.Bar(
+                                    x=dx,
+                                    y=[round(d.feed_in_fee_effect_eur, 2) for _, d in entries],
+                                    name="Terugleverkosten",
+                                    marker_color="#f59e0b",
+                                )
+                            )
+                            fig_d.add_trace(
+                                go.Bar(
+                                    x=dx,
+                                    y=[round(d.battery_loss_cost_eur, 2) for _, d in entries],
+                                    name="Verlieskosten",
+                                    marker_color="#ef4444",
+                                )
+                            )
+                            fig_d.add_trace(
+                                go.Scatter(
+                                    x=dx,
+                                    y=[round(d.net_savings_eur, 2) for _, d in entries],
+                                    mode="markers+text",
+                                    name="Netto besparing",
+                                    text=[f"€ {d.net_savings_eur:+.0f}" for _, d in entries],
+                                    textposition="top center",
+                                    marker=dict(color="#111827", size=10, symbol="diamond"),
+                                )
+                            )
+                            fig_d.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0)
+                            fig_d.update_layout(
+                                barmode="relative",
+                                yaxis_title="Besparingsbijdrage [€]",
+                                yaxis_range=[_y_shared_min, _y_shared_max],
+                                height=370,
+                                margin=dict(l=38, r=12, t=28, b=36),
+                                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0, font=dict(size=11)),
+                                hovermode="x unified",
+                            )
+                            rows = []
+                            for lbl, d in entries:
+                                cyc_d = (d.ac_charge_kwh / max(_cap_nom, 1e-6)) / _n_days_cf
+                                cap_r = (d.net_savings_eur / lp_save_val * 100.0) if lp_save_val > 1e-6 else 0.0
+                                row_dict: dict[str, Any] = {
+                                    "Strategie": lbl,
+                                    "Netto (€)": round(d.net_savings_eur, 2),
+                                    "Zelfv./EB (€)": round(d.self_consumption_savings_eur, 2),
+                                    "EPEX-arb. (€)": round(d.epex_arbitrage_eur, 2),
+                                }
+                                if _tou_grid_on:
+                                    row_dict["Nettarief ToU (€)"] = round(d.tou_grid_savings_eur, 2)
+                                row_dict["Verlies (€)"] = round(d.battery_loss_cost_eur, 2)
+                                row_dict["Terugl. (€)"] = round(d.feed_in_fee_effect_eur, 2)
+                                row_dict["Cycli/d"] = round(cyc_d, 2)
+                                row_dict["Capture %"] = round(cap_r, 1)
+                                rows.append(row_dict)
+                            return fig_d, pd.DataFrame(rows)
+
+                        # 2. Side-by-side decomposition charts & breakdown tables
+                        _col_sald, _col_p27 = st.columns(2, gap="medium")
+                        with _col_sald:
+                            st.markdown("##### 2026 (mét saldering)")
+                            _fig_dec_s, _tbl_dec_s = _build_decomp_fig_and_table(_decs_sald, _lp_save_s)
+                            st.plotly_chart(
+                                _fig_dec_s,
+                                width="stretch",
+                                alt="Decompositie van batterijbesparing onder 2026 met saldering",
+                            )
+                            st.dataframe(
+                                _tbl_dec_s,
+                                width="stretch",
+                                hide_index=True,
+                                alt="Detailtabel van de 4 besparingscomponenten onder 2026 met saldering",
+                            )
+
+                        with _col_p27:
+                            st.markdown("##### Post-2027 (zonder saldering)")
+                            _fig_dec_p, _tbl_dec_p = _build_decomp_fig_and_table(_decs_p27, _lp_save_p)
+                            st.plotly_chart(
+                                _fig_dec_p,
+                                width="stretch",
+                                alt="Decompositie van batterijbesparing onder Post-2027 zonder saldering",
+                            )
+                            st.dataframe(
+                                _tbl_dec_p,
+                                width="stretch",
+                                hide_index=True,
+                                alt="Detailtabel van de 4 besparingscomponenten onder Post-2027 zonder saldering",
+                            )
+
+                        # 3. Time-series / diurnal chart with compact regime + aggregation selectors
+                        st.markdown("##### Tijdreeks & gemiddeld uurprofiel")
+                        _tsc1, _tsc2 = st.columns([1.4, 2.4], vertical_alignment="bottom")
+                        _b_ts_regime = _tsc1.segmented_control(
+                            "Tijdreeks tonen voor",
+                            options=[
+                                "2026 (mét saldering)",
+                                "Post-2027 (zonder saldering)",
+                            ],
+                            default="2026 (mét saldering)",
+                            required=True,
+                            key="ha_batt_ts_regime",
+                        )
+                        _b_agg = _tsc2.segmented_control(
+                            "Tijdreeks-weergave",
+                            options=[
+                                "Per maand",
+                                "Per dag",
+                                "Per uur (P1 + batterij + SoC)",
+                                "Gemiddeld uurprofiel vs. EPEX",
+                            ],
+                            default="Gemiddeld uurprofiel vs. EPEX",
+                            required=True,
+                            key="ha_batt_agg",
+                        )
+
+                        _ts_nm = _b_ts_regime == "2026 (mét saldering)"
+                        _sc_chg = _sc_chg_s if _ts_nm else _sc_chg_p
+                        _sc_dis = _sc_dis_s if _ts_nm else _sc_dis_p
+                        _mpc_res = _mpc_sald if _ts_nm else _mpc_p27
+                        _lp_res = _lp_sald if _ts_nm else _lp_p27
+
+                        # Hourly marginal prices for per-period savings breakdown in time-series chart
+                        _v_imp_ts = 1.0 + _vat_rate
+                        _v_exp_ts = (1.0 + _vat_rate) if _b_vat_exp_eff else 1.0
+                        _m_imp_ts = (_b_markup_eff + _eb_kwh) * _v_imp_ts
+                        _eb_sald_ts = (_eb_kwh * _v_imp_ts) if _ts_nm else 0.0
+                        _p_imp_ts = _v_imp_ts * _prices_arr_eff + _m_imp_ts + (
+                            _tou_grid_arr if _tou_grid_arr is not None else 0.0
+                        )
+                        _p_exp_ts = _v_exp_ts * _prices_arr_eff + _eb_sald_ts - _b_feed_in_eff
+
+                        def _hourly_bill_savings(c_arr: np.ndarray, d_arr: np.ndarray) -> np.ndarray:
+                            g1 = _g0_arr + c_arr - d_arr
+                            b0 = np.clip(_g0_arr, 0.0, None) * _p_imp_ts - np.clip(-_g0_arr, 0.0, None) * _p_exp_ts
+                            b1 = np.clip(g1, 0.0, None) * _p_imp_ts - np.clip(-g1, 0.0, None) * _p_exp_ts
+                            return b0 - b1
+
+                        _val_df = pd.DataFrame(
+                            {
+                                "epex_eur_mwh": _prices_arr_eff * 1000.0,
+                                "g_without_kw": _g0_arr,
+                                "g_with_kw": _cf_joined["g_with_kw"].to_numpy(dtype=float),
+                                "ha_net_kw": _ha_ac_net,
+                                "ha_soc_pct": _cf_joined["soc_pct"].to_numpy(dtype=float),
+                                "mpc_net_kw": _mpc_res.net_charge_kw,
+                                "mpc_soc_pct": _mpc_res.soc_pct,
+                                "lp_net_kw": _lp_res.net_charge_kw,
+                                "lp_soc_pct": _lp_res.soc_pct,
+                                "ha_eur": _hourly_bill_savings(_ha_ac_chg, _ha_ac_dis),
+                                "sc_eur": _hourly_bill_savings(_sc_chg, _sc_dis),
+                                "mpc_eur": _hourly_bill_savings(_mpc_res.p_charge_kw, _mpc_res.p_discharge_kw),
+                                "lp_eur": _hourly_bill_savings(_lp_res.p_charge_kw, _lp_res.p_discharge_kw),
+                            },
+                            index=_cf_joined.index.tz_convert("Europe/Amsterdam"),
+                        )
+
+                        if _b_agg in ("Per maand", "Per dag"):
+                            _gkey = (
+                                _val_df.index.strftime("%Y-%m")
+                                if _b_agg == "Per maand"
+                                else _val_df.index.date
+                            )
+                            _vg = _val_df.groupby(_gkey)[["ha_eur", "sc_eur", "mpc_eur", "lp_eur"]].sum()
+                            _vx = [str(k) for k in _vg.index]
+                            fig_batt = go.Figure()
+                            fig_batt.add_trace(
+                                go.Bar(x=_vx, y=np.round(_vg["ha_eur"], 2), name="Jouw echte HA (P1) [€]", marker_color="#1f2937")
+                            )
+                            fig_batt.add_trace(
+                                go.Bar(x=_vx, y=np.round(_vg["sc_eur"], 2), name="A: Puur Zelfverbruik [€]", marker_color="#10b981")
+                            )
+                            fig_batt.add_trace(
+                                go.Bar(x=_vx, y=np.round(_vg["mpc_eur"], 2), name="B: Digital Twin MPC (36u) [€]", marker_color="#2563eb")
+                            )
+                            fig_batt.add_trace(
+                                go.Bar(x=_vx, y=np.round(_vg["lp_eur"], 2), name="C: Rekening-Optimum (LP) [€]", marker_color="#f59e0b")
+                            )
+                            fig_batt.update_layout(
+                                barmode="group",
+                                xaxis_title=("Maand" if _b_agg == "Per maand" else "Datum"),
+                                yaxis_title="Netto rekeningbesparing [€]",
+                                height=410,
+                                margin=dict(l=40, r=20, t=28, b=45),
+                                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+                                hovermode="x unified",
+                            )
+                        elif _b_agg == "Per uur (P1 + batterij + SoC)":
+                            fig_batt = make_subplots(
+                                rows=2,
+                                cols=1,
+                                shared_xaxes=True,
+                                vertical_spacing=0.08,
+                                specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
+                                subplot_titles=("P1-netuitwisseling (zonder/met batterij), HA-batterij & EPEX", "State of Charge (SoC %)"),
+                            )
+                            fig_batt.add_trace(
+                                go.Scatter(
+                                    x=_val_df.index,
+                                    y=np.round(_val_df["g_without_kw"], 2),
+                                    mode="lines",
+                                    name="G_zonder (counterfactual) [kW]",
+                                    line=dict(color="#9ca3af", width=1.2),
+                                ),
+                                row=1,
+                                col=1,
+                                secondary_y=False,
+                            )
+                            fig_batt.add_trace(
+                                go.Scatter(
+                                    x=_val_df.index,
+                                    y=np.round(_val_df["ha_net_kw"], 2),
+                                    mode="lines",
+                                    name="HA batterij (+ laden / − ontladen) [kW]",
+                                    line=dict(color="#1f2937", width=1.4),
+                                ),
+                                row=1,
+                                col=1,
+                                secondary_y=False,
+                            )
+                            fig_batt.add_trace(
+                                go.Scatter(
+                                    x=_val_df.index,
+                                    y=np.round(_val_df["epex_eur_mwh"], 1),
+                                    mode="lines",
+                                    name=_price_trace_lbl,
+                                    line=dict(color="#f59e0b", width=1.2, dash="dot"),
+                                ),
+                                row=1,
+                                col=1,
+                                secondary_y=True,
+                            )
+                            fig_batt.add_trace(
+                                go.Scatter(
+                                    x=_val_df.index,
+                                    y=np.round(_val_df["ha_soc_pct"], 1),
+                                    mode="lines",
+                                    name="HA SoC [%]",
+                                    line=dict(color="#1f2937", width=1.5),
+                                ),
+                                row=2,
+                                col=1,
+                            )
+                            fig_batt.add_trace(
+                                go.Scatter(
+                                    x=_val_df.index,
+                                    y=np.round(_val_df["mpc_soc_pct"], 1),
+                                    mode="lines",
+                                    name="B: Digital Twin MPC SoC [%]",
+                                    line=dict(color="#2563eb", width=1.3),
+                                ),
+                                row=2,
+                                col=1,
+                            )
+                            fig_batt.add_trace(
+                                go.Scatter(
+                                    x=_val_df.index,
+                                    y=np.round(_val_df["lp_soc_pct"], 1),
+                                    mode="lines",
+                                    name="C: LP-optimum SoC [%]",
+                                    line=dict(color="#f59e0b", width=1.1, dash="dot"),
+                                ),
+                                row=2,
+                                col=1,
+                            )
+                            fig_batt.update_yaxes(title_text="Vermogen [kW]", row=1, col=1, secondary_y=False)
+                            fig_batt.update_yaxes(title_text=_price_axis_lbl, row=1, col=1, secondary_y=True)
+                            fig_batt.update_yaxes(title_text="SoC [%]", range=[0, 100], row=2, col=1)
+                            fig_batt.update_layout(
+                                height=520,
+                                margin=dict(l=40, r=40, t=40, b=45),
+                                legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1.0),
+                                hovermode="x unified",
+                            )
+                        else:
+                            _dg = (
+                                _val_df.groupby(_val_df.index.hour)[["ha_net_kw", "mpc_net_kw", "lp_net_kw", "epex_eur_mwh"]]
+                                .mean()
+                                .reindex(range(24), fill_value=0.0)
+                            )
+                            _hx = [f"{h:02d}:00" for h in _dg.index]
+                            fig_batt = make_subplots(specs=[[{"secondary_y": True}]])
+                            fig_batt.add_trace(
+                                go.Bar(
+                                    x=_hx,
+                                    y=np.round(_dg["ha_net_kw"], 3),
+                                    name="Jouw echte HA (+ laden / − ontladen) [kW]",
+                                    marker_color="#1f2937",
+                                    opacity=0.85,
+                                ),
+                                secondary_y=False,
+                            )
+                            fig_batt.add_trace(
+                                go.Bar(
+                                    x=_hx,
+                                    y=np.round(_dg["mpc_net_kw"], 3),
+                                    name="B: Digital Twin MPC (36u) [kW]",
+                                    marker_color="#2563eb",
+                                    opacity=0.75,
+                                ),
+                                secondary_y=False,
+                            )
+                            fig_batt.add_trace(
+                                go.Scatter(
+                                    x=_hx,
+                                    y=np.round(_dg["epex_eur_mwh"], 1),
+                                    mode="lines+markers",
+                                    name=f"Gem. {_price_trace_lbl}",
+                                    line=dict(color="#f59e0b", width=2.4),
+                                ),
+                                secondary_y=True,
+                            )
+                            fig_batt.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.0, secondary_y=False)
+                            fig_batt.update_layout(
+                                barmode="group",
+                                xaxis_title="Uur van de dag",
+                                height=420,
+                                margin=dict(l=40, r=40, t=28, b=45),
+                                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+                                hovermode="x unified",
+                            )
+                            fig_batt.update_yaxes(title_text="Gemiddeld vermogen (+ laden / − ontladen) [kW]", secondary_y=False)
+                            fig_batt.update_yaxes(title_text=f"Gemiddelde {_price_axis_lbl}", secondary_y=True)
+
+                        st.plotly_chart(
+                            fig_batt,
+                            width="stretch",
+                            alt="Tijdreeks en gemiddeld uurprofiel van echte HA-batterij, Digital Twin MPC en LP-optimum op counterfactual P1-profiel",
+                        )
+
+                        _ha_cap_s = (_decs_sald["ha"].net_savings_eur / _lp_save_s * 100.0) if _lp_save_s > 1e-6 else 0.0
+                        _ha_cap_p = (_decs_p27["ha"].net_savings_eur / _lp_save_p * 100.0) if _lp_save_p > 1e-6 else 0.0
+                        st.info(
+                            f"**Counterfactual P1-conclusie (2026 vs. Post-2027)**: "
+                            f"Onder **2026 (mét saldering)** verlaagde jouw HA-batterij de rekening van "
+                            f"**€ {_decs_sald['zero'].bill_without_eur:,.2f}** naar **€ {_decs_sald['ha'].bill_with_eur:,.2f}** "
+                            f"(netto **€ {_decs_sald['ha'].net_savings_eur:+,.2f}**, Capture Ratio **{_ha_cap_s:.1f}%** vs. LP **€ {_lp_save_s:+,.2f}**). "
+                            f"Onder **Post-2027 (zonder saldering)** stijgt de besparing naar **€ {_decs_p27['ha'].net_savings_eur:+,.2f}** "
+                            f"(rekening **€ {_decs_p27['zero'].bill_without_eur:,.2f} → € {_decs_p27['ha'].bill_with_eur:,.2f}**, "
+                            f"Capture Ratio **{_ha_cap_p:.1f}%** vs. LP **€ {_lp_save_p:+,.2f}**) doordat vermeden export direct "
+                            f"de volledige EB+BTW-wig bespaart (+€ {_decs_p27['ha'].self_consumption_savings_eur - _decs_sald['ha'].self_consumption_savings_eur:.0f} extra op zelfverbruik).",
+                            icon=":material/insights:",
+                        )
+                    else:
+                        # Graceful fallback: pure wholesale view when P1 smart-meter CSV is not present
+                        st.markdown("#### B. Efficiency van gebruik: HA-batterij vs. theoretisch optimum (zonder P1-meterdata)")
+                        _batt_epex_sel = _batt_sel.join(_epex_all, how="inner").dropna(subset=["batt_charge_kw", "epex_eur_kwh"])
+                        if _batt_epex_sel.empty:
+                            st.warning(
+                                "Geen overlappende historische EPEX-uren gevonden voor het gekozen datumbereik."
+                            )
+                        else:
+                            _cap_nom = round(float(_loss.estimated_capacity_kwh), 2)
+                            _prices_arr = _batt_epex_sel["epex_eur_kwh"].to_numpy(dtype=float)
+                            if _is_fixed_contract:
+                                _p_kaal_fb = max(0.0, float(tariff_config.fixed_price_eur_kwh or 0.14))
+                                _prices_arr_eff = np.full_like(_prices_arr, _p_kaal_fb, dtype=float)
+                                st.info(
+                                    f"{_price_source_desc} · Contract (sidebar): **Vast contract** (kaal € {_p_kaal_fb:.3f}/kWh, "
+                                    f"terugleverkosten € {float(tariff_config.feed_in_fee_eur_kwh):.3f}/kWh) — "
+                                    "zonder P1-meterdata is er bij een vlak tarief geen EPEX-arbitrage.",
+                                    icon=":material/contract:",
+                                )
+                            elif _is_tou_contract:
+                                _p_kaal_fb = max(0.0, float(tariff_config.fixed_price_eur_kwh or 0.14))
+                                _loc_idx_fb = _batt_epex_sel.index.tz_convert("Europe/Amsterdam")
+                                _tou_peak_fb = (_loc_idx_fb.weekday < 5) & (_loc_idx_fb.hour >= 7) & (_loc_idx_fb.hour < 23)
+                                _prices_arr_eff = np.where(_tou_peak_fb, _p_kaal_fb * 1.20, _p_kaal_fb * 0.80)
+                                st.info(
+                                    f"{_price_source_desc} · Contract (sidebar): **Variabel (Piek / Dal)** "
+                                    f"(piek € {_p_kaal_fb * 1.20:.3f} / dal € {_p_kaal_fb * 0.80:.3f}/kWh kaal).",
+                                    icon=":material/contract:",
+                                )
+                            else:
+                                _prices_arr_eff = _prices_arr
+                                st.caption(
+                                    f":material/contract: {_price_source_desc} · Contract (sidebar): **Dynamisch (EPEX)** — "
+                                    f"inkoopopslag € {_b_markup:.3f}/kWh, terugleverkosten € {_b_feed_in:.3f}/kWh, "
+                                    f"BTW op teruglevering {'21%' if _b_vat_exp else '0%'}."
+                                )
+                            _ha_p_arr = _batt_epex_sel["batt_charge_kw"].to_numpy(dtype=float)
+                            _ha_ac_chg = np.clip(_ha_p_arr, 0.0, None) / _b_eta_inv
+                            _ha_ac_dis = np.where((-_ha_p_arr) >= 0.10, (-_ha_p_arr) * _b_eta_inv, 0.0)
+                            _lp_eta_one_way = float(np.clip(_b_eta_inv * 0.98, 0.50, 0.995))
+                            _lp_res = _cached_ha_battery_lp(
+                                prices_key=tuple(np.round(_prices_arr_eff, 6).tolist()),
+                                capacity_kwh=float(_cap_nom),
+                                max_charge_kw=float(max(_loss.max_charge_kw, 1.5)),
+                                max_discharge_kw=float(max(_loss.max_discharge_kw, 1.5)),
+                                one_way_eff=_lp_eta_one_way,
+                                charge_uplift=0.0,
+                                discharge_fee=0.0,
+                            )
+                            _fb_rows = [
+                                evaluate_battery_strategy_metrics(
+                                    "Echte HA-batterij (AC geschat)",
+                                    _ha_ac_chg,
+                                    _ha_ac_dis,
+                                    _prices_arr_eff,
+                                    _cap_nom,
+                                    lp_optimum_value_eur=_lp_res.wholesale_value_eur,
+                                ),
+                                evaluate_battery_strategy_metrics(
+                                    "Theoretisch optimum (LP / HiGHS)",
+                                    _lp_res.p_charge_kw,
+                                    _lp_res.p_discharge_kw,
+                                    _prices_arr_eff,
+                                    _cap_nom,
+                                    lp_optimum_value_eur=_lp_res.wholesale_value_eur,
+                                ),
+                            ]
+                            st.dataframe(
+                                pd.DataFrame(_fb_rows),
+                                width="stretch",
+                                hide_index=True,
+                                alt="EPEX-arbitragevergelijking van echte HA-batterij tegenover theoretisch LP-optimum",
+                            )
+                            st.info(
+                                "Plaats de P1-slimmemeter CSV in `data/ha/private/ha_compare_statistics_hourly_2entities.csv` "
+                                "voor de volledige counterfactual elektriciteitsrekening-decompositie.",
+                                icon=":material/info:",
+                            )

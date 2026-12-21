@@ -1673,8 +1673,8 @@ def compare_market_models(
     ``"2050"``, or prefixed ``"future:<year>"``).
     """
     from src.shared.weather_loader import (
-        DEFAULT_HISTORICAL_DATA_DIR,
         generate_synthetic_weather_profile,
+        get_historical_data_dir,
         load_historical_dataset,
     )
 
@@ -1695,7 +1695,7 @@ def compare_market_models(
         is_historical = False
         period_key = raw_key
 
-    hist_dir = Path(data_dir) if data_dir is not None else DEFAULT_HISTORICAL_DATA_DIR
+    hist_dir = Path(data_dir) if data_dir is not None else get_historical_data_dir()
 
     if is_historical:
         if weather_df is None or market_df is None:

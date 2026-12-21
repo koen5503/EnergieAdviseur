@@ -10,12 +10,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Literal, Optional
+from typing import Literal, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
 from src.analytics.mca import RobustnessReport, ScenarioStressEntry, evaluate_robustness
+from src.analytics.battery_validation import solve_rolling_mpc_bill_on_profile
 from src.analytics.tariffs import (
     AnnualBillBreakdown,
     DEFAULT_BOILER_EFFICIENCY,
@@ -25,8 +26,10 @@ from src.analytics.tariffs import (
     DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH,
     GAS_GCV_KWH_PER_M3,
     TariffCalculator,
+    TimeOfUseGridTariffConfig,
     build_historical_tariff_config,
     build_historical_vat_series,
+    compute_tou_grid_tariff_series,
     estimate_consumer_gas_price_eur_m3,
     get_historical_nl_tax_regime,
     resolve_historical_reference_year,
@@ -60,6 +63,33 @@ from src.shared.weather_loader import HistoricalDataset
 
 
 @dataclass(frozen=True)
+class NlRegionSpec:
+    """KNMI 1991–2020 climate normal scaling factors relative to De Bilt (station 260)."""
+
+    key: str
+    label: str
+    knmi_ref: str
+    ghi_factor: float
+    temp_offset_c: float
+
+
+NL_REGIONS: dict[str, NlRegionSpec] = {
+    "midden": NlRegionSpec("midden", "Midden (De Bilt)", "KNMI 260", ghi_factor=1.00, temp_offset_c=0.0),
+    "west_kust": NlRegionSpec(
+        "west_kust", "West / Kust (Vlissingen / Den Helder)", "KNMI 235/310", ghi_factor=1.07, temp_offset_c=0.4
+    ),
+    "zuid": NlRegionSpec("zuid", "Zuid (Eindhoven / Maastricht)", "KNMI 370", ghi_factor=1.02, temp_offset_c=0.3),
+    "noord": NlRegionSpec("noord", "Noord (Leeuwarden / Eelde)", "KNMI 270/280", ghi_factor=0.98, temp_offset_c=-0.5),
+    "oost": NlRegionSpec("oost", "Oost (Twenthe / Deelen)", "KNMI 290", ghi_factor=0.97, temp_offset_c=-0.3),
+}
+
+
+def get_nl_region(region_key: str) -> NlRegionSpec:
+    """Returns `NlRegionSpec` for `region_key`, safely falling back to `'midden'` (De Bilt)."""
+    return NL_REGIONS.get(str(region_key), NL_REGIONS["midden"])
+
+
+@dataclass(frozen=True)
 class SimulationAssumptions:
     """Parametrizable household behavior, thermal, battery, and gas assumptions."""
 
@@ -68,7 +98,7 @@ class SimulationAssumptions:
     target_indoor_temp_c: float = 20.5  # Base thermostat setpoint [deg C]
     insulation_r_th_factor: float = 1.45  # R_th multiplier for insulation upgrade (+45%)
     battery_one_way_eff: float = 0.94  # One-way battery efficiency (~88% round-trip)
-    hybrid_bivalent_temp_c: float = 1.5  # Outdoor temp below which hybrid gas boiler assists [deg C]
+    hybrid_bivalent_temp_c: float = -5.0  # Outdoor temp below which hybrid HP curtails (bivalent-parallel above this [deg C])
     boiler_efficiency: float = DEFAULT_BOILER_EFFICIENCY  # Condensing gas boiler efficiency [-]
     gas_energy_tax_eur_m3: float = DEFAULT_GAS_ENERGY_TAX_EUR_M3  # Dutch gas tax excl. VAT [EUR/m^3]
     gas_supplier_markup_eur_m3: float = DEFAULT_GAS_SUPPLIER_MARKUP_EUR_M3  # Gas markup excl. VAT [EUR/m^3]
@@ -85,6 +115,14 @@ class SimulationAssumptions:
     # Public AC EV charging reference & fair fixed-contract risk markup
     public_ev_cpo_uplift_eur_kwh: float = DEFAULT_PUBLIC_EV_CPO_UPLIFT_EUR_KWH  # CPO margin+grid excl. VAT [EUR/kWh]
     fixed_contract_risk_markup_eur_kwh: float = DEFAULT_FIXED_CONTRACT_RISK_MARKUP_EUR_KWH  # Fixed risk markup [EUR/kWh]
+    # Rolling-horizon MPC battery trading & dynamic contract parameters
+    battery_allow_grid_export: bool = False  # If True, MPC LP may discharge battery to export to grid during expensive peaks
+    purchase_markup_eur_kwh: float = 0.02  # Dynamic supplier purchase markup excl. VAT [EUR/kWh]
+    vat_on_export: bool = True  # Whether VAT is credited on dynamic feed-in revenue
+    # Proposed Dutch ACM / Netbeheer Nederland Time-of-Use grid tariff (2028/2029+)
+    tou_grid_tariff: TimeOfUseGridTariffConfig = TimeOfUseGridTariffConfig()
+    # KNMI regional climate scaling relative to De Bilt (station 260)
+    nl_region: str = "midden"
 
 # ---------------------------------------------------------------------------
 # Official 2026 / 2030 / 2032 / 2050 Market Scenario Presets (docs/architecture.md)
@@ -282,32 +320,42 @@ def _generate_base_load_and_ev_schedule(
     return base_load, ev_connected, ev_depletion_kwh
 
 
+PV_SYSTEM_PR: float = 0.84  # Calibrated Dutch rooftop PV performance ratio (inverter + cable + thermal + soiling)
+PV_INVERTER_AC_CLIP_RATIO: float = 0.90  # Typical DC/AC inverter clipping ratio (AC_max = 0.90 * kWp)
+
+
 def _pv_profile_for_orientation(
     ghi: np.ndarray,
     hours: np.ndarray,
     pv_kwp: float,
     orientation: Literal["south", "east_west", "east", "west"],
 ) -> np.ndarray:
-    """Computes 15-minute PV generation [kW] for 'south', 'east_west', 'east', or 'west'.
+    """Computes 15-minute PV AC generation [kW] for 'south', 'east_west', 'east', or 'west'.
 
-    Ensures exact symmetry: `0.5 * east + 0.5 * west == east_west`, with `'east'` peaking
-    in the morning (`hour < 13`) and `'west'` peaking in the afternoon (`hour > 13`).
+    Applies calibrated Dutch Performance Ratio (`PV_SYSTEM_PR = 0.84`) and inverter AC clipping
+    (`0.90 * pv_kwp`). Preserves 50/50 symmetry `0.5 * east + 0.5 * west == east_west` with
+    `'east'` peaking in the morning (`hour < 13`) and `'west'` peaking in the afternoon (`hour > 13`).
     """
     if pv_kwp <= 0.0:
         return np.zeros(len(ghi), dtype=float)
+    ac_cap_kw = PV_INVERTER_AC_CLIP_RATIO * pv_kwp
     if orientation == "south":
-        return (ghi / 1000.0) * pv_kwp
+        raw_kw = (ghi / 1000.0) * pv_kwp * PV_SYSTEM_PR
+        return np.clip(raw_kw, 0.0, ac_cap_kw)
 
     ew_factor = np.clip(0.84 + 0.10 * np.cos(2.0 * np.pi * (hours - 13.0) / 12.0), 0.72, 0.92)
     if orientation == "east_west":
-        return (ghi / 1000.0) * pv_kwp * ew_factor
+        raw_kw = (ghi / 1000.0) * pv_kwp * PV_SYSTEM_PR * ew_factor
+        return np.clip(raw_kw, 0.0, ac_cap_kw)
 
     # Morning/afternoon asymmetry symmetric around solar noon (~13:00 CEST), zero-mean across day
-    asym = 0.28 * np.tanh((13.0 - hours) / 2.5)
+    asym = 0.48 * np.tanh((13.0 - hours) / 2.5)
     if orientation == "east":
-        return (ghi / 1000.0) * pv_kwp * (ew_factor * (1.0 + asym))
+        raw_kw = (ghi / 1000.0) * pv_kwp * PV_SYSTEM_PR * (ew_factor * (1.0 + asym))
+        return np.clip(raw_kw, 0.0, ac_cap_kw)
     # orientation == "west"
-    return (ghi / 1000.0) * pv_kwp * (ew_factor * (1.0 - asym))
+    raw_kw = (ghi / 1000.0) * pv_kwp * PV_SYSTEM_PR * (ew_factor * (1.0 - asym))
+    return np.clip(raw_kw, 0.0, ac_cap_kw)
 
 
 _pv_generation_profile = _pv_profile_for_orientation
@@ -448,6 +496,7 @@ def run_house_simulation(
     ev_smart_charging: Optional[bool] = None,
     gas_price_eur_m3: Optional[float] = None,
     vat_rate_series: Optional[np.ndarray] = None,
+    pv_arrays: Optional[Sequence[tuple[float, Literal["south", "east_west", "east", "west"]]]] = None,
 ) -> pd.DataFrame:
     """Simulates a residential dwelling at 15-minute resolution over the given weather/market frame.
 
@@ -484,6 +533,11 @@ def run_house_simulation(
     ts = weather_df[WeatherColumns.TIMESTAMP]
     temp_out = weather_df[WeatherColumns.TEMP_OUT_C].to_numpy(dtype=float)
     ghi = weather_df[WeatherColumns.GHI_W_M2].to_numpy(dtype=float)
+    reg = get_nl_region(assumptions.nl_region)
+    if reg.ghi_factor != 1.0:
+        ghi = ghi * reg.ghi_factor
+    if reg.temp_offset_c != 0.0:
+        temp_out = temp_out + reg.temp_offset_c
     epex = market_df[MarketOutputColumns.EPEX_ACTUAL_EUR_MWH].to_numpy(dtype=float)
     has_ttf_series = MarketOutputColumns.TTF_GAS_EUR_MWH in market_df.columns
     base_load, ev_connected, ev_depletion_kwh = _generate_base_load_and_ev_schedule(
@@ -527,10 +581,16 @@ def run_house_simulation(
     hours = ts_dt.dt.hour.to_numpy() + ts_dt.dt.minute.to_numpy() / 60.0
     dayofweek = ts_dt.dt.day_of_week.to_numpy()
 
-    # PV generation profile (supports combined base + expansion orientations)
-    pv_gen = _pv_generation_profile(ghi, hours, house_config.pv_kwp, house_config.pv_orientation)
-    if extra_pv_kwp > 0.0:
-        pv_gen = pv_gen + _pv_generation_profile(ghi, hours, extra_pv_kwp, extra_pv_orientation)
+    # PV generation profile (supports arbitrary multi-array orientations or legacy base + expansion)
+    if pv_arrays:
+        pv_gen = np.zeros(n, dtype=float)
+        for arr_kwp, arr_orient in pv_arrays:
+            if arr_kwp > 0.0:
+                pv_gen = pv_gen + _pv_generation_profile(ghi, hours, float(arr_kwp), arr_orient)
+    else:
+        pv_gen = _pv_generation_profile(ghi, hours, house_config.pv_kwp, house_config.pv_orientation)
+        if extra_pv_kwp > 0.0:
+            pv_gen = pv_gen + _pv_generation_profile(ghi, hours, extra_pv_kwp, extra_pv_orientation)
 
     # Weather-compensated heating curve + Carnot COP with frost/defrost derating (< 2 C),
     # 100% synchronized with WP2 (`calculate_heat_pump_cop`) & WP3 (`compute_cop_array`).
@@ -660,6 +720,137 @@ def run_house_simulation(
     base_t_target = assumptions.target_indoor_temp_c
     ae_backup_max_kw = max(0.0, assumptions.all_electric_backup_max_kw)
 
+    # For cost_optimal_mpc with a battery, pre-compute the uncoupled net load before battery and solve
+    # the realistic 36-hour rolling-horizon HiGHS LP (hourly resolution, stepped 24h/day) for battery dispatch.
+    mpc_batt_target_kw: Optional[np.ndarray] = None
+    if is_mpc and batt_kwh > 0.0 and batt_max_kw > 0.0 and n > 0:
+        pre_net = np.empty(n, dtype=float)
+        p_t_air = cur_t_air
+        p_t_mass = cur_t_mass
+        p_ev_soc = cur_ev_soc
+        for t in range(n):
+            if ev_kwh > 0.0 and ev_depletion_kwh[t] > 0.0:
+                p_ev_soc = max(0.15, p_ev_soc - ev_depletion_kwh[t] / ev_kwh)
+            t_tgt = base_t_target
+            if epex[t] <= p_low[t]:
+                t_tgt = base_t_target + 0.9
+            elif epex[t] >= p_high[t]:
+                t_tgt = base_t_target - 0.8
+            ql = (p_t_air - temp_out[t]) / r_th
+            qm = (p_t_mass - p_t_air) / r_am
+            qs = (ghi[t] / 1000.0) * g_win
+            qn = max(0.0, ql - qm - qs - 0.25 + (t_tgt - p_t_air) * c_air / DT_HOURS)
+            qh = 0.0
+            qb = 0.0
+            sbk = 0.0
+            dbk = 0.0
+            dh_el = 0.0
+            dl_el = float(dhw_leg_el_sched[t])
+            if hp_max_th > 0.0 and qn > 0.0:
+                if is_hybrid and (temp_out[t] < bivalent_temp or hybrid_price_switch_arr[t]):
+                    qh = min(qn, hp_max_th * 0.45)
+                    qb = max(0.0, qn - qh)
+                else:
+                    qh = min(qn, hp_max_th)
+                    if qn > hp_max_th:
+                        if is_hybrid:
+                            qb = qn - hp_max_th
+                        else:
+                            sbk = min(qn - hp_max_th, ae_backup_max_kw)
+            elif is_hybrid and qn > 0.0:
+                qb = qn
+            qdw = float(dhw_hp_target_kw_th_sched[t])
+            if (not is_hybrid) and hp_max_th > 0.0 and qdw > 0.0:
+                rem_h = max(0.0, hp_max_th - qh)
+                dh_th = min(qdw, rem_h)
+                dh_el = dh_th / cop_dhw_arr[t]
+                if qdw - dh_th > 1e-6:
+                    dbk = min(qdw - dh_th, max(0.0, ae_backup_max_kw - sbk))
+            h_el = qh / cop_arr[t]
+            h_bk = sbk + dbk
+            tot_dhw = dh_el + dl_el
+            ev_kw = 0.0
+            if ev_kwh > 0.0 and ev_connected[t] and p_ev_soc < 0.85:
+                m_need = (0.85 - p_ev_soc) * ev_kwh / (DT_HOURS * 0.92)
+                if smart_ev:
+                    pv_s = max(0.0, pv_gen[t] - base_load[t] - h_el - h_bk - tot_dhw)
+                    if is_dynamic:
+                        if epex[t] <= p_low[t] or p_ev_soc < 0.35:
+                            ev_kw = min(ev_max_kw, m_need)
+                        elif pv_s > 0.4:
+                            ev_kw = min(ev_max_kw, pv_s, m_need)
+                        elif (3.5 <= hours[t] < 7.5) and p_ev_soc < 0.78:
+                            ev_kw = min(min(ev_max_kw, 5.5), (0.80 - p_ev_soc) * ev_kwh / (DT_HOURS * 0.92))
+                    else:
+                        is_op = (hours[t] >= 21.0) or (hours[t] < 7.0) or (dayofweek[t] >= 5)
+                        if pv_s > 0.4 and not is_op and p_ev_soc >= 0.35:
+                            ev_kw = min(ev_max_kw, pv_s, m_need)
+                        elif is_op or p_ev_soc < 0.35:
+                            ev_kw = min(min(ev_max_kw, 7.4), m_need)
+                else:
+                    ev_kw = min(min(ev_max_kw, 7.4), m_need)
+            pre_net[t] = base_load[t] + h_el + h_bk + tot_dhw + ev_kw - pv_gen[t]
+            p_t_air = float(np.clip(p_t_air + (DT_HOURS / c_air) * (-ql + qm + qh + sbk + qb + qs + 0.25), 10.0, 32.0))
+            p_t_mass = float(np.clip(p_t_mass + (DT_HOURS / c_mass) * (-qm), 10.0, 32.0))
+            if ev_kwh > 0.0 and ev_kw > 0.0:
+                p_ev_soc = min(1.0, p_ev_soc + (ev_kw * DT_HOURS * 0.92) / ev_kwh)
+
+        # Aggregate 15-min profile to hourly blocks for fast 36h rolling-horizon LP
+        n_hrs = (n + 3) // 4
+        pad = n_hrs * 4 - n
+        if pad > 0:
+            g0_pad = np.concatenate([pre_net, np.full(pad, pre_net[-1], dtype=float)])
+            ep_pad = np.concatenate([epex, np.full(pad, epex[-1], dtype=float)])
+        else:
+            g0_pad = pre_net
+            ep_pad = epex
+        g0_hr = g0_pad.reshape(n_hrs, 4).mean(axis=1)
+        vat_avg = float(np.mean(vat_rate_series)) if vat_rate_series is not None else float(eff_tariff.vat_rate)
+        if is_dynamic:
+            epex_hr = ep_pad.reshape(n_hrs, 4).mean(axis=1) / 1000.0
+        else:
+            # Flat wholesale equivalent for fixed tariff so LP optimizes PV self-consumption without grid cycling
+            flat_e = (
+                float(eff_tariff.fixed_price_eur_kwh) / (1.0 + vat_avg)
+                - float(eff_tariff.energy_tax_eur_kwh)
+                - float(assumptions.purchase_markup_eur_kwh)
+            )
+            epex_hr = np.full(n_hrs, flat_e, dtype=float)
+
+        tou_hr: Optional[np.ndarray] = None
+        if assumptions.tou_grid_tariff.enabled:
+            tou_q = compute_tou_grid_tariff_series(
+                weather_df[WeatherColumns.TIMESTAMP].iloc[:n],
+                assumptions.tou_grid_tariff,
+            )
+            tou_pad = np.concatenate([tou_q, np.full(pad, tou_q[-1], dtype=float)]) if pad > 0 else tou_q
+            tou_hr = tou_pad.reshape(n_hrs, 4).mean(axis=1)
+
+        lp_mpc_res = solve_rolling_mpc_bill_on_profile(
+            g_without_kw=g0_hr,
+            epex_eur_kwh=epex_hr,
+            capacity_kwh=float(batt_kwh),
+            max_charge_kw=float(batt_max_kw),
+            max_discharge_kw=float(batt_max_kw),
+            one_way_eff=float(rte),
+            energy_tax_eur_kwh=float(eff_tariff.energy_tax_eur_kwh),
+            vat_rate=vat_avg,
+            purchase_markup_eur_kwh=(float(assumptions.purchase_markup_eur_kwh) if is_dynamic else 0.0),
+            feed_in_fee_eur_kwh=float(eff_tariff.feed_in_fee_eur_kwh),
+            net_metering_enabled=bool(eff_tariff.net_metering_enabled),
+            vat_on_export=(bool(assumptions.vat_on_export) if is_dynamic else True),
+            allow_grid_export_from_battery=bool(assumptions.battery_allow_grid_export),
+            horizon_hours=36,
+            step_hours=24,
+            dt_hours=1.0,
+            initial_soc_frac=float(cur_batt_soc),
+            min_soc_frac=0.10,
+            max_soc_frac=0.95,
+            import_tou_grid_eur_kwh=tou_hr,
+        )
+        if lp_mpc_res.success:
+            mpc_batt_target_kw = np.repeat(lp_mpc_res.net_charge_kw, 4)[:n]
+
     for t in range(n):
         # EV commute depletion
         if ev_kwh > 0.0 and ev_depletion_kwh[t] > 0.0:
@@ -748,7 +939,25 @@ def run_house_simulation(
         net_before_batt = base_load[t] + hp_el_kw + hp_backup_el_kw + total_dhw_el_kw + ev_charge_kw - pv_gen[t]
         batt_kw = 0.0
         if batt_kwh > 0.0 and batt_max_kw > 0.0:
-            if net_before_batt < 0.0 and cur_batt_soc < 0.95:
+            if mpc_batt_target_kw is not None:
+                target_kw = float(mpc_batt_target_kw[t])
+                if cap_tariff_active and net_before_batt > soft_peak_cap and cur_batt_soc > 0.10:
+                    max_dis = (cur_batt_soc - 0.10) * batt_kwh * rte / DT_HOURS
+                    need_shave = net_before_batt - soft_peak_cap
+                    want_dis = max(need_shave, -target_kw if target_kw < 0.0 else 0.0)
+                    if not assumptions.battery_allow_grid_export:
+                        want_dis = min(want_dis, max(0.0, net_before_batt))
+                    batt_kw = -min(want_dis, batt_max_kw, max_dis)
+                elif target_kw > 0.0 and cur_batt_soc < 0.95:
+                    max_chg = (0.95 - cur_batt_soc) * batt_kwh / (DT_HOURS * rte)
+                    batt_kw = min(target_kw, batt_max_kw, max_chg)
+                elif target_kw < 0.0 and cur_batt_soc > 0.10:
+                    max_dis = (cur_batt_soc - 0.10) * batt_kwh * rte / DT_HOURS
+                    want_dis = -target_kw
+                    if not assumptions.battery_allow_grid_export:
+                        want_dis = min(want_dis, max(0.0, net_before_batt))
+                    batt_kw = -min(want_dis, batt_max_kw, max_dis)
+            elif net_before_batt < 0.0 and cur_batt_soc < 0.95:
                 max_chg = (0.95 - cur_batt_soc) * batt_kwh / (DT_HOURS * rte)
                 batt_kw = min(-net_before_batt, batt_max_kw, max_chg)
             elif is_mpc and epex[t] <= p_low[t] and (p_high[t] - epex[t]) > 50.0 and cur_batt_soc < 0.90:
@@ -828,7 +1037,12 @@ def run_house_simulation(
             clamped = True
             extra_curtail = min(max(0.0, pv_gen[t] - pv_curtail), -fuse_kw - net_attempt)
             pv_curtail += extra_curtail
-            net_attempt = -fuse_kw
+            net_attempt += extra_curtail
+            if net_attempt < -fuse_kw and batt_kw < 0.0:
+                cut_dis = min(-batt_kw, -fuse_kw - net_attempt)
+                batt_kw += cut_dis
+                net_attempt += cut_dis
+            net_attempt = max(-fuse_kw, net_attempt)
 
         # Integrate 2R2C thermal state (semi-implicit stabilized step)
         # Note: DHW (gas or boiler) heats tap water and does NOT heat the indoor room air!
@@ -976,6 +1190,7 @@ def run_historical_house_simulation(
     extra_pv_orientation: Literal["south", "east_west", "east", "west"] = "south",
     ev_smart_charging: Optional[bool] = None,
     apply_historical_rules: bool = True,
+    pv_arrays: Optional[Sequence[tuple[float, Literal["south", "east_west", "east", "west"]]]] = None,
 ) -> tuple[pd.DataFrame, AnnualBillBreakdown]:
     """Runs a house simulation and tariff evaluation directly on a validated `HistoricalDataset`.
 
@@ -1013,6 +1228,7 @@ def run_historical_house_simulation(
         extra_pv_orientation=extra_pv_orientation,
         ev_smart_charging=ev_smart_charging,
         vat_rate_series=vat_series,
+        pv_arrays=pv_arrays,
     )
 
     gas_series: Optional[np.ndarray] = None
@@ -1043,6 +1259,7 @@ def run_historical_house_simulation(
         gas_energy_tax_eur_m3=eff_assumptions.gas_energy_tax_eur_m3,
         gas_supplier_markup_eur_m3=eff_assumptions.gas_supplier_markup_eur_m3,
         use_historical_2022_vat=apply_historical_rules,
+        tou_grid_tariff=eff_assumptions.tou_grid_tariff,
     )
     bill = calc.evaluate(
         sim_df,
@@ -1098,6 +1315,7 @@ def run_robustness_stresstest(
             gas_price_eur_m3=gas_price,
             boiler_efficiency=assumptions.boiler_efficiency,
             gas_fixed_charges_eur_year=assumptions.gas_fixed_charges_eur_year,
+            tou_grid_tariff=assumptions.tou_grid_tariff,
         )
 
         base_sim = run_house_simulation(

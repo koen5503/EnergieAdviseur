@@ -55,7 +55,9 @@ from src.analytics.upgrade_model import (
     measure_footprint_m2,
     measure_label,
     measure_lead_time_days,
+    parse_dynamic_measure_key,
     resolve_build_period,
+    trias_sort_key,
 )
 from src.shared.contracts import DT_HOURS, MarketScenarioConfig, TariffConfig
 
@@ -204,6 +206,7 @@ def _simulate_spec(
         extra_pv_kwp=spec.extra_pv_kwp,
         extra_pv_orientation=spec.extra_pv_orientation,
         ev_smart_charging=spec.ev_smart_charging,
+        pv_arrays=(spec.pv_arrays if spec.pv_arrays else None),
     )
 
 
@@ -431,6 +434,7 @@ def _build_measure_attribution(
             ev_smart_charging=False,
             insulation_applied=after_spec.insulation_applied,
             uses_public_ev=False,
+            pv_arrays=after_spec.pv_arrays,
         )
         dumb_sim = _simulate_spec(dumb_spec, weather_df, market_df, tariff_config, sim_assumptions)
         dumb_bill = _evaluate_spec_bill(tariff_calc, dumb_sim, dumb_spec, sim_assumptions)
@@ -438,7 +442,22 @@ def _build_measure_attribution(
         _, ev_dumb_price, _ = _compute_ev_metrics(dumb_sim, prices_after, tariff_config)
 
     # Concise 1-sentence Dutch physical explanation tailored to each measure
-    if measure_key in INSULATION_MEASURES:
+    parsed_dyn = parse_dynamic_measure_key(measure_key)
+    if parsed_dyn is not None and parsed_dyn[0] == "insulation_item" and 0 <= parsed_dyn[1] < len(upgrade.insulation_upgrades):
+        item = upgrade.insulation_upgrades[parsed_dyn[1]]
+        spec = INSULATION_MEASURES[item.measure_key]
+        bp = resolve_build_period(existing, upgrade)
+        area_m2 = float(item.area_m2)
+        u_old = get_component_u_old(item.measure_key, bp)
+        u_new = spec.u_new_w_m2_k
+        delta_ua = compute_measure_delta_ua_w_k(item.measure_key, area_m2, bp)
+        red_pct = (abs(delta_heat_kwh_th) / heat_before * 100.0) if heat_before > 1e-6 else 0.0
+        summary = (
+            f"{area_m2:.0f} m² {spec.short_label} (U: {u_old:.2f} → {u_new:.2f} W/m²K, ΔUA -{delta_ua:.1f} W/K): "
+            f"verlaagt warmtevraag met {abs(delta_heat_kwh_th):,.0f} kWh_th/jr (-{red_pct:.0f}%), "
+            f"gas {delta_gas_m3:+.0f} m³ (CapEx € {capex:,.0f})."
+        )
+    elif measure_key in INSULATION_MEASURES:
         spec = INSULATION_MEASURES[measure_key]
         bp = resolve_build_period(existing, upgrade)
         area_m2 = get_granular_insulation_areas(upgrade)[measure_key]
@@ -474,13 +493,13 @@ def _build_measure_attribution(
             f"Bespaart {abs(delta_gas_m3):,.0f} m³ gas door {delta_hp_el_kwh:+,.0f} kWh WP-elektra "
             f"(systeem-SCOP {scop_txt}{extra_txt}, gem. stroomprijs {price_txt})."
         )
-    elif measure_key == "pv":
+    elif measure_key == "pv" or (parsed_dyn is not None and parsed_dyn[0] == "pv_item"):
         scr_inc = (pv_self_consumed_kwh / delta_pv_gen_kwh * 100.0) if delta_pv_gen_kwh > 1e-6 else 0.0
         summary = (
             f"Wekt +{delta_pv_gen_kwh:,.0f} kWh/jr op: {pv_self_consumed_kwh:,.0f} kWh ({scr_inc:.0f}%) direct eigenverbruik, "
             f"{pv_exported_kwh:,.0f} kWh export (terugleverkosten {delta_feed_in_penalty:+,.0f} €/jr)."
         )
-    elif measure_key == "battery":
+    elif measure_key == "battery" or (parsed_dyn is not None and parsed_dyn[0] == "battery_item"):
         c_txt = f"€ {batt_chg_p:.2f}" if batt_chg_p is not None else "n.v.t."
         d_txt = f"€ {batt_dis_p:.2f}" if batt_dis_p is not None else "n.v.t."
         summary = (
@@ -580,29 +599,27 @@ def _resolve_order(
     custom_order: Optional[Sequence[str]] = None,
 ) -> list[str]:
     """Resolves the ordered list of active measure keys for the sequential waterfall."""
-    trias_rank = {k: i for i, k in enumerate(MEASURE_KEYS_TRIAS)}
-
     if ordering_mode == "trias":
-        return sorted(active_keys, key=lambda k: trias_rank.get(k, 99))
+        return sorted(active_keys, key=trias_sort_key)
 
     if ordering_mode == "payback":
-        def _pb_key(k: str) -> tuple[int, float, int]:
+        def _pb_key(k: str) -> tuple[int, float, tuple[int, int]]:
             attr = standalone_by_key[k]
             pb = attr.simple_payback_years
             if pb is None or (attr.annual_savings_eur <= 0.0 and attr.capex_eur > 0.0):
-                return (1, float("inf"), trias_rank.get(k, 99))
-            return (0, pb, trias_rank.get(k, 99))
+                return (1, float("inf"), trias_sort_key(k))
+            return (0, pb, trias_sort_key(k))
 
         return sorted(active_keys, key=_pb_key)
 
     if ordering_mode == "capex":
-        return sorted(active_keys, key=lambda k: (standalone_by_key[k].capex_eur, trias_rank.get(k, 99)))
+        return sorted(active_keys, key=lambda k: (standalone_by_key[k].capex_eur, trias_sort_key(k)))
 
     if ordering_mode == "robustness":
         rob_map = robustness_min_savings or {}
         return sorted(
             active_keys,
-            key=lambda k: (-rob_map.get(k, standalone_by_key[k].annual_savings_eur), trias_rank.get(k, 99)),
+            key=lambda k: (-rob_map.get(k, standalone_by_key[k].annual_savings_eur), trias_sort_key(k)),
         )
 
     if ordering_mode == "custom":
@@ -703,6 +720,7 @@ def run_measure_scenario_matrix(
             gas_price_eur_m3=gas_price,
             boiler_efficiency=assumptions.boiler_efficiency,
             gas_fixed_charges_eur_year=assumptions.gas_fixed_charges_eur_year,
+            tou_grid_tariff=assumptions.tou_grid_tariff,
         )
 
         base_sim = _simulate_spec(base_spec, weather_df, m_df, t_cfg, assumptions)
@@ -806,6 +824,7 @@ def compute_measure_attribution(
         gas_price_eur_m3=gas_price_eur_m3,
         boiler_efficiency=assumptions.boiler_efficiency,
         gas_fixed_charges_eur_year=assumptions.gas_fixed_charges_eur_year,
+        tou_grid_tariff=assumptions.tou_grid_tariff,
     )
     active_keys = get_active_measure_keys(existing, upgrade)
 

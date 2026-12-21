@@ -22,6 +22,8 @@ LONGITUDE_DEG_NL: float = 5.18
 
 # PV physical constants
 PV_INVERTER_EFF: float = 0.96
+PV_SYSTEM_DERATE: float = 0.87  # Cabling, soiling, mismatch, shading (~0.835 combined PR with inverter eff)
+PV_INVERTER_AC_CLIP_RATIO: float = 0.90  # Typical DC/AC inverter clipping ratio (AC_max = 0.90 * kWp)
 PV_GROUND_ALBEDO: float = 0.20
 PV_TILT_SOUTH_DEG: float = 35.0
 PV_TILT_EAST_WEST_DEG: float = 20.0
@@ -52,8 +54,14 @@ def _solar_angles_rad(
     b = 2.0 * math.pi * (day_of_year - 81) / 364.0
     eot_min = 9.87 * math.sin(2.0 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)
 
-    # Consistent with weather_loader.py CET reference
-    time_offset_min = 4.0 * (lon_deg - 15.0) + eot_min
+    # Use the timestamp's actual UTC offset (handles CET +1h and CEST summer DST +2h accurately)
+    tz_offset_hours = (
+        ts.utcoffset().total_seconds() / 3600.0
+        if ts.tzinfo is not None and ts.utcoffset() is not None
+        else 1.0
+    )
+    std_meridian_deg = 15.0 * tz_offset_hours
+    time_offset_min = 4.0 * (lon_deg - std_meridian_deg) + eot_min
     solar_time_hours = (minute_of_day + time_offset_min) / 60.0
     hour_angle_rad = math.radians(15.0 * (solar_time_hours - 12.0))
 
@@ -166,12 +174,12 @@ def calculate_pv_generation_kw(
         orientation_factor = 1.0 if pv_orientation == "south" else 0.84
         g_poa = ghi_w_m2 * orientation_factor
 
-    # Cell temperature thermal derating (-0.4%/K above 25 C) + inverter efficiency
+    # Cell temperature thermal derating (-0.4%/K above 25 C) + system derate + inverter efficiency & AC clip
     cell_temp_c = temp_out_c + 0.03 * g_poa
     temp_derate = max(0.70, 1.0 - 0.004 * max(0.0, cell_temp_c - 25.0))
-    pv_kw = (g_poa / 1000.0) * pv_kwp * temp_derate * PV_INVERTER_EFF
+    pv_kw = (g_poa / 1000.0) * pv_kwp * temp_derate * PV_INVERTER_EFF * PV_SYSTEM_DERATE
 
-    return float(max(0.0, min(pv_kwp, pv_kw)))
+    return float(max(0.0, min(pv_kwp * PV_INVERTER_AC_CLIP_RATIO, pv_kw)))
 
 
 def battery_one_way_efficiency(power_kw: float, max_power_kw: float) -> float:

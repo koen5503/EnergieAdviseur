@@ -12,13 +12,22 @@ Evaluates residential energy transition packages on the five project-proposal ax
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
-from src.analytics.tariffs import AnnualBillBreakdown, TariffCalculator
-from src.shared.contracts import DT_HOURS, HouseConfig, TariffConfig
+from src.analytics.battery_validation import (
+    compute_electricity_bill_decomposition,
+    solve_rolling_mpc_bill_on_profile,
+)
+from src.analytics.tariffs import (
+    AnnualBillBreakdown,
+    TariffCalculator,
+    TimeOfUseGridTariffConfig,
+    compute_tou_grid_tariff_series,
+)
+from src.shared.contracts import DT_HOURS, HouseConfig, MarketOutputColumns, TariffConfig
 
 
 @dataclass(frozen=True)
@@ -437,65 +446,220 @@ def evaluate_battery_sizing_curve(
     assumptions: CapExAssumptions = CapExAssumptions(),
     sim_callback: Optional[Callable[[float, float], pd.DataFrame]] = None,
     base_battery_kwh: float = 0.0,
+    market_df: Optional[pd.DataFrame] = None,
+    ems_strategy: Literal["rule_based", "self_consumption", "cost_optimal_mpc"] = "self_consumption",
+    allow_grid_export: bool = False,
+    purchase_markup_eur_kwh: float = 0.02,
+    vat_on_export: bool = True,
+    one_way_eff: float = 0.94,
+    tou_grid_tariff: Optional[TimeOfUseGridTariffConfig] = None,
 ) -> BatterySizingResult:
     """Sweeps incremental home battery capacities to find both the NPV optimum and diminishing-returns knee-point.
 
     When `base_battery_kwh > 0.0`, `capacities_kwh` represents incremental additions (`+0` to `+30 kWh`)
     on top of an already-installed battery, evaluating savings and CapEx strictly incrementally
     (excluding fixed inverter cost when a battery is already present).
+
+    When `ems_strategy == "cost_optimal_mpc"` and `market_df is not None` (and `sim_callback is None`),
+    evaluates each battery capacity using the realistic 36-hour rolling-horizon HiGHS LP
+    (`solve_rolling_mpc_bill_on_profile`) and exact bill decomposition.
     """
     if base_battery_kwh < 0.0:
         raise ValueError("base_battery_kwh must be non-negative")
 
-    calc = TariffCalculator(tariff_config)
+    calc = TariffCalculator(tariff_config, tou_grid_tariff=tou_grid_tariff)
     ann_factor = _annuity_factor(assumptions.lifetime_years, assumptions.discount_rate)
 
-    def _eval_total_cap(total_cap_kwh: float) -> tuple[AnnualBillBreakdown, float]:
-        p_max_kw = min(max_inverter_kw, max(1.5, total_cap_kwh * c_rate)) if total_cap_kwh > 0.0 else 0.0
-        if total_cap_kwh <= 0.0:
-            return calc.evaluate(zero_battery_sim_df), 0.0
-        sim_df = (
-            sim_callback(total_cap_kwh, p_max_kw)
-            if sim_callback is not None
-            else _simulate_battery_overlay(zero_battery_sim_df, total_cap_kwh, p_max_kw, tariff_config)
+    use_mpc_lp = (ems_strategy == "cost_optimal_mpc") and (market_df is not None) and (sim_callback is None)
+
+    if use_mpc_lp:
+        assert market_df is not None
+        g_q = (
+            zero_battery_sim_df["grid_import_kw"].to_numpy(dtype=float)
+            - zero_battery_sim_df["grid_export_kw"].to_numpy(dtype=float)
         )
-        return calc.evaluate(sim_df), p_max_kw
+        n = len(g_q)
+        n_hrs = (n + 3) // 4
+        pad = n_hrs * 4 - n
+        g_pad = np.concatenate([g_q, np.full(pad, g_q[-1], dtype=float)]) if (pad > 0 and n > 0) else g_q
+        g0_hr = g_pad.reshape(n_hrs, 4).mean(axis=1) if n > 0 else np.zeros(0, dtype=float)
 
-    base_bill, base_p_max_kw = _eval_total_cap(base_battery_kwh)
-
-    points: list[BatterySizingPoint] = []
-    for extra_cap_kwh in sorted(set(float(c) for c in capacities_kwh)):
-        total_cap_kwh = base_battery_kwh + extra_cap_kwh
-        if extra_cap_kwh <= 0.0:
-            bill = base_bill
-            p_max_kw = base_p_max_kw
-            inc_capex = 0.0
+        epex_col = (
+            MarketOutputColumns.EPEX_ACTUAL_EUR_MWH
+            if MarketOutputColumns.EPEX_ACTUAL_EUR_MWH in market_df.columns
+            else ("epex_eur_mwh" if "epex_eur_mwh" in market_df.columns else None)
+        )
+        vat_r = float(tariff_config.vat_rate)
+        eb_kwh = float(tariff_config.energy_tax_eur_kwh)
+        fee_kwh = float(tariff_config.feed_in_fee_eur_kwh)
+        nm_on = bool(tariff_config.net_metering_enabled)
+        if tariff_config.tariff_type == "dynamic" and epex_col is not None and len(market_df) >= n and n > 0:
+            ep_q = market_df[epex_col].to_numpy(dtype=float)[:n]
+            ep_pad = np.concatenate([ep_q, np.full(pad, ep_q[-1], dtype=float)]) if pad > 0 else ep_q
+            epex_hr = ep_pad.reshape(n_hrs, 4).mean(axis=1) / 1000.0
         else:
-            bill, p_max_kw = _eval_total_cap(total_cap_kwh)
-            batt_fixed = assumptions.battery_fixed_eur if base_battery_kwh <= 1e-6 else 0.0
-            inc_capex = batt_fixed + extra_cap_kwh * assumptions.battery_eur_per_kwh
+            fixed_p = float(tariff_config.fixed_price_eur_kwh or 0.28)
+            flat_e = fixed_p / (1.0 + vat_r) - eb_kwh - float(purchase_markup_eur_kwh)
+            epex_hr = np.full(n_hrs, flat_e, dtype=float)
 
-        savings = base_bill.total_annual_bill_eur - bill.total_annual_bill_eur
-        if inc_capex <= 0.0:
-            payback: Optional[float] = 0.0
-        elif savings > 0.0:
-            payback = round(inc_capex / savings, 2)
-        else:
-            payback = None
-        npv = savings * ann_factor - inc_capex
+        tou_hr: Optional[np.ndarray] = None
+        if tou_grid_tariff is not None and tou_grid_tariff.enabled and n > 0:
+            if "timestamp" in zero_battery_sim_df.columns:
+                tou_q = compute_tou_grid_tariff_series(zero_battery_sim_df["timestamp"].iloc[:n], tou_grid_tariff)
+            elif MarketOutputColumns.TIMESTAMP in market_df.columns and len(market_df) >= n:
+                tou_q = compute_tou_grid_tariff_series(market_df[MarketOutputColumns.TIMESTAMP].iloc[:n], tou_grid_tariff)
+            else:
+                tou_q = np.full(n, float(tou_grid_tariff.normal_eur_kwh), dtype=float)
+            tou_pad = np.concatenate([tou_q, np.full(pad, tou_q[-1], dtype=float)]) if pad > 0 else tou_q
+            tou_hr = tou_pad.reshape(n_hrs, 4).mean(axis=1)
 
-        points.append(
-            BatterySizingPoint(
-                battery_kwh=round(extra_cap_kwh, 2),
-                battery_max_kw=round(p_max_kw, 2),
-                incremental_capex_eur=round(inc_capex, 2),
-                annual_bill_eur=bill.total_annual_bill_eur,
-                annual_savings_eur=round(savings, 2),
-                simple_payback_years=payback,
-                npv_eur=round(npv, 2),
-                self_consumption_ratio_scr=bill.self_consumption_ratio_scr,
+        pv_total_kwh = (
+            float(zero_battery_sim_df["pv_gen_kw"].sum() * DT_HOURS)
+            if "pv_gen_kw" in zero_battery_sim_df.columns
+            else 0.0
+        )
+
+        def _eval_mpc_total_cap(total_cap_kwh: float) -> tuple[float, float, float]:
+            """Returns `(bill_eur, p_max_kw, scr)` for `total_cap_kwh` under 36h rolling-horizon LP."""
+            if total_cap_kwh <= 0.0 or n_hrs == 0:
+                z = np.zeros(n_hrs, dtype=float)
+                dec = compute_electricity_bill_decomposition(
+                    g_without_kw=g0_hr,
+                    p_charge_kw=z,
+                    p_discharge_kw=z,
+                    epex_eur_kwh=epex_hr,
+                    energy_tax_eur_kwh=eb_kwh,
+                    vat_rate=vat_r,
+                    purchase_markup_eur_kwh=purchase_markup_eur_kwh,
+                    feed_in_fee_eur_kwh=fee_kwh,
+                    net_metering_enabled=nm_on,
+                    vat_on_export=vat_on_export,
+                    dt_hours=1.0,
+                    import_tou_grid_eur_kwh=tou_hr,
+                )
+                scr = float(np.clip(1.0 - dec.export_with_kwh / pv_total_kwh, 0.0, 1.0)) if pv_total_kwh > 1e-6 else 0.0
+                return dec.bill_with_eur, 0.0, scr
+
+            p_max_kw = min(max_inverter_kw, max(1.5, total_cap_kwh * c_rate))
+            lp_res = solve_rolling_mpc_bill_on_profile(
+                g_without_kw=g0_hr,
+                epex_eur_kwh=epex_hr,
+                capacity_kwh=float(total_cap_kwh),
+                max_charge_kw=float(p_max_kw),
+                max_discharge_kw=float(p_max_kw),
+                one_way_eff=float(one_way_eff),
+                energy_tax_eur_kwh=eb_kwh,
+                vat_rate=vat_r,
+                purchase_markup_eur_kwh=purchase_markup_eur_kwh,
+                feed_in_fee_eur_kwh=fee_kwh,
+                net_metering_enabled=nm_on,
+                vat_on_export=vat_on_export,
+                allow_grid_export_from_battery=bool(allow_grid_export),
+                horizon_hours=36,
+                step_hours=24,
+                dt_hours=1.0,
+                initial_soc_frac=0.50,
+                min_soc_frac=0.10,
+                max_soc_frac=0.95,
+                import_tou_grid_eur_kwh=tou_hr,
             )
-        )
+            dec = compute_electricity_bill_decomposition(
+                g_without_kw=g0_hr,
+                p_charge_kw=lp_res.p_charge_kw,
+                p_discharge_kw=lp_res.p_discharge_kw,
+                epex_eur_kwh=epex_hr,
+                energy_tax_eur_kwh=eb_kwh,
+                vat_rate=vat_r,
+                purchase_markup_eur_kwh=purchase_markup_eur_kwh,
+                feed_in_fee_eur_kwh=fee_kwh,
+                net_metering_enabled=nm_on,
+                vat_on_export=vat_on_export,
+                dt_hours=1.0,
+                import_tou_grid_eur_kwh=tou_hr,
+            )
+            scr = float(np.clip(1.0 - dec.export_with_kwh / pv_total_kwh, 0.0, 1.0)) if pv_total_kwh > 1e-6 else 0.0
+            return dec.bill_with_eur, p_max_kw, scr
+
+        base_bill_eur, base_p_max_kw, base_scr = _eval_mpc_total_cap(base_battery_kwh)
+        points: list[BatterySizingPoint] = []
+        for extra_cap_kwh in sorted(set(float(c) for c in capacities_kwh)):
+            total_cap_kwh = base_battery_kwh + extra_cap_kwh
+            if extra_cap_kwh <= 0.0:
+                bill_eur, p_max_kw, scr = base_bill_eur, base_p_max_kw, base_scr
+                inc_capex = 0.0
+            else:
+                bill_eur, p_max_kw, scr = _eval_mpc_total_cap(total_cap_kwh)
+                batt_fixed = assumptions.battery_fixed_eur if base_battery_kwh <= 1e-6 else 0.0
+                inc_capex = batt_fixed + extra_cap_kwh * assumptions.battery_eur_per_kwh
+
+            savings = base_bill_eur - bill_eur
+            if inc_capex <= 0.0:
+                payback: Optional[float] = 0.0
+            elif savings > 0.0:
+                payback = round(inc_capex / savings, 2)
+            else:
+                payback = None
+            npv = savings * ann_factor - inc_capex
+
+            points.append(
+                BatterySizingPoint(
+                    battery_kwh=round(extra_cap_kwh, 2),
+                    battery_max_kw=round(p_max_kw, 2),
+                    incremental_capex_eur=round(inc_capex, 2),
+                    annual_bill_eur=round(bill_eur, 2),
+                    annual_savings_eur=round(savings, 2),
+                    simple_payback_years=payback,
+                    npv_eur=round(npv, 2),
+                    self_consumption_ratio_scr=round(scr, 4),
+                )
+            )
+    else:
+        def _eval_total_cap(total_cap_kwh: float) -> tuple[AnnualBillBreakdown, float]:
+            p_max_kw = min(max_inverter_kw, max(1.5, total_cap_kwh * c_rate)) if total_cap_kwh > 0.0 else 0.0
+            if total_cap_kwh <= 0.0:
+                return calc.evaluate(zero_battery_sim_df), 0.0
+            sim_df = (
+                sim_callback(total_cap_kwh, p_max_kw)
+                if sim_callback is not None
+                else _simulate_battery_overlay(zero_battery_sim_df, total_cap_kwh, p_max_kw, tariff_config)
+            )
+            return calc.evaluate(sim_df), p_max_kw
+
+        base_bill, base_p_max_kw = _eval_total_cap(base_battery_kwh)
+
+        points = []
+        for extra_cap_kwh in sorted(set(float(c) for c in capacities_kwh)):
+            total_cap_kwh = base_battery_kwh + extra_cap_kwh
+            if extra_cap_kwh <= 0.0:
+                bill = base_bill
+                p_max_kw = base_p_max_kw
+                inc_capex = 0.0
+            else:
+                bill, p_max_kw = _eval_total_cap(total_cap_kwh)
+                batt_fixed = assumptions.battery_fixed_eur if base_battery_kwh <= 1e-6 else 0.0
+                inc_capex = batt_fixed + extra_cap_kwh * assumptions.battery_eur_per_kwh
+
+            savings = base_bill.total_annual_bill_eur - bill.total_annual_bill_eur
+            if inc_capex <= 0.0:
+                payback = 0.0
+            elif savings > 0.0:
+                payback = round(inc_capex / savings, 2)
+            else:
+                payback = None
+            npv = savings * ann_factor - inc_capex
+
+            points.append(
+                BatterySizingPoint(
+                    battery_kwh=round(extra_cap_kwh, 2),
+                    battery_max_kw=round(p_max_kw, 2),
+                    incremental_capex_eur=round(inc_capex, 2),
+                    annual_bill_eur=bill.total_annual_bill_eur,
+                    annual_savings_eur=round(savings, 2),
+                    simple_payback_years=payback,
+                    npv_eur=round(npv, 2),
+                    self_consumption_ratio_scr=bill.self_consumption_ratio_scr,
+                )
+            )
 
     # Optimal NPV point
     best_npv_pt = max(points, key=lambda p: p.npv_eur)
